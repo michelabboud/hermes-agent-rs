@@ -6170,6 +6170,68 @@ fn vault_key_storage_at(config: Option<&serde_json::Value>) -> String {
     config_string_at(config, "vault", "key_storage").unwrap_or_else(|| "file".to_owned())
 }
 
+/// Trimmed non-empty string at `vault.<backend>.<key>` (manager
+/// vault settings under the profile config's `vault` section).
+fn vault_manager_string_at(
+    config: Option<&serde_json::Value>,
+    backend: &str,
+    key: &str,
+) -> Option<String> {
+    let value = config?
+        .get("vault")?
+        .get(backend)?
+        .get(key)?
+        .as_str()?
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// `vault.<backend>.enabled` through the upstream bool-ish
+/// coercion; absent reads as `None` (manager-side detection).
+fn vault_manager_enabled_at(config: Option<&serde_json::Value>, backend: &str) -> Option<bool> {
+    let node = config?.get("vault")?.get(backend)?.get("enabled")?;
+    Some(mcp_config_boolish(Some(node), true))
+}
+
+/// Append the G2d password-manager vault backends after the local
+/// vault (upstream `enabled_backends` order: local, onepassword,
+/// bitwarden) on a config that already carries
+/// [`hermes_tools::BrowserExecConfig::vault_profile`]. Each manager
+/// binds only when its config is enabled and its CLI resolves
+/// (`vault.onepassword.*` / `vault.bitwarden.*` stage-2 settings;
+/// secret material pulled by name from the profile secrets inside
+/// the adapters' `bind`). Construction is lazy: detection stats
+/// the binary path only, so no manager CLI spawns at build time.
+fn append_manager_vault_backends(
+    config: hermes_tools::BrowserExecConfig,
+    stage2: Option<&serde_json::Value>,
+    secrets: Option<&ProfileSecrets>,
+    profile_home: &Path,
+) -> hermes_tools::BrowserExecConfig {
+    let scope = profile_home.display().to_string();
+    let mut config = config;
+    if let Some(backend) = hermes_tools::OnePasswordVaultBackend::bind(
+        vault_manager_enabled_at(stage2, "onepassword"),
+        vault_manager_string_at(stage2, "onepassword", "binary_path").unwrap_or_default(),
+        vault_manager_string_at(stage2, "onepassword", "account").unwrap_or_default(),
+        vault_manager_string_at(stage2, "onepassword", "service_account_token_env")
+            .unwrap_or_default(),
+        scope.clone(),
+        |name| secrets.and_then(|secs| secs.get(name)).map(str::to_owned),
+    ) {
+        config = config.vault_backend(Arc::new(backend));
+    }
+    if let Some(backend) = hermes_tools::BitwardenVaultBackend::bind(
+        vault_manager_enabled_at(stage2, "bitwarden"),
+        vault_manager_string_at(stage2, "bitwarden", "binary_path").unwrap_or_default(),
+        scope,
+        |name| secrets.and_then(|secs| secs.get(name)).map(str::to_owned),
+    ) {
+        config = config.vault_backend(Arc::new(backend));
+    }
+    config
+}
+
 /// Boolean-ish MCP config value (upstream `_parse_boolish`,
 /// `tools/mcp/models.py`): bools pass through, numbers are true
 /// when non-zero, and the words `true`/`1`/`yes`/`on` /
@@ -6938,9 +7000,14 @@ fn build_core_tool_registry_with_grant(
     // headless defaults answer by name); G2g binds interactive
     // surfaces and plan 10 the desktop preview callback.
     registry
-        .register_browser_vault(browser_config.vault_profile(
-            profile_home.to_path_buf(),
-            vault_key_storage_at(stage2_config.as_ref()),
+        .register_browser_vault(append_manager_vault_backends(
+            browser_config.vault_profile(
+                profile_home.to_path_buf(),
+                vault_key_storage_at(stage2_config.as_ref()),
+            ),
+            stage2_config.as_ref(),
+            secrets,
+            profile_home,
         ))
         .map_err(|e| e.to_string())?;
     let mcp_servers = mcp_server_configs(stage2_config.as_ref());
@@ -11021,6 +11088,119 @@ mod tests {
         assert_eq!(vault_key_storage_at(None), "file".to_owned());
         let blank = serde_json::json!({ "vault": { "key_storage": "  " } });
         assert_eq!(vault_key_storage_at(Some(&blank)), "file".to_owned());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_manager_backends_bind_after_local_and_honor_enabled_and_secrets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        // Fake CLIs that only record a spawn: construction must stay
+        // lazy, so the capture file must never appear at build time.
+        let write_fake = |name: &str| -> String {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = home.join(name);
+            std::fs::write(
+                &path,
+                "#!/bin/sh\nprintf 'spawned\\n' >> \"$(dirname \"$0\")/capture.txt\"\n",
+            )
+            .expect("write fake cli");
+            let mut perm = std::fs::metadata(&path).expect("metadata").permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&path, perm).expect("chmod fake cli");
+            path.display().to_string()
+        };
+        let op_bin = write_fake("op");
+        let bw_bin = write_fake("bw");
+        let base = || {
+            hermes_tools::BrowserExecConfig::new(None)
+                .vault_profile(home.to_path_buf(), "file".to_owned())
+        };
+        let names = |config: &hermes_tools::BrowserExecConfig| -> Vec<String> {
+            config
+                .vault_backends
+                .iter()
+                .map(|backend| backend.name().to_owned())
+                .collect()
+        };
+        let empty = secrets_with(&[], home);
+
+        // Defaults (pin binaries so detection needs no real installs):
+        // local first, then onepassword, then bitwarden.
+        let defaults = serde_json::json!({
+            "vault": {
+                "onepassword": { "binary_path": op_bin },
+                "bitwarden": { "binary_path": bw_bin },
+            }
+        });
+        let config = append_manager_vault_backends(base(), Some(&defaults), Some(&empty), home);
+        assert_eq!(names(&config), ["local", "onepassword", "bitwarden"]);
+        assert!(
+            !home.join("capture.txt").exists(),
+            "construction is lazy: no CLI spawn at build"
+        );
+        // No service-account token and no session: OP reports locked.
+        let op = &config.vault_backends[1];
+        assert!(op.needs_unlock());
+        assert!(!op.is_unlocked());
+
+        // `vault.onepassword.enabled=false` removes the OP backend.
+        let op_off = serde_json::json!({
+            "vault": {
+                "onepassword": { "enabled": false, "binary_path": op_bin },
+                "bitwarden": { "binary_path": bw_bin },
+            }
+        });
+        let config = append_manager_vault_backends(base(), Some(&op_off), Some(&empty), home);
+        assert_eq!(names(&config), ["local", "bitwarden"]);
+
+        // `vault.bitwarden.enabled=false` removes the BW backend.
+        let bw_off = serde_json::json!({
+            "vault": {
+                "onepassword": { "binary_path": op_bin },
+                "bitwarden": { "enabled": false, "binary_path": bw_bin },
+            }
+        });
+        let config = append_manager_vault_backends(base(), Some(&bw_off), Some(&empty), home);
+        assert_eq!(names(&config), ["local", "onepassword"]);
+
+        // The service-account token is pulled from ProfileSecrets
+        // under the configured env name: with it, OP is unlocked
+        // without any spawn (the service token is its auth).
+        let custom = serde_json::json!({
+            "vault": {
+                "onepassword": {
+                    "binary_path": op_bin,
+                    "service_account_token_env": "MY_OP_TOKEN",
+                },
+                "bitwarden": { "enabled": false },
+            }
+        });
+        let with_token = secrets_with(&[("MY_OP_TOKEN", "dummy-svc-token")], home);
+        let config = append_manager_vault_backends(base(), Some(&custom), Some(&with_token), home);
+        assert_eq!(names(&config), ["local", "onepassword"]);
+        assert!(
+            config.vault_backends[1].is_unlocked(),
+            "token under the configured env name unlocks OP"
+        );
+        assert!(!home.join("capture.txt").exists(), "still no spawn");
+
+        // A token under the default name does not satisfy a custom name.
+        let wrong_name = secrets_with(&[("OP_SERVICE_ACCOUNT_TOKEN", "dummy-svc-token")], home);
+        let config = append_manager_vault_backends(base(), Some(&custom), Some(&wrong_name), home);
+        assert!(!config.vault_backends[1].is_unlocked());
+
+        // Without a configured name, the default env name resolves.
+        let default_named = serde_json::json!({
+            "vault": { "onepassword": { "binary_path": op_bin } }
+        });
+        let config =
+            append_manager_vault_backends(base(), Some(&default_named), Some(&wrong_name), home);
+        assert!(
+            config.vault_backends[1].is_unlocked(),
+            "token under the default env name unlocks OP"
+        );
+        assert!(!home.join("capture.txt").exists(), "still no spawn");
     }
 
     #[tokio::test]

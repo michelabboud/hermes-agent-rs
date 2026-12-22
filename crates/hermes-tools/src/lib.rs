@@ -77,6 +77,7 @@ mod vision_analyze;
 mod web_extract;
 mod web_search;
 
+pub use browser_exec::vault::{BitwardenVaultBackend, OnePasswordVaultBackend, VaultBackend};
 pub use browser_exec::{
     BROWSER_CDP_NAME, BROWSER_DIALOG_NAME, BROWSER_EXEC_NAME, BROWSER_VAULT_NAME,
     BrowserExecConfig, DEFAULT_DIALOG_TIMEOUT_SECS, DialogPolicy, SUPPORTED_ACTIONS,

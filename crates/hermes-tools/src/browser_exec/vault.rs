@@ -39,6 +39,10 @@ use async_trait::async_trait;
 use hermes_browser::{
     CredentialVaultBackend as _, CredentialVaultError, VaultItemMeta, VaultKind, VaultSecret,
     credential_vault::LocalCredentialVault,
+    credential_vault::managers::{
+        BW_ENV_KEEP, BitwardenConfig, BitwardenLoginBackend, OP_ENV_ALLOWLIST, OnePasswordConfig,
+        OnePasswordLoginBackend, OnePasswordSecrets,
+    },
 };
 use hermes_security::CredentialStore;
 use secrecy::{ExposeSecret, SecretString};
@@ -332,6 +336,247 @@ impl VaultBackend for LocalVaultBackend {
     ) -> Result<VaultItemMeta, CredentialVaultError> {
         self.open_local()?
             .add_login(origin, label, identifier, password)
+    }
+}
+
+/// Non-empty secret-resolver value; empty reads as unset (matching
+/// the managers' `get_secret(...) or ""` rule). Values are never
+/// trimmed, logged, or returned outside the manager child env.
+fn bind_secret<F>(secret: &mut F, name: &str) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    secret(name).filter(|value| !value.is_empty())
+}
+
+/// The G2d 1Password manager as a [`VaultBackend`]. Wraps
+/// [`OnePasswordLoginBackend`]: listing and password resolution
+/// delegate to the manager, and `resolve_otp_code` is overridden
+/// with the manager's already-minted code (never a TOTP seed, so
+/// the payload carries no `otp_secret` for the default mint path).
+/// `save_login` stays refused by the trait default (managers do
+/// not accept saved logins). Construction never spawns the CLI.
+pub struct OnePasswordVaultBackend {
+    inner: OnePasswordLoginBackend,
+}
+
+impl OnePasswordVaultBackend {
+    pub fn new(
+        config: OnePasswordConfig,
+        secrets: OnePasswordSecrets,
+        profile_scope: impl Into<String>,
+    ) -> Self {
+        Self {
+            inner: OnePasswordLoginBackend::new(config, secrets, profile_scope),
+        }
+    }
+
+    /// Inject the caller's env snapshot (only [`OP_ENV_ALLOWLIST`]
+    /// keys ever reach the child; see the manager backend).
+    pub fn with_env_snapshot(self, env: Vec<(String, String)>) -> Self {
+        Self {
+            inner: self.inner.with_env_snapshot(env),
+        }
+    }
+
+    /// Profile binding for the turn factory: build the manager
+    /// config from `vault.onepassword.*` settings and pull secret
+    /// material through `secret` (the profile's `ProfileSecrets`
+    /// by name — the service-account token under the configured
+    /// `service_account_token_env` name, `OP_CONNECT_HOST`,
+    /// `OP_CONNECT_TOKEN`, plus the [`OP_ENV_ALLOWLIST`] snapshot).
+    /// Returns `None` exactly when the manager config is not
+    /// enabled (explicit opt-out or missing `op` CLI, per
+    /// [`OnePasswordConfig::is_enabled`]). Lazy: detection stats
+    /// the binary path only; nothing spawns at build time.
+    pub fn bind<F>(
+        enabled: Option<bool>,
+        binary_path: String,
+        account: String,
+        service_account_token_env: String,
+        profile_scope: impl Into<String>,
+        mut secret: F,
+    ) -> Option<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let config = OnePasswordConfig {
+            enabled,
+            binary_path,
+            account,
+            service_account_token_env,
+        };
+        if !config.is_enabled() {
+            return None;
+        }
+        let token_name = config.effective_service_account_token_env().to_owned();
+        let secrets = OnePasswordSecrets {
+            service_account_token: bind_secret(&mut secret, &token_name)
+                .map(|value| SecretString::new(value.into_boxed_str())),
+            connect_host: bind_secret(&mut secret, "OP_CONNECT_HOST"),
+            connect_token: bind_secret(&mut secret, "OP_CONNECT_TOKEN")
+                .map(|value| SecretString::new(value.into_boxed_str())),
+        };
+        let env_snapshot = OP_ENV_ALLOWLIST
+            .iter()
+            .filter_map(|name| {
+                bind_secret(&mut secret, name).map(|value| (name.to_string(), value))
+            })
+            .collect();
+        Some(Self::new(config, secrets, profile_scope).with_env_snapshot(env_snapshot))
+    }
+}
+
+impl std::fmt::Debug for OnePasswordVaultBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnePasswordVaultBackend")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl VaultBackend for OnePasswordVaultBackend {
+    fn name(&self) -> &str {
+        OnePasswordLoginBackend::NAME
+    }
+
+    fn display_name(&self) -> &str {
+        OnePasswordLoginBackend::DISPLAY_NAME
+    }
+
+    fn needs_unlock(&self) -> bool {
+        true
+    }
+
+    fn is_unlocked(&self) -> bool {
+        // Service-account token presence or a live session token;
+        // a store lookup only, never a CLI spawn.
+        self.inner.is_unlocked()
+    }
+
+    fn list_items(&self) -> Result<Vec<VaultItemMeta>, CredentialVaultError> {
+        self.inner.list()
+    }
+
+    fn metadata_item(&self, handle: &str) -> Result<Option<VaultItemMeta>, CredentialVaultError> {
+        self.inner.metadata(handle)
+    }
+
+    fn resolve_secret(&self, handle: &str) -> Result<VaultSecret, CredentialVaultError> {
+        VaultSecret::login(self.inner.resolve_password(handle)?, None)
+    }
+
+    fn resolve_otp_code(&self, handle: &str) -> Result<Option<SecretString>, CredentialVaultError> {
+        Ok(self.inner.resolve_otp(handle))
+    }
+
+    fn unlock(&self, master: SecretString) -> Result<(), CredentialVaultError> {
+        self.inner.unlock(master)
+    }
+}
+
+/// The G2d Bitwarden manager as a [`VaultBackend`]. Wraps
+/// [`BitwardenLoginBackend`] with the same delegation shape as
+/// [`OnePasswordVaultBackend`]: manager-minted OTP codes ride the
+/// `resolve_otp_code` override, payloads carry no TOTP seed, and
+/// `save_login` stays refused by the trait default.
+pub struct BitwardenVaultBackend {
+    inner: BitwardenLoginBackend,
+}
+
+impl BitwardenVaultBackend {
+    pub fn new(config: BitwardenConfig, profile_scope: impl Into<String>) -> Self {
+        Self {
+            inner: BitwardenLoginBackend::new(config, profile_scope),
+        }
+    }
+
+    /// Inject the caller's env snapshot (only [`BW_ENV_KEEP`] keys
+    /// ever reach the child; see the manager backend).
+    pub fn with_env_snapshot(self, env: Vec<(String, String)>) -> Self {
+        Self {
+            inner: self.inner.with_env_snapshot(env),
+        }
+    }
+
+    /// Profile binding for the turn factory: build the manager
+    /// config from `vault.bitwarden.*` settings and pull the child
+    /// env snapshot through `secret` (the profile's
+    /// `ProfileSecrets` by name, [`BW_ENV_KEEP`] keys only).
+    /// Returns `None` exactly when the manager config is not
+    /// enabled (explicit opt-out or missing `bw` CLI, per
+    /// [`BitwardenConfig::is_enabled`]). Lazy: detection stats the
+    /// binary path only; nothing spawns at build time.
+    pub fn bind<F>(
+        enabled: Option<bool>,
+        binary_path: String,
+        profile_scope: impl Into<String>,
+        mut secret: F,
+    ) -> Option<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let config = BitwardenConfig {
+            enabled,
+            binary_path,
+        };
+        if !config.is_enabled() {
+            return None;
+        }
+        let env_snapshot = BW_ENV_KEEP
+            .iter()
+            .filter_map(|name| {
+                bind_secret(&mut secret, name).map(|value| (name.to_string(), value))
+            })
+            .collect();
+        Some(Self::new(config, profile_scope).with_env_snapshot(env_snapshot))
+    }
+}
+
+impl std::fmt::Debug for BitwardenVaultBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitwardenVaultBackend")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl VaultBackend for BitwardenVaultBackend {
+    fn name(&self) -> &str {
+        BitwardenLoginBackend::NAME
+    }
+
+    fn display_name(&self) -> &str {
+        BitwardenLoginBackend::DISPLAY_NAME
+    }
+
+    fn needs_unlock(&self) -> bool {
+        true
+    }
+
+    fn is_unlocked(&self) -> bool {
+        // Live session-token lookup only, never a CLI spawn.
+        self.inner.is_unlocked()
+    }
+
+    fn list_items(&self) -> Result<Vec<VaultItemMeta>, CredentialVaultError> {
+        self.inner.list()
+    }
+
+    fn metadata_item(&self, handle: &str) -> Result<Option<VaultItemMeta>, CredentialVaultError> {
+        self.inner.metadata(handle)
+    }
+
+    fn resolve_secret(&self, handle: &str) -> Result<VaultSecret, CredentialVaultError> {
+        VaultSecret::login(self.inner.resolve_password(handle)?, None)
+    }
+
+    fn resolve_otp_code(&self, handle: &str) -> Result<Option<SecretString>, CredentialVaultError> {
+        Ok(self.inner.resolve_otp(handle))
+    }
+
+    fn unlock(&self, master: SecretString) -> Result<(), CredentialVaultError> {
+        self.inner.unlock(master)
     }
 }
 
@@ -1689,5 +1934,246 @@ mod tests {
         )
         .await;
         assert_eq!(out["error_type"], "fill_unavailable", "{out}");
+    }
+
+    // ── G2d manager adapters (fake CLIs, managers.rs test style) ────
+
+    #[cfg(unix)]
+    fn write_manager_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write fake cli");
+        let mut perm = std::fs::metadata(&path).expect("metadata").permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&path, perm).expect("chmod fake cli");
+        path
+    }
+
+    #[cfg(unix)]
+    fn manager_snapshot() -> Vec<(String, String)> {
+        vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), "/tmp".into()),
+            ("CANARY_SECRET".into(), "dummy-canary-value".into()),
+        ]
+    }
+
+    #[cfg(unix)]
+    const VAULT_MANAGER_OP_FAKE: &str = r#"#!/bin/sh
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+printf 'ARGV:%s\n' "$*" >> "$DIR/capture.txt"
+if [ -n "${CANARY_SECRET:-}" ]; then echo "canary:yes" >> "$DIR/capture.txt"; else echo "canary:no" >> "$DIR/capture.txt"; fi
+if [ "$1" = "signin" ]; then
+  IFS= read -r pw || pw=""
+  if [ "$pw" = "dummy-test-secret" ]; then echo "stdinmatch:yes" >> "$DIR/capture.txt"; printf 'dummy-op-session-token\n'; exit 0; fi
+  echo "stdinmatch:no" >> "$DIR/capture.txt"; echo "signin rejected" >&2; exit 1
+fi
+if [ "$1" = "item" ] && [ "$2" = "list" ]; then cat "$DIR/op-list.json"; exit 0; fi
+if [ "$1" = "item" ] && [ "$2" = "get" ]; then
+  case "$*" in *"--otp"*) printf '123456\n';; *) printf 'dummy-login-password\n';; esac
+  exit 0
+fi
+echo "unexpected argv" >&2; exit 1
+"#;
+
+    #[cfg(unix)]
+    const VAULT_MANAGER_BW_FAKE: &str = r#"#!/bin/sh
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+printf 'ARGV:%s\n' "$*" >> "$DIR/capture.txt"
+if [ -n "${CANARY_SECRET:-}" ]; then echo "canary:yes" >> "$DIR/capture.txt"; else echo "canary:no" >> "$DIR/capture.txt"; fi
+if [ "$1" = "unlock" ]; then
+  if [ "${HERMES_BW_MASTER:-}" = "dummy-test-secret" ]; then echo "bwmastermatch:yes" >> "$DIR/capture.txt"; printf 'dummy-bw-session-token\n'; exit 0; fi
+  echo "bwmastermatch:no" >> "$DIR/capture.txt"; echo "unlock rejected" >&2; exit 1
+fi
+if [ "$1" = "list" ]; then cat "$DIR/bw-list.json"; exit 0; fi
+if [ "$1" = "get" ] && [ "$2" = "password" ]; then printf 'dummy-login-password\n'; exit 0; fi
+if [ "$1" = "get" ] && [ "$2" = "totp" ]; then printf '654321\n'; exit 0; fi
+echo "unexpected argv" >&2; exit 1
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_manager_onepassword_adapter_unlocks_lists_resolves_and_mints_otp() {
+        use hermes_browser::credential_vault::managers::{OnePasswordConfig, OnePasswordSecrets};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = write_manager_executable(dir.path(), "op", VAULT_MANAGER_OP_FAKE);
+        std::fs::write(
+            dir.path().join("op-list.json"),
+            r#"[{"id":"opitem1","title":"Example","additional_information":"alice@example.com","vault":{"id":"vault1"},"urls":[{"href":"https://example.com/login"}]}]"#,
+        )
+        .expect("write op list");
+        let profile = format!("{}-op-adapter", dir.path().display());
+        let backend = OnePasswordVaultBackend::new(
+            OnePasswordConfig {
+                binary_path: bin.display().to_string(),
+                account: "myacct".to_string(),
+                ..Default::default()
+            },
+            OnePasswordSecrets::default(),
+            profile,
+        )
+        .with_env_snapshot(manager_snapshot());
+
+        assert_eq!(backend.name(), "onepassword");
+        assert_eq!(backend.display_name(), "1Password");
+        assert!(backend.needs_unlock());
+        assert!(!backend.is_unlocked(), "locked before unlock");
+        assert!(
+            matches!(
+                backend.resolve_secret("op:opitem1"),
+                Err(CredentialVaultError::Locked)
+            ),
+            "locked adapter refuses resolution"
+        );
+
+        backend
+            .unlock(secret("dummy-test-secret"))
+            .expect("adapter unlock forwards master");
+        assert!(backend.is_unlocked(), "unlock flips adapter state");
+        let capture = std::fs::read_to_string(dir.path().join("capture.txt")).expect("capture");
+        assert!(
+            capture.contains("stdinmatch:yes"),
+            "master arrived on stdin"
+        );
+        assert!(
+            !capture.contains("dummy-test-secret"),
+            "master never in argv or capture"
+        );
+        assert!(capture.contains("canary:no"), "snapshot canary scrubbed");
+
+        let items = backend.list_items().expect("list");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].handle, "op:opitem1");
+        assert_eq!(items[0].label, "Example");
+        assert_eq!(items[0].identifier.as_deref(), Some("alice@example.com"));
+        assert!(
+            !format!("{items:?}").contains("dummy-login-password"),
+            "listing is metadata only"
+        );
+
+        let resolved = backend.resolve_secret("op:opitem1").expect("resolve");
+        assert_eq!(resolved.kind(), VaultKind::Login);
+        assert_eq!(
+            resolved.get("password").expect("password").expose_secret(),
+            "dummy-login-password"
+        );
+        assert!(
+            resolved.get("otp_secret").is_none(),
+            "manager payload carries no TOTP seed"
+        );
+
+        // The OTP override mints through the manager; the trait
+        // default (seed minting) would answer None here.
+        let code = backend
+            .resolve_otp_code("op:opitem1")
+            .expect("otp resolve")
+            .expect("manager-minted code");
+        assert_eq!(code.expose_secret(), "123456");
+
+        let refused = backend.save_login(
+            "https://example.com",
+            "Example",
+            "alice@example.com",
+            secret("dummy-save-pw"),
+        );
+        let refused = refused.expect_err("managers refuse saved logins");
+        assert!(
+            refused
+                .to_string()
+                .contains("1Password does not accept saved logins"),
+            "{refused}"
+        );
+        assert!(!refused.to_string().contains("dummy-save-pw"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_manager_bitwarden_adapter_unlocks_lists_resolves_and_mints_otp() {
+        use hermes_browser::credential_vault::managers::BitwardenConfig;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = write_manager_executable(dir.path(), "bw", VAULT_MANAGER_BW_FAKE);
+        std::fs::write(
+            dir.path().join("bw-list.json"),
+            r#"[{"id":"bwitem1","type":1,"name":"Example","login":{"username":"bob","uris":[{"uri":"https://example.com/login","match":1}]}}]"#,
+        )
+        .expect("write bw list");
+        let profile = format!("{}-bw-adapter", dir.path().display());
+        let backend = BitwardenVaultBackend::new(
+            BitwardenConfig {
+                binary_path: bin.display().to_string(),
+                ..Default::default()
+            },
+            profile,
+        )
+        .with_env_snapshot(manager_snapshot());
+
+        assert_eq!(backend.name(), "bitwarden");
+        assert_eq!(backend.display_name(), "Bitwarden");
+        assert!(backend.needs_unlock());
+        assert!(!backend.is_unlocked(), "locked before unlock");
+        assert!(
+            matches!(
+                backend.resolve_secret("bw:bwitem1"),
+                Err(CredentialVaultError::Locked)
+            ),
+            "locked adapter refuses resolution"
+        );
+
+        backend
+            .unlock(secret("dummy-test-secret"))
+            .expect("adapter unlock forwards master");
+        assert!(backend.is_unlocked(), "unlock flips adapter state");
+        let capture = std::fs::read_to_string(dir.path().join("capture.txt")).expect("capture");
+        assert!(
+            capture.contains("bwmastermatch:yes"),
+            "master arrived in child env"
+        );
+        assert!(
+            !capture.contains("dummy-test-secret"),
+            "master never in argv or capture"
+        );
+        assert!(capture.contains("canary:no"), "snapshot canary scrubbed");
+
+        let items = backend.list_items().expect("list");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].handle, "bw:bwitem1");
+        assert_eq!(items[0].label, "Example");
+        assert_eq!(items[0].identifier.as_deref(), Some("bob"));
+        assert!(
+            !format!("{items:?}").contains("dummy-login-password"),
+            "listing is metadata only"
+        );
+
+        let resolved = backend.resolve_secret("bw:bwitem1").expect("resolve");
+        assert_eq!(resolved.kind(), VaultKind::Login);
+        assert_eq!(
+            resolved.get("password").expect("password").expose_secret(),
+            "dummy-login-password"
+        );
+        assert!(
+            resolved.get("otp_secret").is_none(),
+            "manager payload carries no TOTP seed"
+        );
+
+        let code = backend
+            .resolve_otp_code("bw:bwitem1")
+            .expect("otp resolve")
+            .expect("manager-minted code");
+        assert_eq!(code.expose_secret(), "654321");
+
+        let refused = backend.save_login(
+            "https://example.com",
+            "Example",
+            "bob",
+            secret("dummy-save-pw"),
+        );
+        let refused = refused.expect_err("managers refuse saved logins");
+        assert!(
+            refused
+                .to_string()
+                .contains("Bitwarden does not accept saved logins"),
+            "{refused}"
+        );
+        assert!(!refused.to_string().contains("dummy-save-pw"));
     }
 }
