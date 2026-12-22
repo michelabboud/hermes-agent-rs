@@ -25,13 +25,15 @@
 //! authentication). CIMD, device flow and vendor exceptions are
 //! D5c work.
 
-// Staged surface: D4b (token store/refresh) and D5a (flows)
-// consume these items; until they land the only callers are the
-// discovery tests.
+// Staged surface: D5a (flows) and the C5 registration wiring
+// consume these items in production; until they land the
+// callers are the storage/discovery tests.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -46,6 +48,7 @@ use serde_json::{Map, Value};
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 
 pub(crate) mod discovery;
+pub(crate) mod storage;
 #[allow(unused_imports)]
 pub(crate) use discovery::{OAuthMetadata, discover_oauth};
 
@@ -709,4 +712,106 @@ pub(crate) fn pkce_config(
 /// requests (RFC 8707 audience binding; D4b/D5a forms).
 pub(crate) fn token_resource_param(metadata: &OAuthMetadata) -> (&'static str, String) {
     ("resource", metadata.resource.clone())
+}
+
+/// Exact token binding for one MCP server (D4b): the logical
+/// server name its token file stem derives from, the
+/// D4a-discovered metadata (canonical resource, issuer, token
+/// endpoint), and the client identity paired with that issuer
+/// ([`bind_client`]'s outcome). A stored record is usable
+/// only when all three match the record's own binding —
+/// a changed resource origin, issuer, or client refuses the
+/// old bearer instead of redirecting it.
+pub(crate) struct ServerBinding {
+    pub(crate) server_name: String,
+    pub(crate) metadata: OAuthMetadata,
+    pub(crate) client_id: String,
+    pub(crate) client_secret: Option<SecretString>,
+}
+
+impl ServerBinding {
+    pub(crate) fn new(
+        server_name: impl Into<String>,
+        metadata: OAuthMetadata,
+        client_id: impl Into<String>,
+        client_secret: Option<SecretString>,
+    ) -> Self {
+        Self {
+            server_name: server_name.into(),
+            metadata,
+            client_id: client_id.into(),
+            client_secret,
+        }
+    }
+}
+
+impl std::fmt::Debug for ServerBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerBinding")
+            .field("server_name", &self.server_name)
+            .field("metadata", &self.metadata)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
+/// Agent-side [`hermes_tools::McpHttpAuth`] implementation
+/// (D4b): resolves the configured server URL to its
+/// [`ServerBinding`] by exact canonical resource match and
+/// asks the profile-bound [`storage::McpTokenStore`] for the
+/// bearer. A URL with no binding (changed origin, unmanaged
+/// server) yields no bearer — tokens are released only to
+/// the validated MCP origin they were bound for. No `Debug`:
+/// bindings carry a client secret.
+pub(crate) struct ProfileMcpHttpAuth {
+    store: storage::McpTokenStore,
+    bindings: HashMap<String, Arc<ServerBinding>>,
+}
+
+impl ProfileMcpHttpAuth {
+    /// Bind `bindings` against the store under `profile`,
+    /// refreshing over `http` with system DNS pinning.
+    pub(crate) fn new(
+        profile: impl Into<PathBuf>,
+        bindings: Vec<ServerBinding>,
+        http: Arc<dyn HttpTransport>,
+    ) -> Self {
+        Self::with_resolver(profile, bindings, http, system_host_resolver())
+    }
+
+    /// [`Self::new`] with an injected DNS resolver (the test
+    /// seam for [`HostResolver`]).
+    pub(crate) fn with_resolver(
+        profile: impl Into<PathBuf>,
+        bindings: Vec<ServerBinding>,
+        http: Arc<dyn HttpTransport>,
+        resolver: Arc<HostResolver>,
+    ) -> Self {
+        Self {
+            store: storage::McpTokenStore::with_resolver(profile, http, resolver),
+            bindings: bindings
+                .into_iter()
+                .map(|binding| (binding.metadata.resource.clone(), Arc::new(binding)))
+                .collect(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl hermes_tools::McpHttpAuth for ProfileMcpHttpAuth {
+    async fn bearer(&self, server_url: &str, after_401: bool) -> Result<Option<String>, String> {
+        let Some(parsed) = parse_url(server_url) else {
+            return Ok(None);
+        };
+        let Some(binding) = self.bindings.get(&parsed.canonical()) else {
+            return Ok(None);
+        };
+        self.store
+            .bearer_for(binding, after_401, storage::epoch_secs())
+            .await
+    }
 }

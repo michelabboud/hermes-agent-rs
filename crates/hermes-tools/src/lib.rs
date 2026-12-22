@@ -130,8 +130,9 @@ pub use image_generate::{
 };
 pub use kanban_tools::{KANBAN_ATTACHMENT_MAX_BYTES, KanbanWorkerBoard, store_kanban_artifact};
 pub use mcp_tools::{
-    DEFAULT_MCP_TOOL_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpServerConfig, mcp_prefixed_tool_name,
-    sanitize_mcp_name_component,
+    DEFAULT_MCP_TOOL_TIMEOUT_SECS, MCP_PROTOCOL_VERSION, McpElicitationSettings, McpHttpAuth,
+    McpSamplingSettings, McpServerConfig, McpServerRequestInjection, McpServerRequests,
+    mcp_prefixed_tool_name, sanitize_mcp_name_component,
 };
 pub use process_registry::{
     COMPLETION_OUTPUT_CHARS, DEFAULT_LOG_LINES, DEFAULT_WAIT_TIMEOUT_SECS, MAX_OUTPUT_CHARS,

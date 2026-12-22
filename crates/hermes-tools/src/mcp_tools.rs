@@ -1160,6 +1160,32 @@ fn initialize_handshake_caps(
     }
 }
 
+/// Injected OAuth bearer source for HTTP MCP servers (plan 08
+/// D4b): the agent-side profile store implements this seam so
+/// this crate never reads profile token files itself. The
+/// HTTP wire calls [`McpHttpAuth::bearer`] with the configured
+/// server URL before each request (and once more with
+/// `after_401: true` when the server answers 401 before any
+/// tool execution) and sends the returned token as
+/// `Authorization: Bearer …` to that validated MCP origin
+/// only. `Ok(None)` sends no bearer header. Implementations
+/// must keep tokens and failure details out of their error
+/// strings: errors surface (flattened and capped) in tool
+/// error payloads, so a failure reads as an authorization
+/// failure by name, never with credential material. When an
+/// auth source is bound it owns the `Authorization` header: a
+/// statically configured `Authorization` header is dropped at
+/// connect time in favor of the injected bearer.
+#[async_trait::async_trait]
+pub trait McpHttpAuth: Send + Sync {
+    /// Resolve the current bearer token for `server_url` (the
+    /// configured MCP endpoint URL as written in profile
+    /// config). With `after_401`, the previously returned
+    /// token was rejected by the server: invalidate and/or
+    /// refresh once and return the successor.
+    async fn bearer(&self, server_url: &str, after_401: bool) -> Result<Option<String>, String>;
+}
+
 /// HTTP transport settings carried from the resolved config to
 /// the client. Registration connects nothing; the HTTP wire
 /// stage consumes these settings when it opens the connection.
@@ -1177,6 +1203,9 @@ struct HttpSettings {
     /// across origins. D4's OAuth flows consume the flag.
     #[allow(dead_code)]
     strict_redirect_headers: bool,
+    /// Injected OAuth bearer source (D4b), when the caller
+    /// bound one at registration. Clone shares the source.
+    auth: Option<Arc<dyn McpHttpAuth>>,
 }
 
 /// Spawn details for one server, copied out of its resolved config
@@ -2171,7 +2200,36 @@ impl HermesToolRegistry {
     /// first call (a named error payload, retried on the next
     /// call); dropping this registry kills every spawned server.
     pub fn register_mcp_tools(&self, servers: Vec<McpServerConfig>) -> ContractsResult<()> {
-        self.register_mcp_tools_inner(servers, &McpServerRequestInjection::default())
+        self.register_mcp_tools_inner(servers, &McpServerRequestInjection::default(), None)
+    }
+
+    /// Like [`Self::register_mcp_tools`], with an injected
+    /// OAuth bearer source (D4b) shared by the registered
+    /// HTTP servers: every HTTP request asks the source for a
+    /// bearer token for its configured server URL and carries
+    /// it as `Authorization: Bearer …` (see [`McpHttpAuth`]).
+    /// Stdio servers ignore the source. Registration stays
+    /// lazy exactly as documented on
+    /// [`Self::register_mcp_tools`]; no token is fetched (and
+    /// no connection opened) at registration time.
+    pub fn register_mcp_tools_with_http_auth(
+        &self,
+        servers: Vec<McpServerConfig>,
+        auth: Arc<dyn McpHttpAuth>,
+    ) -> ContractsResult<()> {
+        self.register_mcp_tools_inner(servers, &McpServerRequestInjection::default(), Some(auth))
+    }
+
+    /// Like [`Self::register_mcp_tools_with_requests`], with
+    /// an injected OAuth bearer source (D4b) in addition to
+    /// the server-request host injection.
+    pub fn register_mcp_tools_with_requests_and_http_auth(
+        &self,
+        servers: Vec<McpServerConfig>,
+        requests: McpServerRequestInjection,
+        auth: Arc<dyn McpHttpAuth>,
+    ) -> ContractsResult<()> {
+        self.register_mcp_tools_inner(servers, &requests, Some(auth))
     }
 
     /// Like [`Self::register_mcp_tools`], with the D7a/D7b
@@ -2197,13 +2255,14 @@ impl HermesToolRegistry {
         servers: Vec<McpServerConfig>,
         requests: McpServerRequestInjection,
     ) -> ContractsResult<()> {
-        self.register_mcp_tools_inner(servers, &requests)
+        self.register_mcp_tools_inner(servers, &requests, None)
     }
 
     fn register_mcp_tools_inner(
         &self,
         servers: Vec<McpServerConfig>,
         requests: &McpServerRequestInjection,
+        http_auth: Option<Arc<dyn McpHttpAuth>>,
     ) -> ContractsResult<()> {
         let host_slot = requests.host_slot();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -2338,6 +2397,7 @@ impl HermesToolRegistry {
                     connect_timeout: config.connect_timeout,
                     read_timeout: config.read_timeout,
                     strict_redirect_headers: config.strict_redirect_headers,
+                    auth: http_auth.clone(),
                 })
             } else {
                 None

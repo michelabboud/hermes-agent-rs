@@ -37,14 +37,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use serde_json::Value;
 
 use super::{
-    Conn, HttpSettings, MAX_LINE_BYTES, MAX_PENDING_MESSAGES, RpcFailure, SpawnSpec, Wire,
-    http_header_is_reserved, http_header_is_valid, initialize_handshake, mcp_notice_text,
-    shutdown_conn,
+    Conn, HttpSettings, MAX_LINE_BYTES, MAX_PENDING_MESSAGES, McpHttpAuth, RpcFailure, SpawnSpec,
+    Wire, http_header_is_reserved, http_header_is_valid, initialize_handshake, mcp_notice_text,
+    short_error, shutdown_conn,
 };
 
 /// SSE framing (plan 08, task D2). Declared by path so D2 stays
@@ -237,6 +237,11 @@ struct PendingDelete {
     client: reqwest::Client,
     url: reqwest::Url,
     headers: HeaderMap,
+    /// Bound OAuth source (D4b), consulted once at drop time
+    /// so the DELETE carries the current bearer.
+    auth: Option<Arc<dyn McpHttpAuth>>,
+    /// Configured server URL passed to the auth source.
+    server_url: String,
 }
 
 /// The HTTP half of [`Wire`]: a bounded outbound queue feeding a
@@ -349,6 +354,11 @@ impl Drop for HttpWire {
         };
         handle.spawn(async move {
             let mut headers = delete.headers;
+            if let Ok(Some(value)) =
+                bearer_header_for(delete.auth.as_ref(), &delete.server_url, false).await
+            {
+                headers.insert(AUTHORIZATION, value);
+            }
             let Ok(id) = HeaderValue::from_str(&session_id) else {
                 return;
             };
@@ -375,6 +385,13 @@ struct WorkerCtx {
     session: Arc<Mutex<HttpSession>>,
     inbox: tokio::sync::mpsc::Receiver<HttpJob>,
     outbox: mpsc::SyncSender<Result<Value, String>>,
+    /// Bound OAuth bearer source (D4b), consulted per POST so
+    /// rotations are picked up without reconnecting.
+    auth: Option<Arc<dyn McpHttpAuth>>,
+    /// Configured MCP endpoint URL as written in profile
+    /// config: the key the auth source validates the request
+    /// origin against before releasing a bearer. Never logged.
+    server_url: String,
 }
 
 /// POST loop: jobs run sequentially in admission order (calls are
@@ -393,6 +410,46 @@ async fn worker_loop(mut ctx: WorkerCtx) {
 /// wedging the worker.
 fn push_outcome(ctx: &WorkerCtx, outcome: Result<Value, String>) {
     let _ = ctx.outbox.try_send(outcome);
+}
+
+/// Fetch one bearer header value from a bound auth source
+/// (D4b): `Ok(None)` when no source is bound or the source
+/// holds no token for this server URL (the request then goes
+/// out without an injected bearer). Source errors are
+/// flattened and capped ([`short_error`]) so no token
+/// material can surface through them; a token that is not
+/// header-safe is refused by name and never sent.
+async fn bearer_header_for(
+    auth: Option<&Arc<dyn McpHttpAuth>>,
+    server_url: &str,
+    after_401: bool,
+) -> Result<Option<HeaderValue>, String> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    let token = auth
+        .bearer(server_url, after_401)
+        .await
+        .map_err(|error| short_error(&error))?;
+    match token {
+        None => Ok(None),
+        Some(token) => HeaderValue::from_str(&format!("Bearer {token}"))
+            .map(Some)
+            .map_err(|_| "authorization token was not header-safe".to_owned()),
+    }
+}
+
+/// [`bearer_header_for`] for the POST worker, naming the
+/// server in any failure.
+async fn bearer_header(ctx: &WorkerCtx, after_401: bool) -> Result<Option<HeaderValue>, String> {
+    bearer_header_for(ctx.auth.as_ref(), &ctx.server_url, after_401)
+        .await
+        .map_err(|detail| {
+            format!(
+                "mcp server '{}' authorization failed: {detail}",
+                ctx.server_name
+            )
+        })
 }
 
 /// Name a failed POST without echoing the URL, headers, or body:
@@ -421,59 +478,109 @@ fn http_transport_error(server_name: &str, error: &reqwest::Error) -> String {
 /// `Timeout`. Anything pushed as `Err` is fatal for the
 /// connection; the caller drops it and reconnects on the next
 /// call. A `tools/call` is never replayed here.
+///
+/// OAuth bearer (D4b): with an auth source bound, each attempt
+/// carries `Authorization: Bearer …` from the source for the
+/// configured server URL. A 401 answer before any tool
+/// execution refreshes once (`after_401`) and retries the
+/// request once — safe for `initialize` and `tools/list`. A
+/// 401 on a sent `tools/call` instead refreshes once for the
+/// next call and fails this one by name: a sent tool call is
+/// never replayed, whatever the status.
 async fn worker_job(ctx: &WorkerCtx, job: HttpJob) {
     let remaining = job.deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return;
     }
-    // Wire-managed framing wins over configured headers via
-    // insert: the handshake requires exactly this `Accept` and a
-    // JSON body. (Registration already refuses session, protocol,
-    // and host overrides.)
-    let mut wire_headers = ctx.headers.clone();
-    wire_headers.insert(ACCEPT, HeaderValue::from_static(HTTP_ACCEPT));
-    wire_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    let (session_id, protocol_version, last_event_id) = ctx
-        .session
-        .lock()
-        .map(|session| {
-            (
-                session.id.clone(),
-                session.protocol_version.clone(),
-                session.last_event_id.clone(),
-            )
-        })
-        .unwrap_or_default();
-    if let Some(id) = session_id
-        && let Ok(value) = HeaderValue::from_str(&id)
-    {
-        wire_headers.insert(HeaderName::from_static("mcp-session-id"), value);
-    }
-    if let Some(version) = protocol_version
-        && let Ok(value) = HeaderValue::from_str(&version)
-    {
-        wire_headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
-    }
-    // The resumption id rides only alongside the session id it
-    // was scoped to; both were validated before storage.
-    if wire_headers.contains_key("mcp-session-id")
-        && let Some(last) = last_event_id
-        && let Ok(value) = HeaderValue::from_str(&last)
-    {
-        wire_headers.insert(HeaderName::from_static("last-event-id"), value);
-    }
-    let request = ctx
-        .client
-        .post(ctx.url.clone())
-        .headers(wire_headers)
-        .json(&job.body);
-    let mut response = match tokio::time::timeout(remaining, request.send()).await {
-        Err(_) => return,
-        Ok(Err(error)) => {
-            push_outcome(ctx, Err(http_transport_error(&ctx.server_name, &error)));
+    let is_tools_call = job.body.get("method").and_then(Value::as_str) == Some("tools/call");
+    let mut after_401 = false;
+    let mut response = loop {
+        let remaining = job.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return;
         }
-        Ok(Ok(response)) => response,
+        // Wire-managed framing wins over configured headers via
+        // insert: the handshake requires exactly this `Accept` and a
+        // JSON body. (Registration already refuses session, protocol,
+        // and host overrides.)
+        let mut wire_headers = ctx.headers.clone();
+        wire_headers.insert(ACCEPT, HeaderValue::from_static(HTTP_ACCEPT));
+        wire_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        match bearer_header(ctx, after_401).await {
+            Ok(Some(value)) => {
+                wire_headers.insert(AUTHORIZATION, value);
+            }
+            Ok(None) => {}
+            Err(detail) => {
+                push_outcome(ctx, Err(detail));
+                return;
+            }
+        }
+        let (session_id, protocol_version, last_event_id) = ctx
+            .session
+            .lock()
+            .map(|session| {
+                (
+                    session.id.clone(),
+                    session.protocol_version.clone(),
+                    session.last_event_id.clone(),
+                )
+            })
+            .unwrap_or_default();
+        if let Some(id) = session_id
+            && let Ok(value) = HeaderValue::from_str(&id)
+        {
+            wire_headers.insert(HeaderName::from_static("mcp-session-id"), value);
+        }
+        if let Some(version) = protocol_version
+            && let Ok(value) = HeaderValue::from_str(&version)
+        {
+            wire_headers.insert(HeaderName::from_static("mcp-protocol-version"), value);
+        }
+        // The resumption id rides only alongside the session id it
+        // was scoped to; both were validated before storage.
+        if wire_headers.contains_key("mcp-session-id")
+            && let Some(last) = last_event_id
+            && let Ok(value) = HeaderValue::from_str(&last)
+        {
+            wire_headers.insert(HeaderName::from_static("last-event-id"), value);
+        }
+        let request = ctx
+            .client
+            .post(ctx.url.clone())
+            .headers(wire_headers)
+            .json(&job.body);
+        let sent = match tokio::time::timeout(remaining, request.send()).await {
+            Err(_) => return,
+            Ok(Err(error)) => {
+                push_outcome(ctx, Err(http_transport_error(&ctx.server_name, &error)));
+                return;
+            }
+            Ok(Ok(response)) => response,
+        };
+        if sent.status() == StatusCode::UNAUTHORIZED && ctx.auth.is_some() {
+            if is_tools_call {
+                // Refresh once so the next call can succeed; this
+                // already-sent tools/call is never replayed.
+                let _ = bearer_header(ctx, true).await;
+                push_outcome(
+                    ctx,
+                    Err(format!(
+                        "mcp server '{}' authorization required (401); \
+                         the tool call was not replayed",
+                        ctx.server_name
+                    )),
+                );
+                return;
+            }
+            if !after_401 {
+                // 401 before any tool execution: refresh once
+                // and retry this request once with the new bearer.
+                after_401 = true;
+                continue;
+            }
+        }
+        break sent;
     };
     // Track the latest validated session id before the reply is
     // queued, so the handshake sees it as soon as `exchange`
@@ -956,6 +1063,12 @@ fn build_http_client(
 ) -> Result<(reqwest::Client, HeaderMap), String> {
     let mut headers = HeaderMap::new();
     for (header_name, header_value) in &http.headers {
+        // A bound OAuth source owns `Authorization` (D4b): a
+        // static configured value is dropped so it can never
+        // ride alongside (or instead of) the injected bearer.
+        if http.auth.is_some() && header_name.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
         if http_header_is_reserved(header_name) || !http_header_is_valid(header_name, header_value)
         {
             return Err(format!(
@@ -1017,6 +1130,8 @@ pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, 
         session: Arc::clone(&session),
         inbox: jobs_rx,
         outbox: tx,
+        auth: http.auth.clone(),
+        server_url: http.url.clone(),
     }));
     let mut conn = Conn {
         server_name: name.clone(),
@@ -1029,6 +1144,8 @@ pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, 
                 client: client.clone(),
                 url: endpoint.url.clone(),
                 headers: headers.clone(),
+                auth: http.auth.clone(),
+                server_url: http.url.clone(),
             }),
             handle: Some(handle.clone()),
         }),
@@ -1052,6 +1169,8 @@ pub(crate) fn connect_http(spec: &SpawnSpec, deadline: Instant) -> Result<Conn, 
                     session: Arc::clone(&session),
                     outbox: stream_outbox,
                     read_timeout: http.read_timeout,
+                    auth: http.auth.clone(),
+                    server_url: http.url.clone(),
                 })));
             }
             Ok(conn)
@@ -1108,9 +1227,14 @@ fn connect_sse(
         headers.clone(),
         server_name.to_string(),
         spec.timeout,
+        http.auth.clone(),
+        http.url.clone(),
     );
     handle.spawn(async move {
-        let opened = sse_open_stream(open.0, open.1, open.2, open.3, open.4, deadline).await;
+        let opened = sse_open_stream(
+            open.0, open.1, open.2, open.3, open.4, deadline, open.5, open.6,
+        )
+        .await;
         let _ = tx.send(opened);
     });
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1143,6 +1267,8 @@ fn connect_sse(
         session: Arc::clone(&session),
         inbox: jobs_rx,
         outbox: tx.clone(),
+        auth: http.auth.clone(),
+        server_url: http.url.clone(),
     }));
     let reader = handle.spawn(sse_reader_task(SseReaderCtx {
         server_name: server_name.to_string(),
@@ -1196,6 +1322,7 @@ struct OpenedSseStream {
 /// `endpoint` event, resolving the POST endpoint against the
 /// configured URL. Deadline-bounded; anything else the stream
 /// carries first is ignored.
+#[allow(clippy::too_many_arguments)] // one-shot opener; params mirror the connect inputs
 async fn sse_open_stream(
     client: reqwest::Client,
     url: reqwest::Url,
@@ -1203,6 +1330,8 @@ async fn sse_open_stream(
     server_name: String,
     tool_timeout: Duration,
     deadline: Instant,
+    auth: Option<Arc<dyn McpHttpAuth>>,
+    server_url: String,
 ) -> Result<OpenedSseStream, String> {
     let timed_out = || {
         format!(
@@ -1210,17 +1339,39 @@ async fn sse_open_stream(
              nothing was connected"
         )
     };
-    let mut get_headers = headers.clone();
-    get_headers.insert(ACCEPT, HeaderValue::from_static(SSE_ACCEPT));
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(timed_out());
-    }
-    let send = client.get(url.clone()).headers(get_headers).send();
-    let mut response = match tokio::time::timeout(remaining, send).await {
-        Err(_) => return Err(timed_out()),
-        Ok(Err(error)) => return Err(http_transport_error(&server_name, &error)),
-        Ok(Ok(response)) => response,
+    // The GET is safe to retry: a 401 with a bound auth
+    // source refreshes once and reopens with the new bearer
+    // (D4b), still before any tool execution.
+    let mut after_401 = false;
+    let mut response = loop {
+        let mut get_headers = headers.clone();
+        get_headers.insert(ACCEPT, HeaderValue::from_static(SSE_ACCEPT));
+        match bearer_header_for(auth.as_ref(), &server_url, after_401).await {
+            Ok(Some(value)) => {
+                get_headers.insert(AUTHORIZATION, value);
+            }
+            Ok(None) => {}
+            Err(detail) => {
+                return Err(format!(
+                    "mcp server '{server_name}' authorization failed: {detail}"
+                ));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        let send = client.get(url.clone()).headers(get_headers).send();
+        let sent = match tokio::time::timeout(remaining, send).await {
+            Err(_) => return Err(timed_out()),
+            Ok(Err(error)) => return Err(http_transport_error(&server_name, &error)),
+            Ok(Ok(response)) => response,
+        };
+        if sent.status() == StatusCode::UNAUTHORIZED && auth.is_some() && !after_401 {
+            after_401 = true;
+            continue;
+        }
+        break sent;
     };
     let status = response.status();
     if status.is_redirection() {
@@ -1403,6 +1554,10 @@ struct GetStreamCtx {
     session: Arc<Mutex<HttpSession>>,
     outbox: mpsc::SyncSender<Result<Value, String>>,
     read_timeout: Duration,
+    /// Bound OAuth bearer source (D4b) for the opening GET.
+    auth: Option<Arc<dyn McpHttpAuth>>,
+    /// Configured server URL passed to the auth source.
+    server_url: String,
 }
 
 /// Read the optional same-origin notification GET stream into
@@ -1414,6 +1569,11 @@ struct GetStreamCtx {
 async fn get_stream_task(ctx: GetStreamCtx) {
     let mut get_headers = ctx.headers.clone();
     get_headers.insert(ACCEPT, HeaderValue::from_static(SSE_ACCEPT));
+    // Best-effort stream: a bearer failure simply leaves the
+    // stream unopened, exactly like every other GET failure.
+    if let Ok(Some(value)) = bearer_header_for(ctx.auth.as_ref(), &ctx.server_url, false).await {
+        get_headers.insert(AUTHORIZATION, value);
+    }
     let (session_id, protocol_version) = ctx
         .session
         .lock()
@@ -1468,7 +1628,9 @@ async fn get_stream_task(ctx: GetStreamCtx) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DEFAULT_MCP_CONNECT_TIMEOUT_SECS, McpServerConfig, mcp_http_read_timeout};
+    use super::super::{
+        DEFAULT_MCP_CONNECT_TIMEOUT_SECS, McpHttpAuth, McpServerConfig, mcp_http_read_timeout,
+    };
     use crate::registry::HermesToolRegistry;
     use hermes_contracts::{ToolCall, ToolRegistry as _};
     use serde_json::{Value, json};
@@ -2546,5 +2708,253 @@ mod tests {
             envelope.to_string().contains("strict_redirect_headers"),
             "the refusal must name strict header mode: {envelope}"
         );
+    }
+
+    /// Stateful fake OAuth source: `token-1` until a refresh
+    /// (`after_401`) mints `token-2`, which plain fetches then
+    /// keep returning (the stored successor, as the agent-side
+    /// store behaves after publishing a rotation).
+    struct FakeBearerAuth {
+        refreshed: Arc<std::sync::atomic::AtomicBool>,
+        calls: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl McpHttpAuth for FakeBearerAuth {
+        async fn bearer(
+            &self,
+            _server_url: &str,
+            after_401: bool,
+        ) -> Result<Option<String>, String> {
+            self.calls.lock().expect("calls lock").push(after_401);
+            if after_401 {
+                self.refreshed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Some("token-2".to_string()));
+            }
+            Ok(Some(
+                if self.refreshed.load(std::sync::atomic::Ordering::SeqCst) {
+                    "token-2"
+                } else {
+                    "token-1"
+                }
+                .to_string(),
+            ))
+        }
+    }
+
+    fn fake_bearer_auth() -> (
+        Arc<FakeBearerAuth>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<Mutex<Vec<bool>>>,
+    ) {
+        let refreshed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(FakeBearerAuth {
+                refreshed: Arc::clone(&refreshed),
+                calls: Arc::clone(&calls),
+            }),
+            refreshed,
+            calls,
+        )
+    }
+
+    /// Bearer-gated MCP responder: initialize accepts either
+    /// token; `tools/list` accepts only `token-2`; `tools/call`
+    /// accepts only `token-2`, or rejects every call with 401
+    /// when `call_always_401` is set.
+    fn bearer_responder(call_always_401: bool) -> Responder {
+        Arc::new(move |request: &RecordedRequest| -> FakeResponse {
+            if request.method == "DELETE" && request.path == "/mcp" {
+                return FakeResponse {
+                    status: 200,
+                    reason: "OK",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+            }
+            if request.method != "POST" || request.path != "/mcp" {
+                return FakeResponse {
+                    status: 404,
+                    reason: "Not Found",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+            }
+            let message: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let auth = request.header("authorization").map(str::to_string);
+            let unauthorized = || FakeResponse {
+                status: 401,
+                reason: "Unauthorized",
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            match method {
+                "initialize" => {
+                    if !matches!(auth.as_deref(), Some("Bearer token-1" | "Bearer token-2")) {
+                        return unauthorized();
+                    }
+                    json_response(
+                        id,
+                        json!({
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {},
+                            "serverInfo": {"name": "fake-bearer", "version": "0.1"},
+                        }),
+                        vec![("Mcp-Session-Id".to_string(), "bearer-session".to_string())],
+                    )
+                }
+                "notifications/initialized" => FakeResponse {
+                    status: 202,
+                    reason: "Accepted",
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+                "tools/list" => {
+                    if auth.as_deref() != Some("Bearer token-2") {
+                        return unauthorized();
+                    }
+                    json_response(
+                        id,
+                        json!({"tools": [{
+                            "name": "echo",
+                            "description": "Echo the text",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {"text": {"type": "string"}},
+                                "required": ["text"],
+                            },
+                        }]}),
+                        Vec::new(),
+                    )
+                }
+                "tools/call" => {
+                    if call_always_401 || auth.as_deref() != Some("Bearer token-2") {
+                        return unauthorized();
+                    }
+                    let text = message
+                        .pointer("/params/arguments/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    json_response(
+                        id,
+                        json!({
+                            "content": [{"type": "text", "text": format!("echo:{text}")}],
+                            "isError": false,
+                        }),
+                        Vec::new(),
+                    )
+                }
+                _ => unauthorized(),
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_bearer_401_refreshes_once_before_tool_execution() {
+        let server = start_fake_server(bearer_responder(false)).await;
+        let (auth, _refreshed, calls) = fake_bearer_auth();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_http_auth(vec![http_config("bearerfake", &server)], auth)
+            .expect("http server registers lazily");
+
+        let discovered = dispatch(&registry, "mcp__bearerfake__call", json!({})).await;
+        assert_eq!(
+            discovered.get("is_error"),
+            Some(&Value::Bool(false)),
+            "discovery must recover from the 401 via one refresh: {discovered}"
+        );
+        assert!(registry.describe("mcp__bearerfake__echo").is_some());
+
+        let envelope = dispatch(&registry, "mcp__bearerfake__echo", json!({"text": "hi"})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        assert!(envelope.to_string().contains("echo:hi"), "{envelope}");
+        assert!(
+            !envelope.to_string().contains("token-"),
+            "bearer tokens must never surface: {envelope}"
+        );
+
+        let recorded_calls = calls.lock().expect("calls lock").clone();
+        assert_eq!(
+            recorded_calls.iter().filter(|after| **after).count(),
+            1,
+            "exactly one after-401 refresh may fire: {recorded_calls:?}"
+        );
+        let requests = server.requests.lock().expect("requests lock");
+        let list_auths: Vec<Option<String>> = requests
+            .iter()
+            .filter(|request| request.rpc_method().as_deref() == Some("tools/list"))
+            .map(|request| request.header("authorization").map(str::to_string))
+            .collect();
+        assert_eq!(
+            list_auths,
+            vec![
+                Some("Bearer token-1".to_string()),
+                Some("Bearer token-2".to_string())
+            ],
+            "tools/list retries once with the refreshed bearer"
+        );
+        let call_posts: Vec<&RecordedRequest> = requests
+            .iter()
+            .filter(|request| request.rpc_method().as_deref() == Some("tools/call"))
+            .collect();
+        assert_eq!(call_posts.len(), 1, "the tool call itself is sent once");
+        assert_eq!(
+            call_posts[0].header("authorization"),
+            Some("Bearer token-2"),
+            "the tool call carries the refreshed bearer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_tools_call_401_is_never_replayed() {
+        // Discovery refreshes to token-2 and lists fine, but
+        // every tools/call is rejected with 401: the call must
+        // fail by name after one refresh attempt and must
+        // never be resent.
+        let server = start_fake_server(bearer_responder(true)).await;
+        let (auth, _refreshed, calls) = fake_bearer_auth();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_http_auth(vec![http_config("call401", &server)], auth)
+            .expect("http server registers lazily");
+
+        let discovered = dispatch(&registry, "mcp__call401__call", json!({})).await;
+        assert_eq!(
+            discovered.get("is_error"),
+            Some(&Value::Bool(false)),
+            "discovery succeeds: {discovered}"
+        );
+        let envelope = dispatch(&registry, "mcp__call401__echo", json!({"text": "hi"})).await;
+        assert_eq!(
+            envelope.get("is_error"),
+            Some(&Value::Bool(true)),
+            "a 401 tool call must fail, never fake success: {envelope}"
+        );
+        assert!(
+            envelope
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("authorization"),
+            "the failure names authorization: {envelope}"
+        );
+        assert!(
+            !envelope.to_string().contains("token-"),
+            "bearer tokens must never surface: {envelope}"
+        );
+        assert!(
+            calls.lock().expect("calls lock").contains(&true),
+            "one refresh is attempted for the next call"
+        );
+        let requests = server.requests.lock().expect("requests lock");
+        let call_posts = requests
+            .iter()
+            .filter(|request| request.rpc_method().as_deref() == Some("tools/call"))
+            .count();
+        assert_eq!(call_posts, 1, "a sent tools/call is never replayed");
     }
 }
