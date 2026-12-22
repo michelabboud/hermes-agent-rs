@@ -15615,11 +15615,7 @@ fn publish_db_locked_with_link(
             format!("stale sidecars retained at {}", paths.join(", "))
         }
     };
-    let rollback = |moved: &[(PathBuf, PathBuf)]| {
-        if new_kanban {
-            // A board may have appeared after the absence check.
-            return retained(moved);
-        }
+    let restore_moved = |moved: &[(PathBuf, PathBuf)]| {
         let unrestored = moved
             .iter()
             .filter(|(live, old)| std::fs::rename(old, live).is_err())
@@ -15633,6 +15629,13 @@ fn publish_db_locked_with_link(
                 unrestored.join(", ")
             )
         }
+    };
+    let rollback = |moved: &[(PathBuf, PathBuf)]| {
+        if new_kanban {
+            // A board may have appeared after the absence check.
+            return retained(moved);
+        }
+        restore_moved(moved)
     };
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let live = with_file_suffix(target, suffix);
@@ -15684,11 +15687,24 @@ fn publish_db_locked_with_link(
                 ))?;
         }
         link_new(tmp, target).map_err(|e| {
-            format!(
-                "cannot create kanban database {} without replacing a board opened during restore ({e}); {}; already-published files were NOT rolled back",
-                target.display(),
-                retained(&moved_sidecars),
-            )
+            match std::fs::symlink_metadata(target) {
+                // A non-cooperating board appeared after the absence
+                // check (it bypassed the advisory open guard): leave
+                // the moved sidecars aside — renaming them back could
+                // clobber the new board's live sidecars.
+                Ok(_) => format!(
+                    "cannot create kanban database {} without replacing a board opened during restore ({e}); {}; already-published files were NOT rolled back",
+                    target.display(),
+                    retained(&moved_sidecars),
+                ),
+                // No board appeared: the link failed for another
+                // reason, so put the moved sidecars back.
+                Err(_) => format!(
+                    "cannot create kanban database {} ({e}); {}; already-published files were NOT rolled back",
+                    target.display(),
+                    restore_moved(&moved_sidecars),
+                ),
+            }
         })?;
         std::fs::remove_file(tmp).map_err(|e| {
             format!(
@@ -15956,6 +15972,34 @@ fn publish_staged_import(
             "staged backup contains no publishable files; nothing was published".to_owned(),
         );
     }
+    // Serialize with live board openers before probing any kanban
+    // destination: the `.open.lock` guard derives from the canonical DB
+    // path (the same lock pathname `KanbanDb::open` takes) and is held
+    // through publish and any rollback. Contention refuses here, before
+    // any sidecar moves; the existing SQLite import lock (live boards)
+    // and the no-clobber hard link (first creation) still apply below.
+    let mut board_open_guards = Vec::new();
+    for rel in &members {
+        if !rel.file_name().is_some_and(|name| name == "kanban.db") {
+            continue;
+        }
+        let target = profile_home.join(rel);
+        let parent = target.parent().expect("profile file has a parent");
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        let canonical = parent
+            .canonicalize()
+            .map_err(|e| format!("cannot resolve profile directory {}: {e}", parent.display()))?
+            .join("kanban.db");
+        let guard = hermes_kanban::try_lock_board_open(&canonical).map_err(|e| {
+            format!(
+                "cannot lock live kanban store {} for publish ({e}); close any open Hermes board and retry; nothing was published",
+                target.display()
+            )
+        })?;
+        board_open_guards.push(guard);
+    }
+    let _board_open_guards = board_open_guards;
     // Preflight every live destination before preparing or renaming files.
     let is_db_target = |target: &Path| -> Option<&'static str> {
         match target.file_name().and_then(|name| name.to_str()) {
@@ -27341,6 +27385,81 @@ mod tests {
             )?))
             .unwrap(),
             "live"
+        );
+    }
+
+    #[test]
+    fn restore_kanban_lifecycle_contention_leaves_board_and_sidecars() {
+        // A live opener holds only the advisory open guard (no SQLite
+        // handle): the staged import must refuse before probing or
+        // moving anything, leave sidecars in place, and publish
+        // nothing. Today restore proceeds here because it only locks
+        // the staged SQLite file when the destination is absent.
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        drop(kanban_with_restore_marker(
+            &home.path().join("kanban.db"),
+            "live",
+        ));
+        let live_main = std::fs::read(home.path().join("kanban.db")).unwrap();
+        std::fs::write(home.path().join("kanban.db-wal"), b"stale pages").unwrap();
+        std::fs::write(home.path().join("kanban.db-shm"), b"stale shm").unwrap();
+        drop(kanban_with_restore_marker(
+            &staging.path().join("kanban.db"),
+            "incoming",
+        ));
+        let _opener = hermes_kanban::try_lock_board_open(&home.path().join("kanban.db")).unwrap();
+
+        let error = publish_staged_import(home.path(), staging.path(), false, false).unwrap_err();
+        assert!(
+            error.contains("kanban") && error.contains("nothing was published"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("kanban.db")).unwrap(),
+            live_main,
+            "live board untouched on refusal"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("kanban.db-wal")).unwrap(),
+            b"stale pages",
+            "stale WAL left in place on refusal"
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("kanban.db-shm")).unwrap(),
+            b"stale shm",
+            "stale SHM left in place on refusal"
+        );
+        for leftover in [
+            "kanban.db.import-old",
+            "kanban.db.import-old-wal",
+            "kanban.db.import-old-shm",
+        ] {
+            assert!(
+                !home.path().join(leftover).exists(),
+                "no aside leftover on refusal: {leftover}"
+            );
+        }
+
+        // After the opener leaves, the same restore publishes:
+        // integrity holds on the staged board and no aside sidecar
+        // remains.
+        drop(_opener);
+        let published = publish_staged_import(home.path(), staging.path(), false, false).unwrap();
+        assert_eq!(published.files, 1);
+        assert!(
+            !home.path().join("kanban.db.import-old-wal").exists(),
+            "no .import-old-wal after publish"
+        );
+        let live = hermes_kanban::KanbanDb::open(&home.path().join("kanban.db")).unwrap();
+        assert_eq!(
+            live.with_connection(|conn| Ok(conn.query_row(
+                "SELECT value FROM restore_marker",
+                [],
+                |row| row.get::<_, String>(0)
+            )?))
+            .unwrap(),
+            "incoming"
         );
     }
 

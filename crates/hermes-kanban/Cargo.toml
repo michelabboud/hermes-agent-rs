@@ -11,6 +11,10 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4"] }
+# Already-locked workspace pin (hermes-config/hermes-cron direct;
+# flock(2) for the advisory board open-serialization lock in
+# src/db.rs). Edge-only addition, no new crate/version.
+libc = "0.2.191"
 
 [dev-dependencies]
 tempfile = "3.27.0"
