@@ -1036,9 +1036,25 @@ impl CuratorDriver {
         let known_for_wrap = known_now.clone();
         let home_for_wrap = home.clone();
         let inner_runner = runner.clone();
+        // Fence the turn's apply against concurrent cron writers:
+        // the wrapper takes the cron DB writer lock after the
+        // inner fork returns and before its protection reread, and
+        // parks the guard in this shared slot. The caller keeps the
+        // slot alive through the synchronous
+        // `run_consolidation_fork` apply, then drops it on every
+        // path (apply or refusal), so no hold ever leaks.
+        let consolidation_fence: Arc<std::sync::Mutex<Option<hermes_cron::WriterLockGuard>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let fence_for_wrap = consolidation_fence.clone();
         let wrapped_runner: Arc<hermes_skills::ConsolidationForkRunner> = Arc::new(
             move |req: &hermes_skills::ConsolidationForkRequest| {
                 inner_runner(req)?;
+                let guard = hermes_cron::try_acquire_writer_lock(&home_for_wrap.join("cron.db"))
+                    .map_err(|error| {
+                        format!(
+                            "cron references unreadable at consolidation apply ({error}); consolidation refused"
+                        )
+                    })?;
                 match cron_referenced_skill_names(&home_for_wrap, &known_for_wrap) {
                     Ok(set) => {
                         let mut newly: Vec<&str> = set
@@ -1046,18 +1062,25 @@ impl CuratorDriver {
                             .map(String::as_str)
                             .collect();
                         if newly.is_empty() {
+                            *fence_for_wrap
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner()) = Some(guard);
                             Ok(())
                         } else {
                             newly.sort_unstable();
+                            drop(guard);
                             Err(format!(
                                 "cron references changed during consolidation turn (newly protected: {}); consolidation refused",
                                 newly.join(", ")
                             ))
                         }
                     }
-                    Err(error) => Err(format!(
-                        "cron references unreadable at consolidation apply ({error}); consolidation refused"
-                    )),
+                    Err(error) => {
+                        drop(guard);
+                        Err(format!(
+                            "cron references unreadable at consolidation apply ({error}); consolidation refused"
+                        ))
+                    }
                 }
             },
         );
@@ -1075,8 +1098,18 @@ impl CuratorDriver {
             Some(&scanner),
         ) {
             Ok(fork) => fork,
-            Err(e) => return error_outcome(e),
+            Err(e) => {
+                consolidation_fence
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take();
+                return error_outcome(e);
+            }
         };
+        consolidation_fence
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
         let outcome = fork.outcome;
         let segment = format!(
             "llm: {} consolidated, {} refused",
@@ -1181,7 +1214,21 @@ impl CuratorDriver {
             }
         }
         // Re-read immediately before transitions in case a cron job
-        // was added while the snapshot ran.
+        // was added while the snapshot ran. The cron DB writer lock
+        // is taken first and held through the transitions, so a
+        // concurrent writer cannot commit a new skill reference
+        // between the read and the apply (a read alone could miss
+        // its uncommitted job). Contention refuses on the existing
+        // path with the lock error. The sidecar lock needs no
+        // `cron.db`, so first creation is fenced too. Dropped right
+        // after the apply so the later consolidation stage can take
+        // its own fence (same-process flock would self-contend).
+        let cron_writer_fence = hermes_cron::try_acquire_writer_lock(&home.join("cron.db"))
+            .map_err(|error| {
+                format!(
+                    "cron references unreadable at apply ({error}); run aborted before any transition"
+                )
+            })?;
         let protected = match cron_referenced_skill_names(home, &known_names) {
             Ok(set) => set,
             Err(error) => {
@@ -1201,6 +1248,7 @@ impl CuratorDriver {
             false,
         )
         .map_err(|e| format!("transitions failed: {e}"))?;
+        drop(cron_writer_fence);
         let counts = outcome.counts.clone();
         // Consolidation stage (still under the claim; every gate
         // in tick_profile already passed, so no model call can
@@ -2661,6 +2709,67 @@ mod tests {
             serde_json::json!(0),
             "state not advanced as clean"
         );
+    }
+
+    #[test]
+    fn curator_archive_refuses_while_cron_writer_owned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        seed_skill(home, "old-one", NOW - 40 * 86_400);
+        write_due_state(home);
+        // A live cron writer holds the DB lock with an uncommitted
+        // reference: the reader sees no job, but the archive must
+        // still refuse rather than race the writer's commit.
+        let cron_db = home.join("cron.db");
+        let held = hermes_cron::try_acquire_writer_lock(&cron_db).expect("hold writer lock");
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Failed { error } = outcome else {
+            panic!("expected Failed (writer-held cron lock), got {outcome:?}");
+        };
+        assert!(
+            error.contains("cron references unreadable at apply"),
+            "{error}"
+        );
+        assert!(error.contains("writer lock"), "{error}");
+        assert!(
+            home.join("skills/old-one/SKILL.md").exists(),
+            "stale skill must not move while the cron writer holds the lock"
+        );
+        assert_eq!(ledger_state(home, "old-one"), "active");
+        assert_eq!(
+            read_state(home)["run_count"],
+            serde_json::json!(0),
+            "state not advanced as clean"
+        );
+        drop(held);
+
+        // The writer commits a job referencing the skill; the next
+        // pass sees it and keeps the skill active.
+        let store = hermes_cron::CronStore::open(&cron_db).expect("cron store");
+        let mut job = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::interval(60).expect("schedule"),
+            "nightly review",
+        );
+        job.skills = vec!["old-one".to_owned()];
+        let now = jiff::Timestamp::new(NOW, 0)
+            .expect("timestamp")
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+        store.create_job(&job, &now).expect("create cron job");
+        drop(store);
+        let mut driver = driver_idle(home.to_path_buf(), f64::INFINITY);
+        let report = driver.tick_cycle_at(NOW);
+        let outcome = report.outcome_for("default").expect("outcome");
+        let CuratorProfileOutcome::Ran { counts, .. } = outcome else {
+            panic!("expected Ran (protected skill kept), got {outcome:?}");
+        };
+        assert_eq!(counts.archived, 0, "{outcome:?}");
+        assert!(
+            home.join("skills/old-one/SKILL.md").exists(),
+            "cron-referenced skill stays live"
+        );
+        assert_eq!(ledger_state(home, "old-one"), "active");
     }
 
     #[test]
