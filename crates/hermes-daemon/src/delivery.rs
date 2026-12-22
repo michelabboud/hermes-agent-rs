@@ -51,6 +51,9 @@ const MAX_RECEIPT_BYTES: usize = 1024;
 /// Obligation id segment between the reply id and the part index.
 const FINAL_SEGMENT: &str = "final";
 
+/// Obligation id prefix of an approval prompt, before the request id.
+const APPROVAL_SEGMENT: &str = "approval";
+
 /// Message the timeout path reports; also what [`is_transport_loss`]
 /// recognises, so a timeout always classifies as `uncertain`.
 const TIMEOUT_DETAIL: &str = "provider call timed out";
@@ -241,6 +244,51 @@ impl Outbox {
             );
         }
         Ok(receipts)
+    }
+
+    /// Deliver one approval prompt for pending request `request`.
+    ///
+    /// The prompt is one message or nothing: a reply the human can only
+    /// see in pieces is not something they can approve, so text over the
+    /// adapter's limit (or blank text) is refused before any obligation is
+    /// reserved. The obligation is `"approval:{request}"`, so a replayed
+    /// prompt for the same request is never sent twice. The text is never
+    /// recorded; the mailbox keeps only the obligation id and receipt.
+    pub async fn approval_prompt(
+        &self,
+        platform: &str,
+        route: &Route,
+        request: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        let adapter = self.adapter(platform)?;
+        let limits = adapter.limits();
+        if text.trim().is_empty() {
+            return Err(format!(
+                "approval prompt for {platform} is blank; nothing was sent"
+            ));
+        }
+        let units: usize = if limits.utf16 {
+            text.encode_utf16().count()
+        } else {
+            text.chars().count()
+        };
+        if units > limits.text {
+            return Err(format!(
+                "approval prompt is {units} units, over the {platform} limit of {}; \
+                 nothing was sent",
+                limits.text
+            ));
+        }
+        let obligation = format!("{APPROVAL_SEGMENT}:{request}");
+        self.send(
+            platform,
+            route,
+            &obligation,
+            None,
+            Part::Text(text.to_owned()),
+        )
+        .await
     }
 
     fn adapter(&self, platform: &str) -> Result<Arc<dyn PlatformAdapter>, String> {
@@ -728,6 +776,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delivery_approval_prompt_is_one_part_once() {
+        let rig = rig(small_limits(None), all_caps(), &[]);
+        let route = event(Some("7")).route;
+        expect_ids(&rig, &["approval:req1"]);
+        let receipt = rig
+            .outbox
+            .approval_prompt(PLATFORM, &route, "req1", "approve?")
+            .await
+            .unwrap();
+        assert_eq!(receipt, "r1");
+        let calls = rig.stub.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].thread.as_deref(), Some("7"));
+        assert_eq!(calls[0].state.as_deref(), Some("sending"));
+        assert_eq!(
+            state_of(&rig, "approval:req1"),
+            Some(("delivered".to_owned(), Some("r1".to_owned())))
+        );
+
+        // A replayed prompt answers from the durable row, never resends.
+        let again = rig
+            .outbox
+            .approval_prompt(PLATFORM, &route, "req1", "approve?")
+            .await
+            .unwrap();
+        assert_eq!(again, "r1");
+        assert_eq!(rig.stub.calls().len(), 1);
+
+        // Over the limit (10 units here) or blank: refused before any
+        // obligation is reserved, so nothing reaches the provider.
+        let long = rig
+            .outbox
+            .approval_prompt(PLATFORM, &route, "req2", "approve this?")
+            .await;
+        assert!(long.unwrap_err().contains("over the"));
+        let blank = rig
+            .outbox
+            .approval_prompt(PLATFORM, &route, "req3", "  \n ")
+            .await;
+        assert!(blank.is_err());
+        assert_eq!(state_of(&rig, "approval:req2"), None);
+        assert_eq!(state_of(&rig, "approval:req3"), None);
+        assert_eq!(rig.stub.calls().len(), 1);
+
+        // An unknown platform is refused without a reservation too.
+        assert!(
+            rig.outbox
+                .approval_prompt("nowhere", &route, "req4", "approve?")
+                .await
+                .is_err()
+        );
+        assert_eq!(state_of(&rig, "approval:req4"), None);
     }
 
     #[tokio::test]

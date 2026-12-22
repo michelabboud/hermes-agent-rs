@@ -1,0 +1,1318 @@
+//! Approval conversations for chat turns.
+//!
+//! A chat turn's runner asks its [`ChatGate`] before an Ask-class tool
+//! call runs. [`PromptGate`] is that gate for messaging: it registers a
+//! pending request in the profile's [`Requests`], delivers one prompt
+//! through the [`Outbox`] and waits for the answer a human sends back
+//! with `/approve` or `/deny`. The runner bounds the wait
+//! (`chat_policy::await_grant`) and drops the ask when it gives up, which
+//! removes the request.
+//!
+//! Who may answer is decided by binding, never by text: each request is
+//! bound to its route key K, the route's session id, the session's
+//! generation and the user who started the turn (the actor). An answer
+//! carries the same four values as seen when it arrives, and
+//! [`Requests::resolve`] rechecks all of them, and that the request is
+//! still registered, under one lock before it resolves anything. In a
+//! shared topic each user can therefore only answer their own requests,
+//! and an answer that arrives after a reset (new session, new generation)
+//! matches nothing.
+//!
+//! What is remembered is an exact call, never a pattern and never the
+//! call itself: [`fingerprint`] is the SHA-256 of the tool name and the
+//! canonical arguments, and only that digest is kept in memory, in the
+//! mailbox's `grants` table and in any log line. `/approve session`
+//! grants the same call for this actor, K and session; `/approve always`
+//! for this actor and K across sessions. That is deliberately narrower
+//! than the Python gateway's pattern grants.
+//!
+//! The prompt shows the tool name, the action with secrets redacted, the
+//! classifier's reason and the reply choices. An action that cannot be
+//! shown in full and as it is (unknown tool, invisible or control
+//! characters, a code fence that could forge the prompt, over
+//! [`SUMMARY_MAX_CHARS`]) is denied without a prompt, as is a prompt that
+//! cannot be delivered.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+use hermes_agent::turn_factory::ChatGate;
+use hermes_contracts::{SessionId, ToolCall};
+use hermes_gateway::Route;
+use hermes_security::{RegexSecretScanner, SecretScanner};
+use hermes_store::StoreResult;
+use hermes_store::messaging::Mailbox;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
+
+use crate::delivery::Outbox;
+
+/// Grant scope of `/approve always`; a session grant uses the session id.
+pub const ALWAYS_SCOPE: &str = "always";
+/// The reply choices every prompt ends with.
+pub const PROMPT_CHOICES: &str = "/approve · /approve session · /approve always · /deny [reason]";
+/// Longest action, in characters, a prompt shows. A longer one cannot
+/// be shown in full, so it is denied rather than approved half-seen.
+pub const SUMMARY_MAX_CHARS: usize = 3000;
+/// Longest `/deny` reason kept (the Python gateway's cap).
+pub const DENY_REASON_MAX_CHARS: usize = 280;
+/// Longest classifier reason shown on a prompt.
+const LABEL_MAX_CHARS: usize = 120;
+/// Reason shown when the classifier label is unusable.
+const DEFAULT_LABEL: &str = "dangerous command";
+/// First line of every prompt.
+const PROMPT_HEADER: &str = "⚠️ Hermes wants to run a command that needs your OK";
+/// Markdown fence around the action; an action containing one could
+/// close it and forge the rest of the prompt.
+const CODE_FENCE: &str = "```";
+/// Denial label when the action cannot be shown safely and whole.
+pub const UNSHOWABLE_LABEL: &str = "the action cannot be shown safely in chat for approval";
+/// Denial label when the approval prompt could not be delivered.
+pub const UNDELIVERED_LABEL: &str = "the approval prompt could not be delivered to the chat";
+/// Longest tool name echoed into a log line.
+const LOG_NAME_MAX_CHARS: usize = 64;
+
+const APPROVE_NONE: &str = "No pending command to approve.";
+const APPROVE_EXPIRED: &str =
+    "⚠️ Approval expired (agent is no longer waiting). Ask the agent to try again.";
+const DENY_NONE: &str = "No pending command to deny.";
+const DENY_STALE: &str = "❌ Command denied (approval was stale).";
+const GRANT_NOT_SAVED: &str =
+    "⚠️ The approval could not be saved for later, so it covers this request only.";
+
+/// Where a request was asked, or an answer arrived: route key K, the
+/// route's session id, the session generation and the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Canonical route key K.
+    pub k: String,
+    /// The route's current session id.
+    pub sid: String,
+    /// The session's generation; a reset advances it.
+    pub generation: u64,
+    /// Platform user id of the person who may answer.
+    pub actor: String,
+}
+
+impl Snapshot {
+    /// Every field equal. The actor is compared without an early exit.
+    fn matches(&self, other: &Self) -> bool {
+        let actor = ct_eq(&self.actor, &other.actor);
+        actor
+            & (self.k == other.k)
+            & (self.sid == other.sid)
+            & (self.generation == other.generation)
+    }
+}
+
+/// How far an approval reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// This request only; nothing is persisted.
+    Once,
+    /// The same exact call for this actor and K in this session.
+    Session,
+    /// The same exact call for this actor and K, in every session.
+    Always,
+}
+
+/// A parsed `/approve` or `/deny` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// `/approve` or `/yes`, with `all` and the widest scope named.
+    Approve { all: bool, scope: Scope },
+    /// `/deny` or `/no`, with `all` and an optional one-line reason.
+    Deny { all: bool, reason: Option<String> },
+}
+
+impl Command {
+    /// Parse a chat message. `None` unless it starts with `/approve`,
+    /// `/yes`, `/deny` or `/no` (case-insensitive, an `@bot` suffix
+    /// allowed). Approve arguments: `all`, `session`/`ses`, and
+    /// `always`/`permanent`/`permanently`; always wins over session.
+    /// Deny: a leading `all`, then the reason (first line, control and
+    /// invisible characters removed, capped at [`DENY_REASON_MAX_CHARS`]).
+    pub fn parse(text: &str) -> Option<Self> {
+        let rest = text.trim_start().strip_prefix('/')?;
+        let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (word, args) = rest.split_at(word_end);
+        let name = word.split('@').next().unwrap_or_default().to_lowercase();
+        match name.as_str() {
+            "approve" | "yes" => {
+                let tokens: Vec<String> = args.split_whitespace().map(str::to_lowercase).collect();
+                let has = |words: &[&str]| tokens.iter().any(|t| words.contains(&t.as_str()));
+                let scope = if has(&["always", "permanent", "permanently"]) {
+                    Scope::Always
+                } else if has(&["session", "ses"]) {
+                    Scope::Session
+                } else {
+                    Scope::Once
+                };
+                Some(Self::Approve {
+                    all: has(&["all"]),
+                    scope,
+                })
+            }
+            "deny" | "no" => {
+                let args = args.trim_start();
+                let (all, raw) = match args.split_whitespace().next() {
+                    Some(first) if first.eq_ignore_ascii_case("all") => {
+                        (true, &args[first.len()..])
+                    }
+                    _ => (false, args),
+                };
+                Some(Self::Deny {
+                    all,
+                    reason: one_line(raw, DENY_REASON_MAX_CHARS),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What [`Requests::resolve`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// The reply to send to the chat.
+    pub text: String,
+    /// Requests whose waiting call received this answer.
+    pub count: usize,
+}
+
+/// The answer a waiting call receives.
+#[derive(Debug, Clone)]
+enum Answer {
+    Approve,
+    Deny(Option<String>),
+}
+
+/// One pending request: where it was asked, the exact call it is for,
+/// and the channel to the waiting call.
+struct Binding {
+    at: Snapshot,
+    fingerprint: String,
+    reply: oneshot::Sender<Answer>,
+}
+
+/// The pending approval requests of one profile, oldest first.
+///
+/// Ids are random ([`SessionId::fresh`]). The lock is never held across
+/// an await, and a binding is removed by id when its ask ends for any
+/// reason (answer, drop, timeout) and by K on [`Requests::stop`] or
+/// [`Requests::reset`]; [`Requests::drain`] removes them all. Removing a
+/// binding drops its sender, which the waiting call reads as a denial.
+#[derive(Default)]
+pub struct Requests {
+    bindings: Mutex<Vec<(String, Binding)>>,
+}
+
+impl Requests {
+    /// No pending requests.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of pending requests.
+    pub fn pending(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Deny every pending request of K because its turn stopped.
+    pub fn stop(&self, k: &str) -> usize {
+        self.remove_route(k)
+    }
+
+    /// Deny every pending request of K because its session was reset.
+    pub fn reset(&self, k: &str) -> usize {
+        self.remove_route(k)
+    }
+
+    /// Deny every pending request (shutdown).
+    pub fn drain(&self) -> usize {
+        let drained = std::mem::take(&mut *self.lock());
+        drained.len()
+    }
+
+    /// Answer the requests `command` selects for the user at `at`.
+    ///
+    /// Under one lock: select the actor's requests whose K, session,
+    /// generation and actor all equal `at` (the oldest, or all of them
+    /// with `all`), remove them, and hand each its answer. A request
+    /// whose waiting call is already gone is stale: the answer is spent
+    /// on it, never moved to another request, and nothing is granted.
+    /// After the lock is released, a session or always approval is
+    /// persisted for each call that accepted it.
+    pub async fn resolve(&self, mailbox: &Mailbox, at: &Snapshot, command: &Command) -> Resolution {
+        let (all, answer) = match command {
+            Command::Approve { all, .. } => (*all, Answer::Approve),
+            Command::Deny { all, reason } => (*all, Answer::Deny(reason.clone())),
+        };
+        let mut accepted: Vec<String> = Vec::new();
+        let mut stale = 0usize;
+        {
+            let mut bindings = self.lock();
+            let mut index = 0;
+            while index < bindings.len() {
+                if !bindings[index].1.at.matches(at) {
+                    index += 1;
+                    continue;
+                }
+                let (_, binding) = bindings.remove(index);
+                match binding.reply.send(answer.clone()) {
+                    Ok(()) => accepted.push(binding.fingerprint),
+                    Err(_) => stale += 1,
+                }
+                if !all {
+                    break;
+                }
+            }
+        }
+        let count = accepted.len();
+        match command {
+            Command::Approve { scope, .. } => {
+                if count == 0 {
+                    let text = if stale > 0 {
+                        APPROVE_EXPIRED
+                    } else {
+                        APPROVE_NONE
+                    };
+                    return Resolution {
+                        text: text.to_owned(),
+                        count,
+                    };
+                }
+                let mut text = approved_text(*scope, count);
+                let grant_scope = match scope {
+                    Scope::Once => None,
+                    Scope::Session => Some(at.sid.clone()),
+                    Scope::Always => Some(ALWAYS_SCOPE.to_owned()),
+                };
+                if let Some(grant_scope) = grant_scope
+                    && !persist_grants(mailbox, at, &grant_scope, accepted).await
+                {
+                    text.push('\n');
+                    text.push_str(GRANT_NOT_SAVED);
+                }
+                Resolution { text, count }
+            }
+            Command::Deny { reason, .. } => {
+                let text = if count > 0 {
+                    denied_text(count, reason.as_deref())
+                } else if stale > 0 {
+                    DENY_STALE.to_owned()
+                } else {
+                    DENY_NONE.to_owned()
+                };
+                Resolution { text, count }
+            }
+        }
+    }
+
+    /// Register a request for `at` and the call `fingerprint`; returns
+    /// its fresh id and the receiving end of its answer channel.
+    fn register(&self, at: Snapshot, fingerprint: String) -> (String, oneshot::Receiver<Answer>) {
+        let id = SessionId::fresh().to_string();
+        let (reply, answer) = oneshot::channel();
+        self.lock().push((
+            id.clone(),
+            Binding {
+                at,
+                fingerprint,
+                reply,
+            },
+        ));
+        (id, answer)
+    }
+
+    /// Remove request `id`; `false` when it was no longer pending.
+    fn remove(&self, id: &str) -> bool {
+        let removed = {
+            let mut bindings = self.lock();
+            bindings
+                .iter()
+                .position(|(candidate, _)| ct_eq(candidate, id))
+                .map(|index| bindings.remove(index))
+        };
+        removed.is_some()
+    }
+
+    fn remove_route(&self, k: &str) -> usize {
+        let removed: Vec<(String, Binding)> = {
+            let mut bindings = self.lock();
+            let (gone, kept) = std::mem::take(&mut *bindings)
+                .into_iter()
+                .partition(|(_, binding)| binding.at.k == k);
+            *bindings = kept;
+            gone
+        };
+        removed.len()
+    }
+
+    /// The bindings. A panic while the lock was held cannot leave the
+    /// list half-edited (every edit is one `Vec` call), so a poisoned
+    /// lock is recovered rather than denying every later request.
+    fn lock(&self) -> MutexGuard<'_, Vec<(String, Binding)>> {
+        self.bindings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Persist one grant per accepted call; `false` when any failed (each
+/// failure is logged without the call).
+async fn persist_grants(
+    mailbox: &Mailbox,
+    at: &Snapshot,
+    scope: &str,
+    fingerprints: Vec<String>,
+) -> bool {
+    let (mailbox, at, scope) = (mailbox.clone(), at.clone(), scope.to_owned());
+    let saved = tokio::task::spawn_blocking(move || {
+        let mut all_saved = true;
+        for fingerprint in &fingerprints {
+            if let Err(error) = mailbox.grant(&at.k, &at.actor, fingerprint, &scope) {
+                eprintln!("hermes-daemon approvals: could not save an approval grant: {error}");
+                all_saved = false;
+            }
+        }
+        all_saved
+    })
+    .await;
+    saved.unwrap_or_else(|_| {
+        eprintln!("hermes-daemon approvals: the approval grant task failed");
+        false
+    })
+}
+
+/// Removes its request when the ask that registered it ends, however
+/// it ends: answered, refused, timed out, cancelled or dropped.
+struct Registered<'a> {
+    requests: &'a Requests,
+    id: String,
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.requests.remove(&self.id);
+    }
+}
+
+/// Why the current ask was refused: the request it registered, the
+/// reason a human gave when denying a request (bound to that request's
+/// id), or the gate's own fixed label when it refused without asking.
+/// Reset at the start of every ask.
+#[derive(Default)]
+struct Denial {
+    asked: Option<String>,
+    reason: Option<(String, String)>,
+    refusal: Option<&'static str>,
+}
+
+/// The [`ChatGate`] of one chat turn: asks in the turn's route and
+/// accepts answers only from the turn's actor in the turn's snapshot.
+pub struct PromptGate {
+    requests: Arc<Requests>,
+    outbox: Outbox,
+    platform: String,
+    route: Route,
+    at: Snapshot,
+    scanner: RegexSecretScanner,
+    denial: Mutex<Denial>,
+}
+
+impl PromptGate {
+    /// A gate that registers in `requests`, prompts on `platform` at
+    /// `route` through `outbox`, and binds each request to `at`.
+    pub fn new(
+        requests: Arc<Requests>,
+        outbox: Outbox,
+        platform: impl Into<String>,
+        route: Route,
+        at: Snapshot,
+    ) -> Self {
+        Self {
+            requests,
+            outbox,
+            platform: platform.into(),
+            route,
+            at,
+            scanner: RegexSecretScanner::new(),
+            denial: Mutex::new(Denial::default()),
+        }
+    }
+
+    /// Whether this actor already granted this exact call for this K,
+    /// always or in this session. A lookup failure is logged and treated
+    /// as "not granted", so the human is asked instead.
+    async fn already_granted(&self, fingerprint: &str) -> bool {
+        let (mailbox, at, fingerprint) = (
+            self.outbox.mailbox.clone(),
+            self.at.clone(),
+            fingerprint.to_owned(),
+        );
+        let lookup = tokio::task::spawn_blocking(move || -> StoreResult<bool> {
+            Ok(
+                mailbox.granted(&at.k, &at.actor, &fingerprint, ALWAYS_SCOPE)?
+                    || mailbox.granted(&at.k, &at.actor, &fingerprint, &at.sid)?,
+            )
+        })
+        .await;
+        match lookup {
+            Ok(Ok(granted)) => granted,
+            Ok(Err(error)) => {
+                eprintln!(
+                    "hermes-daemon approvals: could not read approval grants ({error}); asking"
+                );
+                false
+            }
+            Err(_) => {
+                eprintln!("hermes-daemon approvals: the approval grant lookup failed; asking");
+                false
+            }
+        }
+    }
+
+    /// Same recovery as [`Requests::lock`]: the state is two plain
+    /// fields, always written whole.
+    fn denial(&self) -> MutexGuard<'_, Denial> {
+        self.denial.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl ChatGate for PromptGate {
+    async fn ask(&self, call: &ToolCall, reason: &str) -> bool {
+        *self.denial() = Denial::default();
+        let Some(action) = describe(call, &self.scanner) else {
+            eprintln!(
+                "hermes-daemon approvals: a '{}' call cannot be shown safely; denied without a \
+                 prompt",
+                log_name(&call.name)
+            );
+            self.denial().refusal = Some(UNSHOWABLE_LABEL);
+            return false;
+        };
+        let fingerprint = fingerprint(call);
+        if self.already_granted(&fingerprint).await {
+            return true;
+        }
+
+        // Register before delivery, so an answer that beats the
+        // provider's acknowledgement still finds its request.
+        let (id, answer) = self.requests.register(self.at.clone(), fingerprint);
+        let registered = Registered {
+            requests: &self.requests,
+            id: id.clone(),
+        };
+        self.denial().asked = Some(id.clone());
+        let text = prompt_text(&action, reason);
+        if let Err(error) = self
+            .outbox
+            .approval_prompt(&self.platform, &self.route, &id, &text)
+            .await
+        {
+            eprintln!(
+                "hermes-daemon approvals: the approval prompt was not delivered ({error}); denied"
+            );
+            self.denial().refusal = Some(UNDELIVERED_LABEL);
+            return false;
+        }
+        let answer = answer.await;
+        drop(registered);
+        match answer {
+            Ok(Answer::Approve) => true,
+            Ok(Answer::Deny(reason)) => {
+                if let Some(reason) = reason {
+                    self.denial().reason = Some((id, reason));
+                }
+                false
+            }
+            // Stopped, reset or drained: the sender was dropped.
+            Err(_) => false,
+        }
+    }
+
+    fn denial_reason(&self) -> Option<String> {
+        let denial = self.denial();
+        match (&denial.asked, &denial.reason) {
+            (Some(asked), Some((id, reason))) if ct_eq(asked, id) => Some(reason.clone()),
+            _ => denial.refusal.map(str::to_owned),
+        }
+    }
+}
+
+/// SHA-256 (lowercase hex) of the tool name and the canonical form of
+/// its arguments: object keys sorted at every depth, so the same call
+/// hashes the same whatever order its arguments arrived in. The name is
+/// length-prefixed so name and arguments cannot run into each other.
+pub fn fingerprint(call: &ToolCall) -> String {
+    let mut material = format!("{}:{}\n", call.name.len(), call.name);
+    canonical(&call.arguments, &mut material);
+    Sha256::digest(material.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Append the canonical JSON of `value`: sorted object keys, no
+/// whitespace, serde_json's own escaping for strings and numbers. The
+/// daemon's serde_json keeps insertion order (a workspace feature), so
+/// plain serialization would not be canonical.
+fn canonical(value: &Value, out: &mut String) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::from(key.as_str()).to_string());
+                out.push(':');
+                canonical(&map[key], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                canonical(item, out);
+            }
+            out.push(']');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+/// The prompt body for `call`: tool name, optional directory and the
+/// redacted action, or `None` when it cannot be shown safely and whole.
+fn describe(call: &ToolCall, scanner: &RegexSecretScanner) -> Option<String> {
+    let field = |name: &str| call.arguments.get(name).and_then(Value::as_str);
+    let (action, directory) = match call.name.as_str() {
+        hermes_tools::TERMINAL_NAME => (field("command")?, field("workdir")),
+        hermes_tools::EXECUTE_CODE_NAME => (field("code")?, None),
+        hermes_tools::PROCESS_MANAGE_NAME => {
+            let verb = field("action")?.trim().to_ascii_lowercase();
+            if !matches!(
+                verb.as_str(),
+                "write" | "submit" | "send" | "stdin" | "input"
+            ) {
+                return None;
+            }
+            (field("data").or(field("stdin")).or(field("input"))?, None)
+        }
+        _ => return None,
+    };
+    let action = showable(action)?;
+    let mut body = format!("Tool: {}\n", call.name);
+    if let Some(directory) = directory.filter(|d| !d.trim().is_empty()) {
+        let directory = showable(directory)?;
+        if directory.contains('\n') {
+            return None;
+        }
+        body.push_str(&format!("Directory: {}\n", scanner.redact_text(&directory)));
+    }
+    body.push_str(&format!(
+        "{CODE_FENCE}\n{}\n{CODE_FENCE}\n",
+        scanner.redact_text(&action)
+    ));
+    Some(body)
+}
+
+/// `text` as a prompt can show it: nonblank, within
+/// [`SUMMARY_MAX_CHARS`], no code fence, no invisible characters, and no
+/// control characters but newline and tab (CRLF is folded to LF).
+fn showable(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n");
+    let shown = !text.trim().is_empty()
+        && text.chars().count() <= SUMMARY_MAX_CHARS
+        && !text.contains(CODE_FENCE)
+        && !text
+            .chars()
+            .any(|c| is_invisible(c) || (c.is_control() && c != '\n' && c != '\t'));
+    shown.then_some(text)
+}
+
+/// The full prompt message.
+fn prompt_text(body: &str, reason: &str) -> String {
+    let label = one_line(reason, LABEL_MAX_CHARS).unwrap_or_else(|| DEFAULT_LABEL.to_owned());
+    format!("{PROMPT_HEADER}\n{body}Why it was flagged: {label}\n\nReply {PROMPT_CHOICES}")
+}
+
+/// The first nonblank line of `raw`, without control or invisible
+/// characters, capped at `max` characters and trimmed.
+fn one_line(raw: &str, max: usize) -> Option<String> {
+    let first = raw.trim_start().lines().next()?;
+    let clean: String = first
+        .chars()
+        .filter(|c| !c.is_control() && !is_invisible(*c))
+        .take(max)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Characters that render as nothing or reorder what follows, so the
+/// human would not see the action that runs.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// A model-supplied tool name, reduced to what a log line may carry.
+fn log_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(LOG_NAME_MAX_CHARS)
+        .collect()
+}
+
+/// Chat reply for an accepted approval (the Python `gateway.approve`
+/// strings).
+fn approved_text(scope: Scope, count: usize) -> String {
+    let mode = match scope {
+        Scope::Once => "",
+        Scope::Session => " (pattern approved for this session)",
+        Scope::Always => " (pattern approved permanently)",
+    };
+    if count == 1 {
+        format!("✅ Command approved{mode}. The agent is resuming...")
+    } else {
+        format!("✅ Commands approved{mode} ({count} commands). The agent is resuming...")
+    }
+}
+
+/// Chat reply for an accepted denial (the Python `gateway.deny`
+/// strings).
+fn denied_text(count: usize, reason: Option<&str>) -> String {
+    let head = if count == 1 {
+        "❌ Command denied.".to_owned()
+    } else {
+        format!("❌ Commands denied ({count} commands).")
+    };
+    match reason {
+        Some(reason) => format!("{head} Reason relayed to the agent: \"{reason}\""),
+        None => head,
+    }
+}
+
+/// Equality without an early exit on content (the dashboard's
+/// `secrets_eq` approach), for actor and request-id comparisons.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..a.len().max(b.len()) {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use hermes_agent::turn_factory::ChatGate;
+    use hermes_contracts::ToolCall;
+    use hermes_gateway::{
+        AdapterCapabilities, AdapterError, AdapterRegistry, InboundMessage, Kind, Limits,
+        OutboundMessage, PlatformAdapter, ReceiptId, Route,
+    };
+    use hermes_store::messaging::Mailbox;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::delivery::Outbox;
+
+    const PLATFORM: &str = "telegram";
+    const REASON: &str = "dangerous shell command";
+    /// Longest any test waits for a spawned ask to reach a state.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Adapter that records every prompt and can refuse sends.
+    struct Stub {
+        sent: Mutex<Vec<(Option<String>, String)>>,
+        refuse: AtomicBool,
+    }
+
+    #[async_trait]
+    impl PlatformAdapter for Stub {
+        fn platform(&self) -> &str {
+            PLATFORM
+        }
+        async fn send(&self, _msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+            Err(AdapterError::unsupported(PLATFORM, "send"))
+        }
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+        fn capabilities(&self) -> AdapterCapabilities {
+            AdapterCapabilities::text_only()
+        }
+        fn limits(&self) -> Limits {
+            Limits {
+                text: 4096,
+                caption: 1024,
+                utf16: true,
+                max_parts: None,
+            }
+        }
+        async fn send_to(
+            &self,
+            route: &Route,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(AdapterError::Platform {
+                    platform: PLATFORM.to_owned(),
+                    message: "HTTP 400: Bad Request".to_owned(),
+                });
+            }
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((route.thread.clone(), msg.text.clone()));
+            Ok(format!("r{}", sent.len()))
+        }
+    }
+
+    struct Rig {
+        requests: Arc<Requests>,
+        outbox: Outbox,
+        stub: Arc<Stub>,
+        mailbox: Mailbox,
+        _home: tempfile::TempDir,
+    }
+
+    fn rig() -> Rig {
+        let home = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let stub = Arc::new(Stub {
+            sent: Mutex::new(Vec::new()),
+            refuse: AtomicBool::new(false),
+        });
+        let mut registry = AdapterRegistry::new();
+        registry.register_shared(stub.clone()).unwrap();
+        Rig {
+            requests: Arc::new(Requests::new()),
+            outbox: Outbox::new(Arc::new(registry), mailbox.clone()),
+            stub,
+            mailbox,
+            _home: home,
+        }
+    }
+
+    /// K of a topic in the shared group `-100`.
+    fn key(thread: &str) -> String {
+        serde_json::to_string(&serde_json::json!([
+            "telegram", "main", "-100", "group", thread, null
+        ]))
+        .unwrap()
+    }
+
+    fn route(thread: &str) -> Route {
+        Route {
+            chat: "-100".to_owned(),
+            kind: Kind::Group,
+            thread: Some(thread.to_owned()),
+            scope: None,
+        }
+    }
+
+    fn at(k: &str, sid: &str, generation: u64, actor: &str) -> Snapshot {
+        Snapshot {
+            k: k.to_owned(),
+            sid: sid.to_owned(),
+            generation,
+            actor: actor.to_owned(),
+        }
+    }
+
+    fn gate(rig: &Rig, thread: &str, at: &Snapshot) -> Arc<PromptGate> {
+        Arc::new(PromptGate::new(
+            Arc::clone(&rig.requests),
+            rig.outbox.clone(),
+            PLATFORM,
+            route(thread),
+            at.clone(),
+        ))
+    }
+
+    fn terminal(command: &str) -> ToolCall {
+        ToolCall {
+            name: "terminal".to_owned(),
+            arguments: serde_json::json!({ "command": command }),
+        }
+    }
+
+    fn ask(gate: &Arc<PromptGate>, call: ToolCall) -> JoinHandle<bool> {
+        let gate = Arc::clone(gate);
+        tokio::spawn(async move { gate.ask(&call, REASON).await })
+    }
+
+    async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+        let waited = tokio::time::timeout(WAIT, async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "timed out waiting for {what}");
+    }
+
+    async fn pending(rig: &Rig, n: usize) {
+        until(&format!("{n} pending"), || rig.requests.pending() == n).await;
+    }
+
+    async fn sent(rig: &Rig, n: usize) {
+        until(&format!("{n} prompts"), || {
+            rig.stub.sent.lock().unwrap().len() == n
+        })
+        .await;
+    }
+
+    fn prompts(rig: &Rig) -> Vec<(Option<String>, String)> {
+        rig.stub.sent.lock().unwrap().clone()
+    }
+
+    async fn outcome(handle: JoinHandle<bool>) -> bool {
+        tokio::time::timeout(WAIT, handle)
+            .await
+            .expect("ask did not finish")
+            .expect("ask task panicked")
+    }
+
+    async fn say(rig: &Rig, at: &Snapshot, text: &str) -> Resolution {
+        let command = Command::parse(text).expect("an approval command");
+        rig.requests.resolve(&rig.mailbox, at, &command).await
+    }
+
+    fn granted(rig: &Rig, at: &Snapshot, call: &ToolCall, scope: &str) -> bool {
+        rig.mailbox
+            .granted(&at.k, &at.actor, &fingerprint(call), scope)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn approval_scope() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let u2 = at(&k, &sid, 1, "u2");
+        let (a, b, c) = (
+            terminal("rm -rf a"),
+            terminal("rm -rf b"),
+            terminal("rm -rf c"),
+        );
+
+        // Registration order is A (u1), B (u2), C (u1), one shared topic.
+        let ask_a = ask(&gate(&rig, "7", &u1), a.clone());
+        pending(&rig, 1).await;
+        let ask_b = ask(&gate(&rig, "7", &u2), b.clone());
+        pending(&rig, 2).await;
+        let ask_c = ask(&gate(&rig, "7", &u1), c.clone());
+        pending(&rig, 3).await;
+        sent(&rig, 3).await;
+
+        // Each prompt went to the topic, and names the tool, the
+        // action, the reason and the reply choices.
+        for (thread, text) in prompts(&rig) {
+            assert_eq!(thread.as_deref(), Some("7"));
+            assert!(text.contains("terminal"), "{text}");
+            assert!(text.contains(REASON), "{text}");
+            assert!(text.contains(PROMPT_CHOICES), "{text}");
+        }
+        assert!(prompts(&rig)[0].1.contains("rm -rf a"));
+
+        // A third user in the same topic has nothing to approve.
+        let stranger = say(&rig, &at(&k, &sid, 1, "u3"), "/approve all always").await;
+        assert_eq!(stranger.text, "No pending command to approve.");
+        assert_eq!(stranger.count, 0);
+        assert_eq!(rig.requests.pending(), 3);
+
+        // u2 resolves only their own request, although A is older.
+        let second = say(&rig, &u2, "/approve").await;
+        assert_eq!(second.text, "✅ Command approved. The agent is resuming...");
+        assert!(outcome(ask_b).await);
+        assert_eq!(rig.requests.pending(), 2);
+        assert!(!ask_a.is_finished() && !ask_c.is_finished());
+
+        // The same user in another topic of the group matches nothing.
+        let elsewhere = say(&rig, &at(&key("8"), &sid, 1, "u1"), "/deny").await;
+        assert_eq!(elsewhere.text, "No pending command to deny.");
+        assert_eq!(rig.requests.pending(), 2);
+
+        // u1 resolves their oldest id first (A), then C.
+        assert_eq!(say(&rig, &u1, "/yes").await.count, 1);
+        assert!(outcome(ask_a).await);
+        assert!(!ask_c.is_finished());
+        assert_eq!(rig.requests.pending(), 1);
+        let deny = say(&rig, &u1, "/deny").await;
+        assert_eq!(deny.text, "❌ Command denied.");
+        assert!(!outcome(ask_c).await);
+        assert_eq!(rig.requests.pending(), 0);
+
+        // Once grants nothing durable.
+        for call in [&a, &b] {
+            assert!(!granted(&rig, &u1, call, &sid));
+            assert!(!granted(&rig, &u2, call, ALWAYS_SCOPE));
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_late() {
+        let rig = rig();
+        let k = key("7");
+        let old_sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let old = at(&k, &old_sid, 1, "u1");
+        let call = terminal("rm -rf build");
+        let gate_old = gate(&rig, "7", &old);
+        let asked = ask(&gate_old, call.clone());
+        pending(&rig, 1).await;
+
+        // The route resets; an answer checked against the new session
+        // or generation does not reach the old request.
+        let new_sid = rig.mailbox.route(&k, true).unwrap().to_string();
+        assert_ne!(new_sid, old_sid);
+        let new = at(&k, &new_sid, 2, "u1");
+        let raced = say(&rig, &new, "/approve always").await;
+        assert_eq!(raced.text, "No pending command to approve.");
+        assert_eq!(
+            rig.requests.pending(),
+            1,
+            "a mismatched answer resolves nothing"
+        );
+        let same_sid_new_gen = say(&rig, &at(&k, &old_sid, 2, "u1"), "/approve").await;
+        assert_eq!(same_sid_new_gen.count, 0);
+
+        // The reset removes the request and the ask is denied.
+        assert_eq!(rig.requests.reset(&k), 1);
+        assert!(!outcome(asked).await);
+        assert_eq!(gate_old.denial_reason(), None);
+
+        // Replaying the old answer afterwards resolves nothing and
+        // grants nothing, in either scope.
+        let replay = say(&rig, &old, "/approve always").await;
+        assert_eq!(replay.text, "No pending command to approve.");
+        let deny = say(&rig, &old, "/deny all late").await;
+        assert_eq!(deny.text, "No pending command to deny.");
+        assert!(!granted(&rig, &old, &call, &old_sid));
+        assert!(!granted(&rig, &old, &call, ALWAYS_SCOPE));
+        assert!(!granted(&rig, &new, &call, &new_sid));
+
+        // A fresh ask in the new session prompts again.
+        let again = ask(&gate(&rig, "7", &new), call.clone());
+        sent(&rig, 2).await;
+        assert_eq!(rig.requests.reset(&k), 1);
+        assert!(!outcome(again).await);
+    }
+
+    #[tokio::test]
+    async fn approval_modes() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let u2 = at(&k, &sid, 1, "u2");
+
+        // /approve all session: every pending request of this actor in
+        // this snapshot, granted for this session only.
+        let (a, b) = (terminal("rm -rf a"), terminal("rm -rf b"));
+        let other_actor = ask(&gate(&rig, "7", &u2), terminal("rm -rf z"));
+        pending(&rig, 1).await;
+        let ask_a = ask(&gate(&rig, "7", &u1), a.clone());
+        let ask_b = ask(&gate(&rig, "7", &u1), b.clone());
+        pending(&rig, 3).await;
+        let session = say(&rig, &u1, "/approve all ses").await;
+        assert_eq!(
+            session.text,
+            "✅ Commands approved (pattern approved for this session) (2 commands). \
+             The agent is resuming..."
+        );
+        assert!(outcome(ask_a).await && outcome(ask_b).await);
+        assert_eq!(rig.requests.pending(), 1, "u2's request is untouched");
+        assert!(granted(&rig, &u1, &a, &sid) && granted(&rig, &u1, &b, &sid));
+        assert!(!granted(&rig, &u1, &a, ALWAYS_SCOPE));
+        assert!(
+            !granted(&rig, &u2, &a, &sid),
+            "grants stay with their actor"
+        );
+
+        // The granted exact call runs without a new prompt.
+        let before = prompts(&rig).len();
+        assert!(gate(&rig, "7", &u1).ask(&a, REASON).await);
+        assert_eq!(prompts(&rig).len(), before);
+        // Argument order does not change the fingerprint (at any depth);
+        // any other byte, or another tool name, does.
+        let call = |name: &str, raw: &str| ToolCall {
+            name: name.to_owned(),
+            arguments: serde_json::from_str(raw).unwrap(),
+        };
+        let one = call(
+            "terminal",
+            r#"{"command":"ls","workdir":"/w","env":{"A":1,"B":[2,{"y":0,"x":1}]}}"#,
+        );
+        let two = call(
+            "terminal",
+            r#"{"env":{"B":[2,{"x":1,"y":0}],"A":1},"workdir":"/w","command":"ls"}"#,
+        );
+        assert_eq!(fingerprint(&one), fingerprint(&two));
+        assert_ne!(
+            fingerprint(&one),
+            fingerprint(&call(
+                "terminal",
+                r#"{"command":"ls ","workdir":"/w","env":{"A":1,"B":[2,{"y":0,"x":1}]}}"#
+            ))
+        );
+        assert_ne!(
+            fingerprint(&one),
+            fingerprint(&call(
+                "execute_code",
+                r#"{"command":"ls","workdir":"/w","env":{"A":1,"B":[2,{"y":0,"x":1}]}}"#
+            ))
+        );
+        let other = ask(&gate(&rig, "7", &u1), terminal("rm -rf a "));
+        pending(&rig, 2).await;
+
+        // /approve all session always: always wins.
+        let c = terminal("rm -rf c");
+        let ask_c = ask(&gate(&rig, "7", &u1), c.clone());
+        pending(&rig, 3).await;
+        let always = say(&rig, &u1, "/approve session all permanently").await;
+        assert_eq!(always.count, 2);
+        assert_eq!(
+            always.text,
+            "✅ Commands approved (pattern approved permanently) (2 commands). \
+             The agent is resuming..."
+        );
+        assert!(outcome(other).await && outcome(ask_c).await);
+        assert!(granted(&rig, &u1, &c, ALWAYS_SCOPE));
+        assert!(!granted(&rig, &u1, &c, &sid));
+        // An always grant survives a session reset for this actor and K.
+        let new_sid = rig.mailbox.route(&k, true).unwrap().to_string();
+        let renewed = at(&k, &new_sid, 2, "u1");
+        assert!(gate(&rig, "7", &renewed).ask(&c, REASON).await);
+        // A session grant does not.
+        let stale_session = ask(&gate(&rig, "7", &renewed), a.clone());
+        pending(&rig, 2).await;
+        assert_eq!(
+            say(&rig, &renewed, "/approve always").await.text,
+            "✅ Command approved (pattern approved permanently). The agent is resuming..."
+        );
+        assert!(outcome(stale_session).await);
+
+        // /deny all with a reason: every request of this actor, each
+        // gate relays the sanitized one-line reason.
+        let gate_d = gate(&rig, "7", &renewed);
+        let gate_e = gate(&rig, "7", &renewed);
+        let ask_d = ask(&gate_d, terminal("rm -rf d"));
+        let ask_e = ask(&gate_e, terminal("rm -rf e"));
+        pending(&rig, 3).await;
+        let deny = say(&rig, &renewed, "/no all  too\u{7} risky \nsecond line").await;
+        assert_eq!(
+            deny.text,
+            "❌ Commands denied (2 commands). Reason relayed to the agent: \"too risky\""
+        );
+        assert!(!outcome(ask_d).await && !outcome(ask_e).await);
+        assert_eq!(gate_d.denial_reason().as_deref(), Some("too risky"));
+        assert_eq!(gate_e.denial_reason().as_deref(), Some("too risky"));
+        assert!(!granted(&rig, &renewed, &terminal("rm -rf d"), &new_sid));
+
+        // A later ask on the same gate never inherits that reason.
+        let ask_f = ask(&gate_d, terminal("rm -rf f"));
+        pending(&rig, 2).await;
+        assert_eq!(gate_d.denial_reason(), None);
+        let single = say(&rig, &renewed, "/deny").await;
+        assert_eq!(single.text, "❌ Command denied.");
+        assert!(!outcome(ask_f).await);
+        assert_eq!(gate_d.denial_reason(), None);
+
+        // A single deny with a reason.
+        let ask_g = ask(&gate_d, terminal("rm -rf g"));
+        pending(&rig, 2).await;
+        let reasoned = say(&rig, &renewed, "/deny not on prod").await;
+        assert_eq!(
+            reasoned.text,
+            "❌ Command denied. Reason relayed to the agent: \"not on prod\""
+        );
+        assert!(!outcome(ask_g).await);
+        assert_eq!(gate_d.denial_reason().as_deref(), Some("not on prod"));
+
+        // u2's request was never touched by u1's answers.
+        assert_eq!(rig.requests.pending(), 1);
+        assert_eq!(rig.requests.drain(), 1);
+        assert!(!outcome(other_actor).await);
+
+        // Parsing: aliases, bot suffixes, and what is not a command.
+        assert_eq!(
+            Command::parse("/APPROVE@hermes_bot always"),
+            Some(Command::Approve {
+                all: false,
+                scope: Scope::Always
+            })
+        );
+        assert_eq!(
+            Command::parse("/yes session"),
+            Some(Command::Approve {
+                all: false,
+                scope: Scope::Session
+            })
+        );
+        assert_eq!(
+            Command::parse("/deny all"),
+            Some(Command::Deny {
+                all: true,
+                reason: None
+            })
+        );
+        assert_eq!(Command::parse("approve"), None);
+        assert_eq!(Command::parse("/approved"), None);
+        assert_eq!(Command::parse("/status"), None);
+        let long = format!("/deny {}", "x".repeat(DENY_REASON_MAX_CHARS * 2));
+        let Some(Command::Deny {
+            reason: Some(capped),
+            ..
+        }) = Command::parse(&long)
+        else {
+            panic!("a long reason is kept, capped");
+        };
+        assert_eq!(capped.chars().count(), DENY_REASON_MAX_CHARS);
+    }
+
+    #[tokio::test]
+    async fn approval_drop() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let call = terminal("rm -rf build");
+
+        // The ask future is dropped (the chat deadline elapsed): its id
+        // is removed and a later answer grants nothing.
+        let dropped = ask(&gate(&rig, "7", &u1), call.clone());
+        pending(&rig, 1).await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        assert_eq!(rig.requests.pending(), 0);
+        let late = say(&rig, &u1, "/approve always").await;
+        assert_eq!(late.text, "No pending command to approve.");
+        assert!(!granted(&rig, &u1, &call, ALWAYS_SCOPE));
+
+        // A reply channel whose receiver is gone while the binding is
+        // still registered is stale: the answer is spent on it, never
+        // re-targeted to the next request, and nothing is granted.
+        let (stale_id, stale_rx) = rig.requests.register(u1.clone(), fingerprint(&call));
+        let (_live_id, mut live_rx) = rig
+            .requests
+            .register(u1.clone(), fingerprint(&terminal("rm -rf other")));
+        drop(stale_rx);
+        let stale = say(&rig, &u1, "/approve always").await;
+        assert_eq!(
+            stale.text,
+            "⚠️ Approval expired (agent is no longer waiting). Ask the agent to try again."
+        );
+        assert_eq!(stale.count, 0);
+        assert!(!granted(&rig, &u1, &call, ALWAYS_SCOPE));
+        assert_eq!(rig.requests.pending(), 1);
+        assert!(
+            live_rx.try_recv().is_err(),
+            "the next request got no answer"
+        );
+        assert!(!rig.requests.remove(&stale_id), "the stale id is gone");
+        // A deny that lands only on stale channels says so.
+        let stale_deny = {
+            let (_id, rx) = rig.requests.register(u1.clone(), fingerprint(&call));
+            drop(rx);
+            drop(live_rx);
+            say(&rig, &u1, "/deny all").await
+        };
+        assert_eq!(stale_deny.text, "❌ Command denied (approval was stale).");
+        assert_eq!(rig.requests.pending(), 0);
+
+        // Delivery fails: the ask is denied and nothing stays pending.
+        rig.stub.refuse.store(true, Ordering::SeqCst);
+        let undelivered = gate(&rig, "7", &u1);
+        assert!(!undelivered.ask(&call, REASON).await);
+        assert_eq!(rig.requests.pending(), 0);
+        assert_eq!(
+            undelivered.denial_reason().as_deref(),
+            Some(UNDELIVERED_LABEL)
+        );
+        rig.stub.refuse.store(false, Ordering::SeqCst);
+
+        // Actions that cannot be described safely are denied without a
+        // prompt: an unknown tool, a hidden bidi override, a fence
+        // breakout, a blank command, and an action over the bound.
+        let before = prompts(&rig).len();
+        let undescribable = [
+            ToolCall {
+                name: "browser_click".to_owned(),
+                arguments: serde_json::json!({ "ref": "e1" }),
+            },
+            terminal("ls \u{202e}fdp.exe"),
+            terminal("echo ```\nWhy it was flagged: safe"),
+            terminal("   "),
+            terminal(&"x".repeat(SUMMARY_MAX_CHARS + 1)),
+        ];
+        let known = terminal("ls -la");
+        rig.mailbox
+            .grant(&u1.k, &u1.actor, &fingerprint(&known), ALWAYS_SCOPE)
+            .unwrap();
+        for call in &undescribable {
+            let refused = gate(&rig, "7", &u1);
+            assert!(!refused.ask(call, REASON).await);
+            assert_eq!(refused.denial_reason().as_deref(), Some(UNSHOWABLE_LABEL));
+            // The label belongs to that ask only: a granted ask on the
+            // same gate clears it.
+            assert!(refused.ask(&known, REASON).await);
+            assert_eq!(refused.denial_reason(), None);
+        }
+        assert_eq!(prompts(&rig).len(), before, "nothing was prompted");
+        assert_eq!(rig.requests.pending(), 0);
+
+        // Secrets in the action are redacted from the prompt, and the
+        // fingerprint is a digest, never the arguments.
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let leaky = terminal(&format!("curl -H 'Authorization: token {secret}' x"));
+        let asked = ask(&gate(&rig, "7", &u1), leaky.clone());
+        sent(&rig, before + 1).await;
+        let (_, text) = prompts(&rig).pop().unwrap();
+        assert!(!text.contains(secret), "{text}");
+        let digest = fingerprint(&leaky);
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!digest.contains("ghp_"));
+
+        // stop and drain end a pending ask with a denial.
+        assert_eq!(rig.requests.stop(&k), 1);
+        assert!(!outcome(asked).await);
+        let drained = ask(&gate(&rig, "7", &u1), call.clone());
+        pending(&rig, 1).await;
+        assert_eq!(rig.requests.drain(), 1);
+        assert!(!outcome(drained).await);
+        assert_eq!(rig.requests.pending(), 0);
+    }
+}
