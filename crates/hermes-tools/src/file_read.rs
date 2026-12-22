@@ -24,6 +24,7 @@ use tokio::io::AsyncReadExt;
 use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
 
 mod anydoc;
+mod notebook;
 mod ooxml;
 mod pdf;
 
@@ -58,7 +59,7 @@ const SIMILAR_SCAN_CAP: usize = 50;
 pub fn read_file_spec() -> ToolSpec {
     ToolSpec {
         name: READ_FILE_NAME.to_string(),
-        description: "Read a text file with line numbers and pagination. Extracts text from PDF documents (requires Poppler pdftotext), DOCX and XLSX documents, and PowerPoint and legacy Office documents (requires firecrawl-anydoc 0.2.4 in HERMES_ANYDOC_PYTHON). Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
+        description: "Read a text file with line numbers and pagination. Extracts text from PDF documents (requires Poppler pdftotext), DOCX and XLSX documents, Jupyter notebooks (.ipynb), and PowerPoint and legacy Office documents (requires firecrawl-anydoc 0.2.4 in HERMES_ANYDOC_PYTHON). Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Reads exceeding ~100K characters are truncated on a line boundary and return a next_offset; continue with offset to read the rest. Cannot read images/binary — use vision_analyze for images.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -169,6 +170,15 @@ async fn read_file_payload(base_dir: &Path, args: &Value) -> Value {
     // refusal below (the pre-existing guard order).
     if lower_suffix(&resolved.to_string_lossy()) == ".xlsx" && matches!(&probe, Probe::Regular(_)) {
         return read_xlsx_payload(path_arg, &resolved, offset, limit, raw_offset).await;
+    }
+
+    // Jupyter notebooks extract natively before the binary sniff, on
+    // the same bounded read; parse/render failures fall back to the
+    // ordinary text payload over the bounded bytes. Missing
+    // notebooks keep the missing-file path below.
+    if lower_suffix(&resolved.to_string_lossy()) == ".ipynb" && matches!(&probe, Probe::Regular(_))
+    {
+        return read_notebook_payload(path_arg, &resolved, offset, limit, raw_offset).await;
     }
 
     // PowerPoint and legacy Office extract through the anydoc helper
@@ -297,6 +307,29 @@ async fn read_xlsx_payload(
             "xlsx",
             &format!("document extraction worker failed: {error}"),
         )),
+    }
+}
+
+/// Bounded `.ipynb` read through native notebook extraction.
+/// Extraction failures fall back to the ordinary text payload over
+/// the already-bounded bytes (Python `_read_extracted_document`
+/// returns None for `.ipynb`); oversize stays the bounded read's
+/// document budget error and never re-reads unbounded.
+async fn read_notebook_payload(
+    path_arg: &str,
+    resolved: &Path,
+    offset: i64,
+    limit: i64,
+    raw_offset: i64,
+) -> Value {
+    let bytes = match read_bounded_document(path_arg, resolved, "ipynb").await {
+        Ok(bytes) => bytes,
+        Err(payload) => return payload,
+    };
+    let file_size = bytes.len() as u64;
+    match notebook::extract_notebook(&bytes, path_arg) {
+        Ok(text) => extracted_payload(&text, file_size, offset, limit, raw_offset),
+        Err(_) => assemble_text_payload(&bytes, file_size, offset, limit, raw_offset),
     }
 }
 
