@@ -7148,6 +7148,14 @@ pub trait ChatGate: Send + Sync {
     /// `reason` is a safe, fixed label from the classifier,
     /// never user or provider text.
     async fn ask(&self, call: &ToolCall, reason: &str) -> bool;
+    /// Grant (`true`) or refuse (`false`) one Ask-class call exactly
+    /// once: a stored grant must never resolve this ask, and no answer
+    /// to it is ever persisted. Gates without the capability answer
+    /// `false`, so the call fails closed. Same `reason` contract as
+    /// [`Self::ask`].
+    async fn ask_once(&self, _call: &ToolCall, _reason: &str) -> bool {
+        false
+    }
     /// Fixed local denial label for a refused call, when the
     /// gate has one. Arbitrary chat text never belongs here.
     fn denial_reason(&self) -> Option<String> {

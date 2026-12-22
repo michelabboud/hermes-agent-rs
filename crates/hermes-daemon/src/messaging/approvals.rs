@@ -26,6 +26,11 @@
 //! for this actor and K across sessions. That is deliberately narrower
 //! than the Python gateway's pattern grants.
 //!
+//! A once-only ask ([`ChatGate::ask_once`]) remembers its request the
+//! same way but never consults those grants, persists none, and is
+//! resolved only by an exact Once approval or a denial: a Session/Always
+//! answer leaves it pending.
+//!
 //! Platforms with action buttons deliver the same prompt with Once,
 //! Session, Always and Deny buttons through the adapter's `approval_to`
 //! verb: Telegram with its own, the others with its default, which offers
@@ -90,6 +95,9 @@ const SLASH_SCOPE: &str = "slash_confirm";
 pub const SLASH_CONFIRM_SECONDS: i64 = 300;
 /// The reply choices every prompt ends with.
 pub const PROMPT_CHOICES: &str = "/approve · /approve session · /approve always · /deny [reason]";
+/// The reply choices a once-only prompt ends with: no persistent scope
+/// is offered, because none could resolve it.
+pub const PROMPT_CHOICES_ONCE: &str = "/approve · /deny [reason]";
 /// Longest action, in characters, a prompt shows. A longer one cannot
 /// be shown in full, so it is denied rather than approved half-seen.
 pub const SUMMARY_MAX_CHARS: usize = 3000;
@@ -318,6 +326,10 @@ struct Binding {
     fingerprint: String,
     /// Set for a write, which only its review commands may answer.
     review: Option<Review>,
+    /// A once-only ask: a stored grant never resolves it, a
+    /// Session/Always answer never resolves it, and no answer to it is
+    /// ever persisted. Only an exact Once or a denial ends it.
+    once_only: bool,
     /// The provider's id of the delivered prompt, once known. A button
     /// press is accepted only on this message.
     message: Option<String>,
@@ -650,7 +662,23 @@ impl Requests {
             acknowledged,
         })
     }
+}
 
+/// Whether `command` may resolve `binding`. A once-only request is
+/// only ever resolved by an exact Once approval or a denial: a
+/// Session/Always scope skips it, so it stays pending and no grant is
+/// ever persisted for it. Anything else resolves as before.
+fn scope_resolves(command: &Command, binding: &Binding) -> bool {
+    if !binding.once_only {
+        return true;
+    }
+    match command {
+        Command::Deny { .. } => true,
+        Command::Approve { scope, .. } => matches!(scope, Scope::Once),
+    }
+}
+
+impl Requests {
     async fn resolve_inner(
         &self,
         mailbox: &Mailbox,
@@ -671,6 +699,7 @@ impl Requests {
                 let (id, binding) = &bindings[index];
                 let hit = binding.review.is_none()
                     & binding.at.matches(at)
+                    & scope_resolves(command, binding)
                     & target.is_none_or(|target| {
                         let id = ct_eq(id, target.id);
                         let message = binding
@@ -815,6 +844,7 @@ impl Requests {
                 at,
                 fingerprint,
                 review: Some(review),
+                once_only: false,
                 message: None,
                 reply,
             },
@@ -825,6 +855,29 @@ impl Requests {
     /// Register a request for `at` and the call `fingerprint`; returns
     /// its fresh id and the receiving end of its answer channel.
     fn register(&self, at: Snapshot, fingerprint: String) -> (String, oneshot::Receiver<Answer>) {
+        self.register_inner(at, fingerprint, false)
+    }
+
+    /// Register a once-only request for `at` and the call
+    /// `fingerprint`; returns its fresh id and the receiving end of its
+    /// answer channel. See [`Binding::once_only`].
+    fn register_once(
+        &self,
+        at: Snapshot,
+        fingerprint: String,
+    ) -> (String, oneshot::Receiver<Answer>) {
+        self.register_inner(at, fingerprint, true)
+    }
+
+    /// Register a request for `at` and the call `fingerprint`, once-only
+    /// or not; returns its fresh id and the receiving end of its answer
+    /// channel.
+    fn register_inner(
+        &self,
+        at: Snapshot,
+        fingerprint: String,
+        once_only: bool,
+    ) -> (String, oneshot::Receiver<Answer>) {
         let id = SessionId::fresh().to_string();
         let (reply, answer) = oneshot::channel();
         self.lock().push((
@@ -833,6 +886,7 @@ impl Requests {
                 at,
                 fingerprint,
                 review: None,
+                once_only,
                 message: None,
                 reply,
             },
@@ -1091,9 +1145,12 @@ impl PromptGate {
     }
 }
 
-#[async_trait]
-impl ChatGate for PromptGate {
-    async fn ask(&self, call: &ToolCall, reason: &str) -> bool {
+/// The shared ask flow of [`PromptGate`]: the same actor/call binding,
+/// delivery and wait as [`ChatGate::ask`]. A once-only ask registers a
+/// once-only request, shows Once and Deny only, and never consults
+/// stored grants; anything else is identical.
+impl PromptGate {
+    async fn ask_inner(&self, call: &ToolCall, reason: &str, once_only: bool) -> bool {
         *self.denial() = Denial::default();
         if let Some(area) = WriteArea::of(&call.name) {
             return match describe_write(area, &call.arguments, &self.scanner) {
@@ -1105,19 +1162,27 @@ impl ChatGate for PromptGate {
             return self.unshowable(call);
         };
         let fingerprint = fingerprint(call);
-        if self.already_granted(&fingerprint).await {
+        if !once_only && self.already_granted(&fingerprint).await {
             return true;
         }
 
         // Register before delivery, so an answer that beats the
         // provider's acknowledgement still finds its request.
-        let (id, answer) = self.requests.register(self.at.clone(), fingerprint);
+        let (id, answer) = if once_only {
+            self.requests.register_once(self.at.clone(), fingerprint)
+        } else {
+            self.requests.register(self.at.clone(), fingerprint)
+        };
         let registered = Registered {
             requests: &self.requests,
             id: id.clone(),
         };
         self.denial().asked = Some(id.clone());
-        let text = prompt_text(&action, reason);
+        let text = if once_only {
+            prompt_text_once(&action, reason)
+        } else {
+            prompt_text(&action, reason)
+        };
         match self
             .outbox
             .approval_prompt(&self.platform, &self.route, &id, &text)
@@ -1151,6 +1216,17 @@ impl ChatGate for PromptGate {
             // Stopped, reset or drained: the sender was dropped.
             Err(_) => false,
         }
+    }
+}
+
+#[async_trait]
+impl ChatGate for PromptGate {
+    async fn ask(&self, call: &ToolCall, reason: &str) -> bool {
+        self.ask_inner(call, reason, false).await
+    }
+
+    async fn ask_once(&self, call: &ToolCall, reason: &str) -> bool {
+        self.ask_inner(call, reason, true).await
     }
 
     fn denial_reason(&self) -> Option<String> {
@@ -1517,8 +1593,19 @@ fn showable(text: &str) -> Option<String> {
 
 /// The full prompt message.
 fn prompt_text(body: &str, reason: &str) -> String {
+    prompt_text_with(body, reason, PROMPT_CHOICES)
+}
+
+/// The full prompt message for a once-only ask: it offers Once and
+/// Deny only, because no persistent scope could resolve it.
+fn prompt_text_once(body: &str, reason: &str) -> String {
+    prompt_text_with(body, reason, PROMPT_CHOICES_ONCE)
+}
+
+/// The full prompt message ending in `choices`.
+fn prompt_text_with(body: &str, reason: &str, choices: &str) -> String {
     let label = one_line(reason, LABEL_MAX_CHARS).unwrap_or_else(|| DEFAULT_LABEL.to_owned());
-    format!("{PROMPT_HEADER}\n{body}Why it was flagged: {label}\n\nReply {PROMPT_CHOICES}")
+    format!("{PROMPT_HEADER}\n{body}Why it was flagged: {label}\n\nReply {choices}")
 }
 
 /// The first nonblank line of `raw`, without control or invisible
@@ -2860,5 +2947,79 @@ mod tests {
         assert_eq!(answers(&rig).len(), 2);
         assert_eq!(answers(&rig)[1].1, EXPIRED_BUTTON_TEXT);
         assert_eq!(rig.requests.pending(), 0);
+    }
+
+    /// A once-only ask is never resolved by a stored grant or by a
+    /// Session/Always answer; only an exact Once (or a denial) ends it,
+    /// and no answer persists a grant.
+    #[tokio::test]
+    async fn discord_once_approval_refuses_persistent_grant() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let call = terminal("rm -rf build");
+        // A persistent grant predates the ask.
+        rig.mailbox
+            .grant(&u1.k, &u1.actor, &fingerprint(&call), ALWAYS_SCOPE)
+            .unwrap();
+
+        let gate = gate(&rig, "7", &u1);
+        let asked = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            let call = call.clone();
+            async move { gate.ask_once(&call, REASON).await }
+        });
+        pending(&rig, 1).await;
+        sent(&rig, 1).await;
+        assert!(
+            !asked.is_finished(),
+            "a stored grant never resolves a once-only ask"
+        );
+
+        // The prompt offers Once and Deny only.
+        let id = rig.stub.approvals.lock().unwrap()[0].clone();
+        until("the prompt's message id is registered", || {
+            rig.requests.registered_message(&id).is_some()
+        })
+        .await;
+        let (_, text) = prompts(&rig).pop().expect("one prompt");
+        assert!(text.contains("/approve"), "{text}");
+        assert!(text.contains("/deny"), "{text}");
+        assert!(!text.contains("session"), "{text}");
+        assert!(!text.contains("always"), "{text}");
+
+        // An Always button resolves nothing; the request stays pending.
+        let always = callback_data(Choice::Always, &id).expect("fits");
+        let pressed = press(
+            &rig,
+            &u1,
+            &press_event(Some("r1"), "u1", "q-always", &always),
+        )
+        .await
+        .expect("ours");
+        assert_eq!(pressed.resolution.count, 0);
+        assert_eq!(rig.requests.pending(), 1);
+        assert!(!asked.is_finished());
+
+        // A typed persistent approval resolves nothing either.
+        let typed = say(&rig, &u1, "/approve always").await;
+        assert_eq!(typed.count, 0);
+        assert_eq!(rig.requests.pending(), 1);
+        assert!(!asked.is_finished());
+
+        // An exact Once resolves it, and persists no grant.
+        let once = callback_data(Choice::Once, &id).expect("fits");
+        let done = press(&rig, &u1, &press_event(Some("r1"), "u1", "q-once", &once))
+            .await
+            .expect("ours");
+        assert_eq!(done.resolution.count, 1);
+        assert!(outcome(asked).await);
+        assert_eq!(rig.requests.pending(), 0);
+        assert!(!granted(&rig, &u1, &call, &sid));
+        assert!(
+            granted(&rig, &u1, &call, ALWAYS_SCOPE),
+            "the earlier grant is untouched"
+        );
     }
 }
