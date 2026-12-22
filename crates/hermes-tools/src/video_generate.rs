@@ -3,13 +3,15 @@
 //! `agent/video_gen_provider.py` response contracts.
 //!
 //! Implemented providers (this build): `fal` (queue submit -> poll ->
-//! result URL, optional SeedVR upscale) and `deepinfra`
+//! result URL, optional SeedVR upscale), `deepinfra`
 //! (OpenAI-compatible create -> poll -> delivery URL or authenticated
-//! content download; see `deepinfra`). XAI/OpenRouter video, video
-//! edit/extend operations, and the Nous managed gateway (`nous`,
-//! which upstream forbids silently falling back from) are named
-//! `unsupported_provider` / rejection errors at call time — never fake
-//! success. Selection mirrors upstream `video_gen.provider`: the
+//! content download; see `deepinfra`), and `openrouter`
+//! (live-catalogue-clamped create -> poll -> authenticated content
+//! download at the configured origin; see `openrouter`). XAI video,
+//! video edit/extend operations, and the Nous managed gateway
+//! (`nous`, which upstream forbids silently falling back from) are
+//! named `unsupported_provider` / rejection errors at call time —
+//! never fake success. Selection mirrors upstream `video_gen.provider`: the
 //! registering layer resolves keys/bases/models into
 //! [`VideoGenToolConfig`]; this crate never reads env or config, and keys
 //! never appear in envelopes. The backend/model are user configuration,
@@ -51,23 +53,28 @@ use crate::image_generate::{
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
 
 mod deepinfra;
+mod openrouter;
 
 use deepinfra::{
     DEEPINFRA_MAX_POLLS, DEEPINFRA_POLL_INTERVAL, DeepInfraOutput, DeepInfraVideoClient,
     DeepInfraVideoRequest,
 };
+use openrouter::{
+    OPENROUTER_DEFAULT_BASE_URL, OPENROUTER_POLL_DEADLINE, OPENROUTER_POLL_INTERVAL,
+    OpenRouterCatalogCache, OpenRouterError, OpenRouterVideoClient, OpenRouterVideoRequest,
+};
 
 /// Canonical (upstream) tool name.
 pub const VIDEO_GENERATE_NAME: &str = "video_generate";
 /// Providers this build actually implements for video.
-pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 2] = ["fal", "deepinfra"];
+pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 3] = ["fal", "deepinfra", "openrouter"];
 /// Upstream video providers deliberately not ported here.
-pub const UNSUPPORTED_VIDEO_PROVIDERS: [&str; 3] = ["xai", "openrouter", "nous"];
+pub const UNSUPPORTED_VIDEO_PROVIDERS: [&str; 2] = ["xai", "nous"];
 /// Delivery-video download timeout (upstream `save_url_video` timeout).
 pub const VIDEO_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Resolved video tool configuration (see module docs). `providers` maps
-/// names to endpoints; `fal` and `deepinfra` are honoured by this build.
+/// names to endpoints; `fal`, `deepinfra` and `openrouter` are honoured by this build.
 #[derive(Clone)]
 pub struct VideoGenToolConfig {
     /// Provider name -> resolved endpoint.
@@ -88,6 +95,12 @@ pub struct VideoGenToolConfig {
     pub deepinfra_poll_interval: Duration,
     /// DeepInfra poll budget (tests shrink).
     pub deepinfra_max_polls: usize,
+    /// OpenRouter poll cadence (tests shrink to zero).
+    pub openrouter_poll_interval: Duration,
+    /// OpenRouter poll deadline (tests shrink).
+    pub openrouter_poll_deadline: Duration,
+    /// OpenRouter live-catalogue cache (300s TTL, shared across calls).
+    pub(crate) openrouter_catalog_cache: Arc<OpenRouterCatalogCache>,
     /// DNS resolver for provider-returned result URLs; `None` uses the
     /// system resolver ([`crate::url_guard::validate_public_https_url`]).
     pub dns_resolver: Option<Arc<crate::url_guard::DnsResolver>>,
@@ -111,6 +124,9 @@ impl VideoGenToolConfig {
             max_polls: FAL_VIDEO_MAX_POLLS,
             deepinfra_poll_interval: DEEPINFRA_POLL_INTERVAL,
             deepinfra_max_polls: DEEPINFRA_MAX_POLLS,
+            openrouter_poll_interval: OPENROUTER_POLL_INTERVAL,
+            openrouter_poll_deadline: OPENROUTER_POLL_DEADLINE,
+            openrouter_catalog_cache: Arc::new(OpenRouterCatalogCache::new()),
             dns_resolver: None,
         }
     }
@@ -238,6 +254,12 @@ impl HermesToolRegistry {
             .to_ascii_lowercase();
         let family = if provider == "deepinfra" {
             deepinfra::deepinfra_family()
+        } else if provider == "openrouter" {
+            let model_pin = config
+                .providers
+                .get(&provider)
+                .and_then(|e| e.model.as_deref());
+            openrouter::openrouter_family(model_pin)
         } else {
             let model_pin = config
                 .providers
@@ -441,7 +463,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     if wanted == "nous" {
         return video_error(
             &format!(
-                "video_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: fal, deepinfra. Configured providers: {}.",
+                "video_gen.provider='nous' selects the managed Nous gateway, which is not wired in this build (it never falls back to a direct FAL_KEY). Implemented providers: fal, deepinfra, openrouter. Configured providers: {}.",
                 configured_list(config)
             ),
             "unsupported_provider",
@@ -451,11 +473,11 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
             &aspect_raw,
         );
     }
-    if wanted != "fal" && wanted != "deepinfra" {
+    if wanted != "fal" && wanted != "deepinfra" && wanted != "openrouter" {
         let known = UNSUPPORTED_VIDEO_PROVIDERS.contains(&wanted.as_str());
         return video_error(
             &format!(
-                "video_gen.provider='{wanted}' is not implemented in this build. Implemented providers: fal, deepinfra. Configured providers: {}. Upstream providers not ported: xai, openrouter. Video edit/extend operations are likewise not part of this tool.",
+                "video_gen.provider='{wanted}' is not implemented in this build. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Upstream providers not ported: xai, nous. Video edit/extend operations are likewise not part of this tool.",
                 configured_list(config)
             ),
             if known {
@@ -482,9 +504,23 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
         )
         .await;
     }
+    if wanted == "openrouter" {
+        return openrouter_video_payload(
+            config,
+            &prompt,
+            &aspect_raw,
+            &resolution_raw,
+            duration,
+            seed,
+            audio,
+            image_source,
+            ref_sources,
+        )
+        .await;
+    }
     let Some(endpoint) = config.providers.get("fal") else {
         return video_error(
-            "FAL_KEY is not configured for provider 'fal'. Implemented providers: fal, deepinfra. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> FAL or `hermes setup`.",
+            "FAL_KEY is not configured for provider 'fal'. Implemented providers: fal, deepinfra, openrouter. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> FAL or `hermes setup`.",
             "auth_required",
             "fal",
             "",
@@ -499,7 +535,7 @@ async fn video_generate_payload(config: &VideoGenToolConfig, args: &Value) -> Va
     if !key_ready {
         return video_error(
             &format!(
-                "FAL_KEY is not set for provider 'fal'. Implemented providers: fal, deepinfra. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                "FAL_KEY is not set for provider 'fal'. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
                 configured_list(config)
             ),
             "auth_required",
@@ -663,7 +699,7 @@ async fn deepinfra_video_payload(
 ) -> Value {
     let Some(endpoint) = config.providers.get("deepinfra") else {
         return video_error(
-            "DEEPINFRA_API_KEY is not configured for provider 'deepinfra'. Implemented providers: fal, deepinfra. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> DeepInfra or `hermes setup`.",
+            "DEEPINFRA_API_KEY is not configured for provider 'deepinfra'. Implemented providers: fal, deepinfra, openrouter. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> DeepInfra or `hermes setup`.",
             "auth_required",
             "deepinfra",
             "",
@@ -678,7 +714,7 @@ async fn deepinfra_video_payload(
     if !key_ready {
         return video_error(
             &format!(
-                "DEEPINFRA_API_KEY is not set for provider 'deepinfra'. Implemented providers: fal, deepinfra. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                "DEEPINFRA_API_KEY is not set for provider 'deepinfra'. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
                 configured_list(config)
             ),
             "auth_required",
@@ -789,6 +825,146 @@ async fn deepinfra_video_payload(
         "upscaled": false,
     })
 }
+
+/// OpenRouter dispatch (upstream `OpenRouterVideoGenProvider`):
+/// resolve the model (configured pin, else `minimax/hailuo-3-max`),
+/// clamp against the live catalogue entry, create + poll, then
+/// save the authenticated content download through the media
+/// cache. Vendor unsigned links are never followed.
+#[allow(clippy::too_many_arguments)]
+async fn openrouter_video_payload(
+    config: &VideoGenToolConfig,
+    prompt: &str,
+    aspect_raw: &str,
+    resolution_raw: &str,
+    duration: Option<i64>,
+    seed: Option<i64>,
+    audio: Option<bool>,
+    image_source: Option<String>,
+    ref_sources: Vec<String>,
+) -> Value {
+    let Some(endpoint) = config.providers.get("openrouter") else {
+        return video_error(
+            "OPENROUTER_API_KEY is not configured for provider 'openrouter'. Implemented providers: fal, deepinfra, openrouter. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> OpenRouter or `hermes setup`.",
+            "auth_required",
+            "openrouter",
+            "",
+            prompt,
+            aspect_raw,
+        );
+    };
+    let key_ready = endpoint
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if !key_ready {
+        return video_error(
+            &format!(
+                "OPENROUTER_API_KEY is not set for provider 'openrouter'. Implemented providers: fal, deepinfra, openrouter. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                configured_list(config)
+            ),
+            "auth_required",
+            "openrouter",
+            "",
+            prompt,
+            aspect_raw,
+        );
+    }
+    if let Err(message) = validate_cache_confined(&config.profile_home, &config.cache_dir).await {
+        return video_error(&message, "io_error", "openrouter", "", prompt, aspect_raw);
+    }
+    let base = if endpoint.base_url.trim().is_empty() {
+        OPENROUTER_DEFAULT_BASE_URL.to_string()
+    } else {
+        endpoint.base_url.trim().to_string()
+    };
+    let client = match OpenRouterVideoClient::new(
+        &base,
+        endpoint.api_key.clone(),
+        endpoint.model.clone(),
+        config.transport.clone(),
+        config.openrouter_catalog_cache.clone(),
+        config.dns_resolver.clone(),
+    ) {
+        Ok(c) => c.with_poll(
+            config.openrouter_poll_interval,
+            config.openrouter_poll_deadline,
+        ),
+        Err(e) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "openrouter", "", prompt, aspect_raw);
+        }
+    };
+    let model = client.resolve_model();
+    let request = OpenRouterVideoRequest {
+        prompt: prompt.to_string(),
+        image_url: image_source,
+        reference_image_urls: ref_sources,
+        duration,
+        aspect_ratio: aspect_raw.to_string(),
+        resolution: resolution_raw.to_string(),
+        audio,
+        seed,
+    };
+    let result = match client.generate(&model, &request).await {
+        Ok(r) => r,
+        Err(OpenRouterError::GuardRefused(reason)) => {
+            return video_error(
+                &format!(
+                    "openrouter video content redirect refused by SSRF guard ({reason}); refusing to download"
+                ),
+                "guard_refused",
+                "openrouter",
+                &model,
+                prompt,
+                aspect_raw,
+            );
+        }
+        Err(OpenRouterError::Media(e)) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "openrouter", &model, prompt, aspect_raw);
+        }
+    };
+
+    let dir = config.cache_dir.join(GENERATED_VIDEO_KIND);
+    let save_err = |detail: String| {
+        video_error(
+            &format!("openrouter video job succeeded but no output could be retrieved: {detail}"),
+            "empty_response",
+            "openrouter",
+            &result.model,
+            prompt,
+            aspect_raw,
+        )
+    };
+    if let Err(message) = ensure_dir_confined(&config.profile_home, &dir).await {
+        return save_err(message);
+    }
+    let prefix = safe_prefix("openrouter", &result.model, "video");
+    let video_ref = match save_bytes(&dir, &prefix, &result.ext, &result.bytes) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(e) => return save_err(e.to_string()),
+    };
+
+    let mut payload = json!({
+        "success": true,
+        "video": video_ref,
+        "model": result.model,
+        "prompt": prompt,
+        "modality": result.modality,
+        "aspect_ratio": result.aspect_ratio,
+        "duration": result.duration,
+        "provider": "openrouter",
+        "endpoint": "",
+        "upscaled": false,
+        "job_id": result.job_id,
+    });
+    if let Some(cost) = result.cost {
+        payload["cost"] = cost;
+    }
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,6 +1067,9 @@ mod tests {
             max_polls: 5,
             deepinfra_poll_interval: Duration::ZERO,
             deepinfra_max_polls: 5,
+            openrouter_poll_interval: Duration::ZERO,
+            openrouter_poll_deadline: Duration::from_secs(30),
+            openrouter_catalog_cache: Arc::new(OpenRouterCatalogCache::new()),
             dns_resolver: Some(Arc::new(|_host: String| {
                 Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
             })),
@@ -1184,6 +1363,27 @@ mod tests {
             assert!(fake.captured().is_empty());
         }
 
+        // OpenRouter without a configured key is auth_required,
+        // not unsupported (it is implemented).
+        {
+            let fake = ScriptedTransport::new(vec![]);
+            let out = video_generate_handler(config(fake.clone(), dir.path(), HashMap::new()))(
+                json!({"prompt": "waves", "provider": "openrouter"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["error_type"], "auth_required", "{out}");
+            assert_eq!(out["provider"], "openrouter", "{out}");
+            assert!(
+                out["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("OPENROUTER_API_KEY"),
+                "{out}"
+            );
+            assert!(fake.captured().is_empty());
+        }
+
         // Known upstream video providers not ported here.
         for (provider, expected) in [
             ("xai", "unsupported_provider"),
@@ -1201,7 +1401,7 @@ mod tests {
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
             assert!(
-                err.contains("Implemented providers: fal, deepinfra"),
+                err.contains("Implemented providers: fal, deepinfra, openrouter"),
                 "{err}"
             );
             assert!(fake.captured().is_empty());
@@ -1260,6 +1460,14 @@ mod tests {
         ProviderEndpoint {
             api_key: Some(key.into()),
             base_url: "https://api.deepinfra.test/v1/openai".into(),
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn openrouter_endpoint(key: &str, model: Option<&str>) -> ProviderEndpoint {
+        ProviderEndpoint {
+            api_key: Some(key.into()),
+            base_url: "https://openrouter.test/api/v1".into(),
             model: model.map(str::to_string),
         }
     }
@@ -1463,6 +1671,300 @@ mod tests {
         assert!(
             !out.to_string().contains("di-secret-for-test"),
             "key must never surface: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_video_clamps_live_capabilities_and_polls() {
+        // F6: live /videos/models row clamps ratio/resolution/duration
+        // via _nearest; seed dropped (unsupported), audio kept
+        // (supported); frame image + at most three references; poll
+        // to completed, then authenticated content download. Vendor
+        // unsigned_urls are never followed.
+        let dir = tempfile::tempdir().unwrap();
+        let frame = format!("data:image/png;base64,{}", encode_base64(b"FRAME"));
+        let refs: Vec<String> = (1..=4)
+            .map(|n| {
+                format!(
+                    "data:image/png;base64,{}",
+                    encode_base64(format!("R{n}").as_bytes())
+                )
+            })
+            .collect();
+        let fake = ScriptedTransport::new(vec![
+            json_resp(
+                200,
+                json!({"data": [
+                    {"id": "acme/edit-1", "supported_resolutions": ["1080p"]},
+                    {"id": "acme/video-1",
+                     "supported_durations": [4, 8, 12],
+                     "supported_resolutions": ["480p", "1080p"],
+                     "supported_aspect_ratios": ["16:9", "9:16"],
+                     "supported_frame_images": ["first_frame"],
+                     "generate_audio": true, "seed": false},
+                ]}),
+            ),
+            json_resp(200, json!({"id": "job-1", "status": "processing"})),
+            json_resp(200, json!({"id": "job-1", "status": "processing"})),
+            json_resp(
+                200,
+                json!({"id": "job-1", "status": "completed",
+                       "usage": {"cost": 0.42},
+                       "unsigned_urls": ["https://evil.example.test/x.mp4"]}),
+            ),
+            bytes_resp(200, "video/mp4", b"ORVID".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "openrouter".to_string(),
+            openrouter_endpoint("or-secret-for-test", Some("acme/video-1")),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.default_provider = Some("openrouter".into());
+        let out = video_generate_handler(cfg)(json!({
+            "prompt": "waves",
+            "duration": 10,
+            "aspect_ratio": "1:1",
+            "resolution": "720p",
+            "audio": true,
+            "seed": 42,
+            "image_url": frame,
+            "reference_image_urls": refs,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "openrouter");
+        assert_eq!(out["model"], "acme/video-1");
+        assert_eq!(out["modality"], "image");
+        assert_eq!(out["aspect_ratio"], "9:16", "{out}");
+        assert_eq!(out["duration"], 8, "{out}");
+        assert_eq!(out["job_id"], "job-1", "{out}");
+        assert_eq!(out["cost"], 0.42, "{out}");
+        let p = Path::new(out["video"].as_str().expect("video path"));
+        assert!(p.starts_with(dir.path().join("cache")), "{p:?}");
+        assert_eq!(std::fs::read(p).unwrap(), b"ORVID".to_vec());
+        assert!(
+            !out.to_string().contains("or-secret-for-test"),
+            "key must never surface: {out}"
+        );
+        assert!(
+            !out.to_string().contains("evil.example.test"),
+            "unsigned vendor URL must never surface: {out}"
+        );
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 5, "{captured:?}");
+        assert_eq!(captured[0].method, "GET");
+        assert_eq!(
+            captured[0].url, "https://openrouter.test/api/v1/videos/models",
+            "{captured:?}"
+        );
+        assert_eq!(
+            auth_of(&captured[0]),
+            None,
+            "catalogue lookup is public (no bearer): {:?}",
+            captured[0].headers
+        );
+        assert_eq!(captured[1].method, "POST");
+        assert_eq!(
+            captured[1].url, "https://openrouter.test/api/v1/videos",
+            "{captured:?}"
+        );
+        assert_eq!(
+            auth_of(&captured[1]).as_deref(),
+            Some(["Bearer", "or-secret-for-test"].join(" ").as_str())
+        );
+        match &captured[1].body {
+            HttpBody::Json(v) => {
+                assert_eq!(v["model"], "acme/video-1", "{v}");
+                assert_eq!(v["prompt"], "waves", "{v}");
+                assert_eq!(v["aspect_ratio"], "9:16", "{v}");
+                assert_eq!(v["resolution"], "480p", "{v}");
+                assert_eq!(v["duration"], 8, "{v}");
+                assert_eq!(v["generate_audio"], true, "{v}");
+                assert!(v.get("seed").is_none(), "unsupported seed dropped: {v}");
+                let frames = v["frame_images"].as_array().expect("frame_images");
+                assert_eq!(frames.len(), 1, "{v}");
+                assert_eq!(frames[0]["frame_type"], "first_frame", "{v}");
+                assert_eq!(frames[0]["type"], "image_url", "{v}");
+                assert!(
+                    frames[0]["image_url"]["url"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("data:image/png"),
+                    "{v}"
+                );
+                let inputs = v["input_references"].as_array().expect("input_references");
+                assert_eq!(inputs.len(), 3, "references capped at three: {v}");
+                for (i, part) in inputs.iter().enumerate() {
+                    assert_eq!(part["type"], "image_url", "{v}");
+                    assert!(
+                        part.get("frame_type").is_none(),
+                        "references carry no frame_type: {v}"
+                    );
+                    assert!(
+                        part["image_url"]["url"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(&encode_base64(format!("R{}", i + 1).as_bytes())),
+                        "{v}"
+                    );
+                }
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+        assert_eq!(
+            captured[2].url,
+            "https://openrouter.test/api/v1/videos/job-1"
+        );
+        assert_eq!(
+            captured[3].url,
+            "https://openrouter.test/api/v1/videos/job-1"
+        );
+        assert_eq!(
+            captured[4].url,
+            "https://openrouter.test/api/v1/videos/job-1/content"
+        );
+        assert_eq!(
+            auth_of(&captured[4]).as_deref(),
+            Some(["Bearer", "or-secret-for-test"].join(" ").as_str())
+        );
+        assert!(
+            captured
+                .iter()
+                .all(|r| !r.url.contains("evil.example.test")),
+            "unsigned vendor link never fetched: {captured:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_video_content_redirect_drops_auth() {
+        // F6: catalogue failure falls back to the shipped snapshot
+        // (default model); the authenticated content GET at the
+        // configured origin redirects cross-origin — every redirect
+        // hop is revalidated/pinned and credentials never ride it —
+        // and the final body must be a known video MIME type.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            json_resp(500, json!({"error": {"message": "catalogue down"}})),
+            json_resp(200, json!({"id": "job-2", "status": "processing"})),
+            json_resp(200, json!({"id": "job-2", "status": "completed"})),
+            HttpResponse {
+                status: 302,
+                headers: vec![("location".into(), "https://cdn.example.test/out.mp4".into())],
+                body: vec![],
+            },
+            bytes_resp(200, "video/mp4", b"REDIRVID".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "openrouter".to_string(),
+            openrouter_endpoint("or-secret-for-test", None),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.default_provider = Some("openrouter".into());
+        let out = video_generate_handler(cfg)(json!({"prompt": "waves"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["provider"], "openrouter");
+        assert_eq!(out["model"], "minimax/hailuo-3-max", "{out}");
+        assert_eq!(out["modality"], "text");
+        assert_eq!(out["aspect_ratio"], "16:9", "{out}");
+        assert_eq!(out["duration"], 0, "{out}");
+        assert_eq!(out["job_id"], "job-2", "{out}");
+        let p = Path::new(out["video"].as_str().expect("video path"));
+        assert_eq!(std::fs::read(p).unwrap(), b"REDIRVID".to_vec());
+        assert!(
+            !out.to_string().contains("or-secret-for-test"),
+            "key must never surface: {out}"
+        );
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 5, "{captured:?}");
+        assert_eq!(
+            captured[3].url, "https://openrouter.test/api/v1/videos/job-2/content",
+            "{captured:?}"
+        );
+        assert_eq!(
+            auth_of(&captured[3]).as_deref(),
+            Some(["Bearer", "or-secret-for-test"].join(" ").as_str()),
+            "first content hop at the configured origin carries the bearer"
+        );
+        assert_eq!(captured[4].url, "https://cdn.example.test/out.mp4");
+        assert_eq!(
+            auth_of(&captured[4]),
+            None,
+            "redirect hop must not carry credentials: {:?}",
+            captured[4].headers
+        );
+
+        // MIME gate: a non-video content type at the content
+        // endpoint is refused, never cached as a video.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![
+            json_resp(500, json!({"error": {"message": "catalogue down"}})),
+            json_resp(200, json!({"id": "job-3", "status": "processing"})),
+            json_resp(200, json!({"id": "job-3", "status": "completed"})),
+            bytes_resp(200, "text/html", b"<html>nope</html>".to_vec()),
+        ]);
+        let mut providers = HashMap::new();
+        providers.insert(
+            "openrouter".to_string(),
+            openrouter_endpoint("or-secret-for-test", None),
+        );
+        let mut cfg = config(fake.clone(), dir.path(), providers);
+        cfg.default_provider = Some("openrouter".into());
+        let out = video_generate_handler(cfg)(json!({"prompt": "waves"}))
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["video"], Value::Null, "{out}");
+        assert_eq!(out["provider"], "openrouter", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("unexpected Content-Type"),
+            "{out}"
+        );
+        assert_eq!(fake.captured().len(), 4, "{:?}", fake.captured());
+    }
+
+    #[test]
+    fn openrouter_video_spec_advertises_snapshot_capabilities() {
+        // Registration cannot await the live catalogue, so the
+        // schema advertises the shipped snapshot row for the
+        // default model (upstream `capabilities()` against
+        // `_FALLBACK_CATALOG`): no seed/audio toggles.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ScriptedTransport::new(vec![]);
+        let mut providers = HashMap::new();
+        providers.insert("openrouter".to_string(), openrouter_endpoint("k", None));
+        let mut cfg = config(fake, dir.path(), providers);
+        cfg.default_provider = Some("openrouter".into());
+        let registry = HermesToolRegistry::new();
+        registry.register_video_generate(cfg).unwrap();
+        let defs = registry.definitions();
+        let def = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "video_generate")
+            .expect("video_generate definition");
+        let props = &def["function"]["parameters"]["properties"];
+        assert!(props.get("image_url").is_some(), "{def}");
+        assert!(props.get("seed").is_none(), "{def}");
+        assert!(props.get("audio").is_none(), "{def}");
+        assert!(props.get("negative_prompt").is_none(), "{def}");
+        assert_eq!(props["duration"]["minimum"], 5, "{def}");
+        assert_eq!(props["duration"]["maximum"], 15, "{def}");
+        assert_eq!(
+            props["aspect_ratio"]["enum"],
+            json!(["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]),
+            "{def}"
+        );
+        assert_eq!(
+            props["resolution"]["enum"],
+            json!(["768p", "480p"]),
+            "{def}"
         );
     }
 

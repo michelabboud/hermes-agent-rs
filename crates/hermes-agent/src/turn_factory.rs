@@ -5801,13 +5801,16 @@ fn image_gen_config(
     tool_config
 }
 
-/// `video_generate` config: implemented providers are `fal` and
-/// `deepinfra` (keyed from profile secrets; the DeepInfra model pin
-/// comes from `video_gen.deepinfra.model` or the shared
-/// `video_gen.model`, else the handler fetches the first live
-/// catalogue `video-gen` id); other `video_gen.provider` selections
-/// (`xai`, `openrouter`, `nous`) reach the handler's named
-/// `unsupported_provider` refusal.
+/// `video_generate` config: implemented providers are `fal`,
+/// `deepinfra` and `openrouter` (keyed from profile secrets; the
+/// DeepInfra model pin comes from `video_gen.deepinfra.model` or
+/// the shared `video_gen.model`, else the handler fetches the
+/// first live catalogue `video-gen` id; the OpenRouter pin comes
+/// from `video_gen.openrouter.model` or the shared
+/// `video_gen.model`, else the handler default
+/// `minimax/hailuo-3-max` clamped against the live catalogue);
+/// other `video_gen.provider` selections (`xai`, `nous`) reach
+/// the handler's named `unsupported_provider` refusal.
 fn video_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -5826,6 +5829,15 @@ fn video_gen_config(
         secrets,
     ) {
         providers.insert("deepinfra".to_owned(), endpoint);
+    }
+    if let Some(endpoint) = media_endpoint(
+        config,
+        "video_gen",
+        "openrouter",
+        &["OPENROUTER_API_KEY"],
+        secrets,
+    ) {
+        providers.insert("openrouter".to_owned(), endpoint);
     }
     let (cache_dir, home) = media_roots(profile_home);
     let mut tool_config =
