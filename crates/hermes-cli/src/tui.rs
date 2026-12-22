@@ -27478,6 +27478,396 @@ mod tests {
         assert!(joined(&app).contains("Voice mode off"));
     }
 
+    // -- Terminal vertical fixture (plan 07 S21) --
+
+    use std::sync::{Condvar, Mutex};
+
+    /// Gated fake microphone: yields its frames, then blocks until
+    /// the test opens the gate (source exhaustion ends the take).
+    struct S21GatedSource {
+        frames: std::collections::VecDeque<Vec<i16>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        fed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl hermes_voice::source::AudioSource for S21GatedSource {
+        fn sample_rate(&self) -> u32 {
+            hermes_voice::SAMPLE_RATE
+        }
+
+        fn next_frame(&mut self) -> Option<Vec<i16>> {
+            if let Some(frame) = self.frames.pop_front() {
+                self.fed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Some(frame);
+            }
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                let (guard, _) = cvar
+                    .wait_timeout(open, std::time::Duration::from_millis(10))
+                    .unwrap();
+                open = guard;
+            }
+            None
+        }
+    }
+
+    fn s21_gated_factory(
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        fed: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> voice_mode::SourceFactory {
+        Arc::new(move || {
+            let frames: Vec<Vec<i16>> = (0..10)
+                .map(|_| {
+                    (0..hermes_voice::FRAME_SAMPLES)
+                        .map(|i| {
+                            (8000.0
+                                * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 16_000.0).sin())
+                                as i16
+                        })
+                        .collect()
+                })
+                .collect();
+            Ok(Box::new(S21GatedSource {
+                frames: frames.into(),
+                gate: Arc::clone(&gate),
+                fed: Arc::clone(&fed),
+            })
+                as Box<dyn hermes_voice::source::AudioSource + Send>)
+        })
+    }
+
+    /// STT double whose transcription blocks until the capture is
+    /// cancelled: the in-flight take `/voice off` must fence.
+    struct S21BlockedStt {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl voice_mode::VoiceSttDriver for S21BlockedStt {
+        fn probe(&self, _ctx: &voice_mode::SttContext) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn transcribe_take(
+            &self,
+            _ctx: Option<&voice_mode::SttContext>,
+            _wav_path: &std::path::Path,
+            _wav: &[u8],
+            _prompt: Option<&str>,
+            cancelled: &std::sync::atomic::AtomicBool,
+        ) -> Result<String, String> {
+            self.entered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..2000 {
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("cancelled".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err("cancelled".to_owned())
+        }
+    }
+
+    /// TTS double for the playback leg: counts synthesis and writes
+    /// one PCM WAV reply under the private playback root.
+    struct S21TerminalTts {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        samples: Vec<i16>,
+    }
+
+    impl voice_mode::VoiceTtsDriver for S21TerminalTts {
+        fn synthesize_reply(
+            &self,
+            _ctx: Option<&voice_mode::SttContext>,
+            _text: &str,
+            audio_root: &std::path::Path,
+            cancelled: &std::sync::atomic::AtomicBool,
+        ) -> Result<Vec<std::path::PathBuf>, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("spoken reply cancelled".to_owned());
+            }
+            std::fs::create_dir_all(audio_root)
+                .map_err(|e| format!("cannot create playback directory: {e}"))?;
+            let wav =
+                hermes_media::speech_wav::encode_mono_wav(&self.samples, hermes_voice::SAMPLE_RATE)
+                    .map_err(|e| e.to_string())?;
+            let path = audio_root.join("reply.wav");
+            std::fs::write(&path, &wav)
+                .map_err(|e| format!("cannot write spoken reply audio: {e}"))?;
+            Ok(vec![path])
+        }
+    }
+
+    /// Shared fake playback sink with a release gate on `is_playing`.
+    struct S21SinkShared {
+        fake: Mutex<hermes_voice::FakeSink>,
+        released: std::sync::atomic::AtomicBool,
+    }
+
+    struct S21SharedSink {
+        shared: Arc<S21SinkShared>,
+    }
+
+    impl hermes_voice::Playback for S21SharedSink {
+        fn sample_rate(&self) -> u32 {
+            self.shared.fake.lock().unwrap().sample_rate()
+        }
+
+        fn play_frame(&mut self, frame: &[i16]) -> hermes_voice::Result<()> {
+            self.shared.fake.lock().unwrap().play_frame(frame)
+        }
+
+        fn stop(&mut self) {
+            self.shared.fake.lock().unwrap().stop();
+        }
+
+        fn is_playing(&self) -> bool {
+            self.shared.fake.lock().unwrap().is_playing()
+                && !self
+                    .shared
+                    .released
+                    .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Drain voice events through the real `apply_voice_event`
+    /// seam until `pred` holds (15 s ceiling, like the S20 tests).
+    fn s21_pump_until(
+        app: &mut App,
+        pending: &mut Option<String>,
+        what: &str,
+        pred: impl Fn(&App, &Option<String>) -> bool,
+    ) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while !pred(app, pending) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            match app
+                .voice
+                .event_receiver()
+                .recv_timeout(std::time::Duration::from_millis(100))
+            {
+                Ok(event) => {
+                    apply_voice_event(app, pending, event);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("voice channel closed waiting for {what}")
+                }
+            }
+        }
+    }
+
+    /// Plan 07 S21 (CLI half): Ctrl+B starts a fake-device take, a
+    /// second Ctrl+B stops it, the transcript reaches the normal
+    /// prompt path as a voice-origin turn, its successful answer is
+    /// synthesized exactly once and played to the fake sink, and
+    /// late results after `/voice off` are fenced (in-flight take
+    /// and stale generations submit and play nothing).
+    #[test]
+    fn speech_terminal_round_trip() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let samples: Vec<i16> = (0..480 * 4).map(|i| ((i % 7) as i16) * 100 - 300).collect();
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let sink_shared = Arc::new(S21SinkShared {
+            fake: Mutex::new(hermes_voice::FakeSink::new()),
+            released: AtomicBool::new(false),
+        });
+
+        let fed = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new("default");
+        app.voice = voice_mode::TuiVoice::with_seams(
+            s21_gated_factory(Arc::clone(&gate), Arc::clone(&fed)),
+            Arc::new(FakeVoiceSttDriver),
+            hermes_voice::VadConfig::default(),
+            dir.path().join("voice-takes"),
+        );
+        app.voice_config = voice_mode::voice_config_from_config(&serde_json::json!({}));
+        app.voice
+            .enable(
+                dir.path().to_path_buf(),
+                serde_json::json!({"voice": {"auto_tts": true, "beep_enabled": false}}),
+                (*ctx.secrets).clone(),
+            )
+            .expect("fake voice probe");
+        app.voice.set_tts_enabled(true);
+        app.voice.set_playback_seams(
+            Arc::new(S21TerminalTts {
+                calls: Arc::clone(&tts_calls),
+                samples: samples.clone(),
+            }),
+            {
+                let shared = Arc::clone(&sink_shared);
+                Arc::new(move || {
+                    Ok(Box::new(S21SharedSink {
+                        shared: Arc::clone(&shared),
+                    })
+                        as Box<dyn hermes_voice::Playback + Send>)
+                }) as voice_mode::SinkFactory
+            },
+        );
+
+        // Ctrl+B starts the take; a second Ctrl+B stops it.
+        let mut pending: Option<String> = None;
+        assert_eq!(app.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
+        toggle_voice_capture(&mut app);
+        s21_pump_until(&mut app, &mut pending, "recording", |a, _| {
+            a.voice_ui.recording
+        });
+        // Let the recorder confirm speech before the stop toggle:
+        // the finish flag truncates a take fed too early.
+        s21_pump_until(&mut app, &mut pending, "frames fed", |_, _| {
+            fed.load(Ordering::SeqCst) >= 10
+        });
+        assert_eq!(app.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
+        toggle_voice_capture(&mut app);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        s21_pump_until(&mut app, &mut pending, "transcript", |_, p| p.is_some());
+        assert_eq!(pending.as_deref(), Some("spoken words"));
+        assert!(app.voice_origin_pending, "voice-origin flag for the turn");
+
+        // The transcript enters the normal prompt path (the
+        // loop-top drain's voice-origin hand-off, then begin_turn).
+        let text = pending.take().expect("scheduled transcript");
+        if app.voice_origin_pending {
+            app.voice_origin_pending = false;
+            app.voice_origin_in_flight = true;
+        }
+        app.begin_turn(&text);
+        assert!(app.is_busy(), "voice transcript starts a normal turn");
+        assert!(
+            app.transcript()
+                .iter()
+                .any(|line| line == "You: spoken words"),
+            "{:?}",
+            app.transcript()
+        );
+        app.append_reply("spoken answer");
+        assert!(!app.is_busy());
+
+        // The runner's spoken-reply trigger on the completed turn.
+        let was_voice_origin = app.voice_origin_in_flight;
+        assert!(was_voice_origin);
+        assert!(
+            app.voice
+                .speak_reply(Some("spoken answer"), was_voice_origin, false),
+            "completed voice-origin reply queues playback"
+        );
+        app.voice_ui.on_speaking();
+        app.voice_ui.arm_restart_after_playback();
+        app.voice_origin_in_flight = false;
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while sink_shared.fake.lock().unwrap().played_flat() != samples {
+            assert!(Instant::now() < deadline, "timed out waiting for playback");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            tts_calls.load(Ordering::SeqCst),
+            1,
+            "exactly one synthesis for the completed answer"
+        );
+        sink_shared.released.store(true, Ordering::SeqCst);
+        s21_pump_until(&mut app, &mut pending, "playback done", |a, _| {
+            !a.voice_ui.speaking
+        });
+        assert_eq!(
+            sink_shared.fake.lock().unwrap().played_flat(),
+            samples,
+            "the synthesized reply reached the sink verbatim"
+        );
+
+        // `/voice off` fences every late result: a stale transcript
+        // submits nothing and synthesizes nothing more.
+        run_cmd(&mut app, &ctx, "/voice off");
+        assert!(!app.voice.is_enabled());
+        let current = app.voice.current_generation();
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(current + 999, "late words".to_owned()),
+            ),
+            VoiceApply::IgnoredStale
+        );
+        assert_eq!(pending, None);
+        assert_eq!(app.queue_len(), 0);
+        assert_eq!(app.input(), "");
+        assert_eq!(
+            tts_calls.load(Ordering::SeqCst),
+            1,
+            "late results synthesize nothing"
+        );
+
+        // An in-flight take fenced by `/voice off` mid-transcription
+        // never submits: the cancelled worker's late completion is
+        // dropped before it can reach the prompt path.
+        let entered = Arc::new(AtomicBool::new(false));
+        let mut app2 = App::new("default");
+        app2.voice = voice_mode::TuiVoice::with_seams(
+            fake_voice_factory(),
+            Arc::new(S21BlockedStt {
+                entered: Arc::clone(&entered),
+            }),
+            hermes_voice::VadConfig::default(),
+            dir.path().join("voice-takes-2"),
+        );
+        app2.voice_config = voice_mode::voice_config_from_config(&serde_json::json!({}));
+        app2.voice
+            .enable(
+                dir.path().to_path_buf(),
+                serde_json::json!({"voice": {"beep_enabled": false}}),
+                (*ctx.secrets).clone(),
+            )
+            .expect("fake voice probe");
+        let mut pending2: Option<String> = None;
+        assert_eq!(app2.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
+        toggle_voice_capture(&mut app2);
+        s21_pump_until(&mut app2, &mut pending2, "transcription entered", |a, _| {
+            a.voice_ui.processing && entered.load(Ordering::SeqCst)
+        });
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "transcription is in flight before the fence"
+        );
+        run_cmd(&mut app2, &ctx, "/voice off");
+        assert!(!app2.voice.is_enabled());
+        while let Ok(event) = app2
+            .voice
+            .event_receiver()
+            .recv_timeout(std::time::Duration::from_millis(100))
+        {
+            apply_voice_event(&mut app2, &mut pending2, event);
+        }
+        assert_eq!(pending2, None, "fenced take submits nothing");
+        assert_eq!(app2.queue_len(), 0);
+        assert_eq!(app2.input(), "");
+        assert!(
+            !app2
+                .transcript()
+                .iter()
+                .any(|line| line.contains("spoken words")),
+            "{:?}",
+            app2.transcript()
+        );
+        let current2 = app2.voice.current_generation();
+        assert_eq!(
+            apply_voice_event(
+                &mut app2,
+                &mut pending2,
+                voice_mode::VoiceEvent::Transcript(current2 + 999, "late words".to_owned()),
+            ),
+            VoiceApply::IgnoredStale
+        );
+        assert_eq!(pending2, None);
+    }
+
     #[test]
     fn login_already_signed_in_and_settle_lines() {
         // Already-signed-in: auth.json carrying a nous access token

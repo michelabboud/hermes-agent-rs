@@ -2381,4 +2381,632 @@ mod tests {
             );
         }
     }
+
+    // ------------------------------------------ vertical fixture (S21)
+
+    /// Plan 07 S21: the offline vertical acceptance fixture. A real
+    /// [`ChatHandler`] worker (the plan-01 rig, rebuilt here over a
+    /// real Telegram adapter) takes an admitted Telegram voice note
+    /// through the real adapter download route, loopback STT, the
+    /// scripted model calling `text_to_speech` through the turn's
+    /// actual tool registry, loopback TTS returning Ogg Opus, and one
+    /// ledgered `sendVoice` on the original topic. A replay and an
+    /// unauthorized sender add no calls. A second event whose TTS
+    /// answers an undecodable WAV (the converter cannot succeed on it
+    /// anywhere) falls back to `sendDocument`, never a second voice.
+    use std::collections::{BTreeMap, HashSet};
+
+    use axum::extract::State;
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    use hermes_agent::turn_factory::ProcessEnvSnapshot;
+    use hermes_gateway::admission::PlatformAdmission;
+    use serde_json::json;
+
+    use super::ChatHandler;
+    use crate::InboundHandler as _;
+    use crate::chat_access::{DmRule, ReplyMode};
+    use crate::cron_ticker::ProfileInfo;
+    use crate::platforms::{Binding, Catalog};
+    use crate::state::RuntimeState;
+
+    const S21_USER: &str = "71";
+    const S21_STRANGER: &str = "99";
+    const S21_TRANSCRIPT: &str = "hello spoken words";
+    const S21_SPOKEN: &str = "Here is the spoken reply.";
+    const S21_FINAL: &str = "Here is the written answer.";
+
+    /// RIFF/WAVE magic over a truncated `fmt ` chunk: the speech
+    /// sniff sees WAV, but no demuxer can open the stream, so no
+    /// converter can turn it into Opus — with or without native
+    /// tooling on the host.
+    fn s21_invalid_wav() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes
+    }
+
+    async fn s21_serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    // ---------------------------------------------------- scripted model
+
+    enum S21Step {
+        Say(&'static str),
+        Call(&'static str, serde_json::Value),
+    }
+
+    #[derive(Default)]
+    struct S21Model {
+        script: Mutex<std::collections::VecDeque<S21Step>>,
+        requests: Mutex<Vec<serde_json::Value>>,
+        seen: Mutex<Vec<String>>,
+    }
+
+    async fn s21_answer(
+        State(model): State<Arc<S21Model>>,
+        body: String,
+    ) -> axum::response::Response {
+        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+        model.requests.lock().unwrap().push(request.clone());
+        let rows = request["messages"].as_array().unwrap();
+        let asked = rows.iter().rfind(|row| row["role"] == "user").unwrap();
+        let asked = asked["content"].as_str().unwrap_or_default().to_owned();
+        model.seen.lock().unwrap().push(asked);
+        let step = model.script.lock().unwrap().pop_front();
+        let (mut message, reason) = match step {
+            Some(S21Step::Say(text)) => (json!({"content": text}), "stop"),
+            Some(S21Step::Call(name, args)) => {
+                let function = json!({"name": name, "arguments": args.to_string()});
+                let call =
+                    json!({"index": 0, "id": "c1", "type": "function", "function": function});
+                (json!({"tool_calls": [call]}), "tool_calls")
+            }
+            None => (json!({"content": "unscripted"}), "stop"),
+        };
+        if request["stream"] != true {
+            message["role"] = json!("assistant");
+            let body = json!({"choices": [{"message": message, "finish_reason": reason}]});
+            return axum::Json(body).into_response();
+        }
+        let delta = json!({"choices": [{"delta": message}]});
+        let finish = json!({"choices": [{"delta": {}, "finish_reason": reason}]});
+        let body = format!("data: {delta}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    }
+
+    impl S21Model {
+        async fn serve(script: Vec<S21Step>) -> (Arc<Self>, String) {
+            let model = Arc::new(Self {
+                script: Mutex::new(script.into()),
+                ..Self::default()
+            });
+            let app = axum::Router::new()
+                .fallback(s21_answer)
+                .with_state(Arc::clone(&model));
+            let base = s21_serve(app).await;
+            (model, format!("{base}/v1"))
+        }
+
+        fn tool_payload(&self, ordinal: usize) -> serde_json::Value {
+            let requests = self.requests.lock().unwrap();
+            let mut contents: Vec<serde_json::Value> = Vec::new();
+            for request in requests.iter() {
+                let Some(rows) = request["messages"].as_array() else {
+                    continue;
+                };
+                for row in rows {
+                    if row["role"] == "tool" {
+                        contents.push(row["content"].clone());
+                    }
+                }
+            }
+            // Later turns in this session replay earlier tool rows in
+            // their history; identical payloads are one result.
+            let mut unique: Vec<serde_json::Value> = Vec::new();
+            for content in &contents {
+                if !unique.contains(content) {
+                    unique.push(content.clone());
+                }
+            }
+            let content = unique
+                .get(ordinal)
+                .unwrap_or_else(|| panic!("no tool result at ordinal {ordinal} in {unique:?}"));
+            // The agent wraps the handler payload as
+            // `{"content": …, "is_error": …}`; unwrap one level when
+            // the inner value is the payload object itself.
+            fn unwrap(value: &serde_json::Value) -> serde_json::Value {
+                match value {
+                    serde_json::Value::String(text) => match serde_json::from_str(text) {
+                        Ok(parsed) => unwrap(&parsed),
+                        Err(_) => json!({"raw": text}),
+                    },
+                    serde_json::Value::Object(_) if value.get("success").is_none() => {
+                        match value.get("content") {
+                            Some(inner) => unwrap(inner),
+                            None => value.clone(),
+                        }
+                    }
+                    other => other.clone(),
+                }
+            }
+            unwrap(content)
+        }
+    }
+    // ------------------------------------------------------- loopback stubs
+
+    #[derive(Default)]
+    struct S21Stt {
+        paths: Mutex<Vec<String>>,
+    }
+
+    async fn s21_stt(
+        State(stub): State<Arc<S21Stt>>,
+        uri: axum::http::Uri,
+        _body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        stub.paths.lock().unwrap().push(uri.path().to_owned());
+        axum::Json(json!({"text": S21_TRANSCRIPT, "language": "en"})).into_response()
+    }
+
+    struct S21Tts {
+        inputs: Mutex<Vec<String>>,
+        wav: Mutex<bool>,
+    }
+
+    impl Default for S21Tts {
+        fn default() -> Self {
+            Self {
+                inputs: Mutex::new(Vec::new()),
+                wav: Mutex::new(false),
+            }
+        }
+    }
+
+    async fn s21_tts(
+        State(stub): State<Arc<S21Tts>>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        stub.inputs
+            .lock()
+            .unwrap()
+            .push(body["input"].as_str().unwrap_or_default().to_owned());
+        if *stub.wav.lock().unwrap() {
+            ([(header::CONTENT_TYPE, "audio/wav")], s21_invalid_wav()).into_response()
+        } else {
+            ([(header::CONTENT_TYPE, "audio/ogg")], fake_opus()).into_response()
+        }
+    }
+
+    #[derive(Default)]
+    struct S21Telegram {
+        methods: Mutex<Vec<String>>,
+        texts: Mutex<Vec<String>>,
+        get_files: Mutex<Vec<String>>,
+        file_gets: Mutex<usize>,
+        voice_bodies: Mutex<Vec<Vec<u8>>>,
+        document_bodies: Mutex<Vec<Vec<u8>>>,
+        audio_bodies: Mutex<Vec<Vec<u8>>>,
+    }
+
+    fn s21_ok() -> axum::response::Response {
+        axum::Json(json!({"ok": true, "result": {"message_id": 9201}})).into_response()
+    }
+
+    async fn s21_telegram(
+        State(stub): State<Arc<S21Telegram>>,
+        uri: axum::http::Uri,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        let path = uri.path().to_owned();
+        let method = path.rsplit('/').next().unwrap_or_default().to_owned();
+        stub.methods.lock().unwrap().push(method.clone());
+        if path.contains("/file/bot") {
+            *stub.file_gets.lock().unwrap() += 1;
+            return ([(header::CONTENT_TYPE, "audio/ogg")], fake_opus()).into_response();
+        }
+        match method.as_str() {
+            "getFile" => {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let file_id = request["file_id"].as_str().unwrap_or_default().to_owned();
+                stub.get_files.lock().unwrap().push(file_id.clone());
+                axum::Json(json!({
+                    "ok": true,
+                    "result": {
+                        "file_id": file_id,
+                        "file_size": fake_opus().len(),
+                        "file_path": "voice/note.ogg"
+                    }
+                }))
+                .into_response()
+            }
+            "sendMessage" => {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                stub.texts
+                    .lock()
+                    .unwrap()
+                    .push(request["text"].as_str().unwrap_or_default().to_owned());
+                s21_ok()
+            }
+            "sendVoice" => {
+                stub.voice_bodies.lock().unwrap().push(body.to_vec());
+                s21_ok()
+            }
+            "sendDocument" => {
+                stub.document_bodies.lock().unwrap().push(body.to_vec());
+                s21_ok()
+            }
+            "sendAudio" => {
+                stub.audio_bodies.lock().unwrap().push(body.to_vec());
+                s21_ok()
+            }
+            _ => s21_ok(),
+        }
+    }
+
+    // ------------------------------------------------------------ rig
+
+    struct S21Rig {
+        _home: tempfile::TempDir,
+        chats: Arc<ChatHandler>,
+        _stop: crate::ShutdownSender,
+        _host: tokio::sync::mpsc::Receiver<crate::commands::OperatorAction>,
+        telegram: Arc<S21Telegram>,
+        stt: Arc<S21Stt>,
+        tts: Arc<S21Tts>,
+        model: Arc<S21Model>,
+    }
+
+    fn s21_voice_event(id: &str, message_id: &str, user: &str, caption: &str) -> Event {
+        let mut event = Event::legacy(InboundMessage {
+            platform: "telegram".to_owned(),
+            chat_id: "-8".to_owned(),
+            user_id: user.to_owned(),
+            text: caption.to_owned(),
+            message_id: Some(message_id.to_owned()),
+            timestamp: 1_000.0,
+        });
+        event.event_id = id.to_owned();
+        event.route.kind = Kind::Thread;
+        event.route.thread = Some("9".to_owned());
+        event.files = vec![RemoteFile {
+            id: "voice-1".to_owned(),
+            kind: FileKind::Voice,
+            name: Some("note.ogg".to_owned()),
+            mime: Some("audio/ogg".to_owned()),
+            size: Some(fake_opus().len() as u64),
+        }];
+        event
+    }
+
+    async fn s21_take(rig: &S21Rig, event: Event) {
+        let accepted = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            Arc::clone(&rig.chats).accept(event),
+        )
+        .await
+        .expect("accepting does not wait");
+        let work = accepted.expect("accept ok").expect("work to do");
+        tokio::time::timeout(std::time::Duration::from_secs(60), tokio::spawn(work))
+            .await
+            .expect("the work ends")
+            .expect("the work lives");
+    }
+    async fn s21_rig(script: Vec<S21Step>) -> S21Rig {
+        let (model, model_base) = S21Model::serve(script).await;
+        let stt = Arc::new(S21Stt::default());
+        let stt_base = s21_serve(
+            axum::Router::new()
+                .fallback(s21_stt)
+                .with_state(Arc::clone(&stt)),
+        )
+        .await;
+        let tts = Arc::new(S21Tts::default());
+        let tts_base = s21_serve(
+            axum::Router::new()
+                .fallback(s21_tts)
+                .with_state(Arc::clone(&tts)),
+        )
+        .await;
+        let telegram = Arc::new(S21Telegram::default());
+        let telegram_base = s21_serve(
+            axum::Router::new()
+                .fallback(s21_telegram)
+                .with_state(Arc::clone(&telegram)),
+        )
+        .await;
+
+        let home = tempfile::tempdir().unwrap();
+        let config = format!(
+            "stt:\n  provider: openai\n  cloud_trim_silence: false\n  openai:\n    base_url: {stt_base}/v1\n    model: fixture-stt\ntts:\n  provider: openai\n  openai:\n    base_url: {tts_base}/v1\n"
+        );
+        std::fs::write(home.path().join("config.yaml"), config).unwrap();
+        let api_key = ["sk-fixture-", "s21-", "voice-note"].concat();
+        let bot_token = format!("{}:{}", "123456", ["fixture-", "bot-", "token"].concat());
+        std::fs::write(
+            home.path().join(".env"),
+            format!(
+                "OPENAI_API_KEY={api_key}\nHERMES_LLM_BASE_URL={model_base}\nGATEWAY_ALLOWED_USERS=\n"
+            ),
+        )
+        .unwrap();
+
+        let adapter: Arc<dyn PlatformAdapter> = Arc::new(
+            hermes_telegram::TelegramAdapter::with_token_and_base_url(bot_token, telegram_base)
+                .unwrap(),
+        );
+        let mut registry = AdapterRegistry::new();
+        registry.register_shared(adapter.clone()).unwrap();
+        let binding = Binding {
+            adapter: adapter.clone(),
+            account: "main".to_owned(),
+            webhook: None,
+            admission: PlatformAdmission::allow_users([S21_USER]),
+            home: None,
+            require_mention: false,
+            group_users: HashSet::new(),
+            dm: DmRule::Pair,
+            reply: ReplyMode::Off,
+        };
+        let catalog = Catalog {
+            profile: ProfileInfo {
+                name: "default".to_owned(),
+                home: home.path().to_path_buf(),
+                root: home.path().to_path_buf(),
+                python_root: None,
+            },
+            registry: Arc::new(registry),
+            bindings: BTreeMap::from([("telegram".to_owned(), binding)]),
+        };
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let state = RuntimeState::new(1, home.path().to_path_buf());
+        let (stop, shutdown) = crate::shutdown_pair();
+        let (actions, host) = tokio::sync::mpsc::channel(1);
+        let chats = ChatHandler::new(
+            Arc::new(catalog),
+            Arc::new(env),
+            Arc::new(state),
+            shutdown,
+            actions,
+        )
+        .unwrap();
+        S21Rig {
+            _home: home,
+            chats: Arc::new(chats),
+            _stop: stop,
+            _host: host,
+            telegram,
+            stt,
+            tts,
+            model,
+        }
+    }
+
+    fn s21_snapshot(rig: &S21Rig) -> (usize, usize, usize, usize, usize, usize) {
+        (
+            rig.stt.paths.lock().unwrap().len(),
+            rig.tts.inputs.lock().unwrap().len(),
+            rig.telegram.get_files.lock().unwrap().len(),
+            rig.telegram.voice_bodies.lock().unwrap().len(),
+            rig.telegram.document_bodies.lock().unwrap().len(),
+            rig.model.seen.lock().unwrap().len(),
+        )
+    }
+
+    /// Plan 07 S21 (daemon half): one admitted Telegram voice note
+    /// makes exactly one download, one loopback transcription, one
+    /// enriched model prompt, one registry-dispatched
+    /// `text_to_speech` over loopback TTS, and one ledgered
+    /// `sendVoice` carrying verified Ogg Opus to the original topic.
+    /// Replay and an unauthorized sender add no calls; an
+    /// undecodable WAV answer falls back to `sendDocument`.
+    #[tokio::test]
+    async fn speech_voice_note_round_trip() {
+        let rig = s21_rig(vec![
+            S21Step::Call("text_to_speech", json!({"text": S21_SPOKEN})),
+            S21Step::Say(S21_FINAL),
+        ])
+        .await;
+        // Telegram message ids are positive integers; the adapter
+        // refuses reply anchors that are not.
+        let event = s21_voice_event("s21-voice-1", "101", S21_USER, "please reply to this");
+        s21_take(&rig, event.clone()).await;
+
+        assert_eq!(
+            rig.telegram.get_files.lock().unwrap().as_slice(),
+            ["voice-1"],
+            "one bounded download through the real adapter route"
+        );
+        assert_eq!(*rig.telegram.file_gets.lock().unwrap(), 1);
+        assert_eq!(rig.stt.paths.lock().unwrap().len(), 1, "one transcription");
+        assert!(
+            rig.stt.paths.lock().unwrap()[0].contains("audio/transcriptions"),
+            "loopback STT endpoint hit"
+        );
+        let seen = rig.model.seen.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "tool call then final answer: {seen:?}");
+        let quoted = format!("\"{S21_TRANSCRIPT}\"");
+        let prompt = &seen[0];
+        assert_eq!(prompt.matches(&quoted).count(), 1, "{prompt}");
+        assert_eq!(
+            prompt.matches("please reply to this").count(),
+            1,
+            "{prompt}"
+        );
+        assert!(
+            prompt.find(&quoted).unwrap() < prompt.find("please reply to this").unwrap(),
+            "transcript quoted before caption: {prompt}"
+        );
+
+        let payload = rig.model.tool_payload(0);
+        assert_eq!(payload["success"], json!(true), "{payload}");
+        assert_eq!(payload["voice_compatible"], json!(true), "{payload}");
+        assert_eq!(payload["provider"], json!("openai"), "{payload}");
+        let file_path = payload["file_paths"][0]
+            .as_str()
+            .expect("tool file_paths[0]");
+        assert!(file_path.ends_with(".ogg"), "{file_path}");
+        assert_eq!(
+            rig.tts.inputs.lock().unwrap().as_slice(),
+            [S21_SPOKEN],
+            "one loopback synthesis of the scripted text"
+        );
+
+        let voices = rig.telegram.voice_bodies.lock().unwrap().clone();
+        assert_eq!(voices.len(), 1, "exactly one sendVoice");
+        assert!(
+            rig.telegram.document_bodies.lock().unwrap().is_empty(),
+            "no document fallback on the Opus leg"
+        );
+        assert!(rig.telegram.audio_bodies.lock().unwrap().is_empty());
+        let body = &voices[0];
+        let opus = fake_opus();
+        let at = body
+            .windows(opus.len())
+            .position(|window| window == opus.as_slice())
+            .expect("the served Opus bytes ride the multipart body");
+        assert!(
+            hermes_media::tts_delivery::sniff_audio(&body[at..at + opus.len()]).is_voice_opus(),
+            "sent bytes verify as Ogg Opus (S11 sniff)"
+        );
+        assert!(
+            body.windows(b"message_thread_id".len())
+                .any(|window| window == b"message_thread_id"),
+            "the original topic rides the voice multipart"
+        );
+        assert!(
+            body.windows(2).any(|window| window == b"-8"),
+            "the original chat rides the voice multipart"
+        );
+
+        let texts = rig.telegram.texts.lock().unwrap().clone();
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.as_str() == S21_TRANSCRIPT)
+                .count(),
+            1,
+            "one transcript echo: {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().filter(|text| text.contains(S21_FINAL)).count(),
+            1,
+            "final text once: {texts:?}"
+        );
+
+        // Duplicate replay and an unauthorized sender: no new calls.
+        let before = s21_snapshot(&rig);
+        let replay = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            Arc::clone(&rig.chats).accept(event.clone()),
+        )
+        .await
+        .expect("accepting does not wait");
+        assert!(
+            matches!(replay, Ok(None)),
+            "duplicate replay starts no work"
+        );
+        let stranger = s21_voice_event("s21-voice-stranger", "109", S21_STRANGER, "let me in");
+        let denied = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            Arc::clone(&rig.chats).accept(stranger),
+        )
+        .await
+        .expect("accepting does not wait");
+        assert!(
+            matches!(denied, Ok(None)),
+            "unauthorized sender starts no work"
+        );
+        assert_eq!(
+            s21_snapshot(&rig),
+            before,
+            "no extra calls after replay/denial"
+        );
+
+        // Fallback leg: the TTS now answers an undecodable WAV, so no
+        // converter can produce voice notes; the file goes out once
+        // as a document under the same topic.
+        *rig.tts.wav.lock().unwrap() = true;
+        rig.model
+            .script
+            .lock()
+            .unwrap()
+            .push_back(S21Step::Call("text_to_speech", json!({"text": S21_SPOKEN})));
+        rig.model
+            .script
+            .lock()
+            .unwrap()
+            .push_back(S21Step::Say("Fallback written answer."));
+        let fallback_event = s21_voice_event("s21-voice-2", "102", S21_USER, "again please");
+        s21_take(&rig, fallback_event).await;
+
+        assert_eq!(
+            rig.stt.paths.lock().unwrap().len(),
+            2,
+            "one more transcription"
+        );
+        assert_eq!(
+            rig.telegram.get_files.lock().unwrap().len(),
+            2,
+            "one more bounded download"
+        );
+        assert_eq!(
+            rig.tts.inputs.lock().unwrap().len(),
+            2,
+            "one more synthesis"
+        );
+        let payload2 = rig.model.tool_payload(1);
+        assert_eq!(payload2["success"], json!(true), "{payload2}");
+        assert_eq!(payload2["voice_compatible"], json!(false), "{payload2}");
+        let wav_path = payload2["file_paths"][0]
+            .as_str()
+            .expect("tool file_paths[0]");
+        assert!(wav_path.ends_with(".wav"), "{wav_path}");
+        let documents = rig.telegram.document_bodies.lock().unwrap().clone();
+        assert_eq!(documents.len(), 1, "exactly one sendDocument fallback");
+        assert_eq!(
+            rig.telegram.voice_bodies.lock().unwrap().len(),
+            1,
+            "no second voice note"
+        );
+        assert!(
+            documents[0].windows(4).any(|window| window == b"RIFF"),
+            "the WAV bytes ride the document multipart"
+        );
+        assert!(
+            documents[0]
+                .windows(b"message_thread_id".len())
+                .any(|window| window == b"message_thread_id"),
+            "the fallback keeps the original topic"
+        );
+        let seen_all = rig.model.seen.lock().unwrap().clone();
+        assert!(
+            seen_all.len() >= 4,
+            "two model calls per event across both legs: {seen_all:?}"
+        );
+        assert!(
+            seen_all
+                .iter()
+                .all(|prompt| prompt.matches(&quoted).count() == 1),
+            "every request carries the transcript enrichment exactly once: {seen_all:?}"
+        );
+        let texts2 = rig.telegram.texts.lock().unwrap().clone();
+        assert_eq!(
+            texts2
+                .iter()
+                .filter(|text| text.contains("Fallback written answer."))
+                .count(),
+            1,
+            "fallback final text once: {texts2:?}"
+        );
+    }
 }
