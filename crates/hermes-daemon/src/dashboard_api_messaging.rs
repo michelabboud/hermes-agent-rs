@@ -196,16 +196,6 @@ fn put_platform_enabled(config: &mut Map<String, Value>, id: &str, enabled: bool
         .insert("enabled".to_owned(), json!(enabled));
 }
 
-/// Set `platforms.<id>.enabled` in the profile's own `config.yaml`.
-/// Kept for the onboarding writers until 11.03 routes them through
-/// `save_platform_settings`.
-fn set_platform_enabled(home: &Path, platform_id: &str, enabled: bool) -> ApiResult<()> {
-    let _lock = lock_profile_config(home)?;
-    let mut config = read_config_object(home)?;
-    put_platform_enabled(&mut config, platform_id, enabled);
-    write_config_object_locked(home, &config).map_err(server_err)
-}
-
 /// Save one platform's `.env` values and, when `enabled` is `Some`,
 /// its `platforms.<id>.enabled` flag as a single journaled pair: both
 /// files publish together or neither does, so a `config.yaml` failure
@@ -1768,15 +1758,6 @@ fn random_id() -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn save_env_updates(home: &Path, updates: &[(&str, &str)], removes: &[&str]) -> ApiResult<()> {
-    let _lock = lock_profile_config(home)?;
-    let text = read_profile_text(&env_path_of(home))
-        .map_err(|e| server_err(format!(".env read: {e}")))?
-        .unwrap_or_default();
-    write_env_text_locked(home, &edited_env(&text, updates, removes))
-        .map_err(|e| server_err(e.to_string()))
-}
-
 /// The text of a profile file, `None` when there is none. One that exists
 /// but cannot be read is an error: rewriting it would lose it.
 fn read_profile_text(path: &Path) -> std::io::Result<Option<String>> {
@@ -2703,17 +2684,11 @@ pub async fn apply_telegram_onboarding(
     }
     let bot_username = record.get("bot_username").cloned().unwrap_or(Value::Null);
     let joined = ids.join(",");
-    if let Err(e) = save_env_updates(
-        &home,
-        &[
-            ("TELEGRAM_BOT_TOKEN", bot_token.as_str()),
-            ("TELEGRAM_ALLOWED_USERS", joined.as_str()),
-        ],
-        &[],
-    ) {
-        return e;
-    }
-    if let Err(e) = set_platform_enabled(&home, "telegram", true) {
+    let updates = [
+        ("TELEGRAM_BOT_TOKEN", bot_token.as_str()),
+        ("TELEGRAM_ALLOWED_USERS", joined.as_str()),
+    ];
+    if let Err(e) = save_platform_settings(&home, "telegram", Some(true), &updates, &[]) {
         return e;
     }
     records.remove(&pairing_id);
@@ -3037,10 +3012,7 @@ pub async fn apply_whatsapp_onboarding(
     if !allowed_users.is_empty() {
         updates.push(("WHATSAPP_ALLOWED_USERS", allowed_users.as_str()));
     }
-    if let Err(e) = save_env_updates(&home, &updates, &[]) {
-        return e;
-    }
-    if let Err(e) = set_platform_enabled(&home, "whatsapp", true) {
+    if let Err(e) = save_platform_settings(&home, "whatsapp", Some(true), &updates, &[]) {
         return e;
     }
     let _ = std::fs::remove_file(whatsapp_record_path(&home, &pairing_id));
@@ -3223,7 +3195,7 @@ mod tests {
         std::fs::write(home.join(".env"), b"KEY=\xff\n").expect("env");
         let refused = save_home(home, "telegram", "1", None, "n");
         assert_eq!(refused, Err(ERR_HOME_READ));
-        assert!(save_env_updates(home, &[("A", "1")], &[]).is_err());
+        assert!(save_platform_settings(home, "telegram", Some(true), &[("A", "1")], &[]).is_err());
         assert_eq!(
             std::fs::read(home.join(".env")).expect("env"),
             b"KEY=\xff\n"
@@ -3877,6 +3849,107 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    async fn telegram_apply_save_failure_keeps_pairing() {
+        async fn get_me() -> Response {
+            Json(json!({
+                "ok": true,
+                "result": { "id": 42, "is_bot": true, "username": "hermes_test_bot" },
+            }))
+            .into_response()
+        }
+        let stub = axum::Router::new().route("/bot123456:dummy/getMe", axum::routing::get(get_me));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("stub addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, stub).await;
+        });
+        let base = format!("http://{addr}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let state = test_state(home);
+        std::fs::write(home.join(".env"), "TELEGRAM_BOT_TOKEN=123456:dummy\n").expect("env");
+        let started = body_json(
+            start_telegram_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/start"),
+                Json(json!({ "api_base_url": base })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(started["status"], "ready");
+        let pairing_id = started["pairing_id"]
+            .as_str()
+            .expect("pairing id")
+            .to_owned();
+
+        // Malformed config.yaml: the journaled save must fail before
+        // either file moves, and the pairing record must survive.
+        std::fs::write(home.join("config.yaml"), "a: [\n").expect("bad config");
+        let env_before = std::fs::read(home.join(".env")).expect("env bytes");
+        let yaml_before = std::fs::read(home.join("config.yaml")).expect("yaml bytes");
+        let (status, _) = body_status(
+            apply_telegram_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x/apply"),
+                AxPath(pairing_id.clone()),
+                Json(json!({ "allowed_user_ids": ["123"] })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(home.join(".env")).expect("env"), env_before);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("yaml"),
+            yaml_before
+        );
+        let status_body = body_json(
+            get_telegram_onboarding_status(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x"),
+                AxPath(pairing_id.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status_body["status"], "ready");
+
+        // Fixed YAML: the same apply succeeds with the existing body
+        // and consumes the pairing.
+        std::fs::write(home.join("config.yaml"), "model: m\n").expect("good config");
+        let applied = body_json(
+            apply_telegram_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x/apply"),
+                AxPath(pairing_id.clone()),
+                Json(json!({ "allowed_user_ids": ["123", "123", "456"] })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(applied["ok"], true);
+        assert_eq!(applied["platform"], "telegram");
+        assert_eq!(applied["needs_restart"], true);
+        let env_text = std::fs::read_to_string(home.join(".env")).expect("env after apply");
+        assert!(env_text.contains("TELEGRAM_BOT_TOKEN=123456:dummy"));
+        assert!(env_text.contains("TELEGRAM_ALLOWED_USERS=123,456"));
+        let (status, _) = body_status(
+            get_telegram_onboarding_status(
+                State(state.clone()),
+                uri("/api/messaging/telegram/onboarding/x"),
+                AxPath(pairing_id),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     /// A Bot API stub that gives every request the same raw HTTP answer,
     /// and counts the requests.
     async fn raw_stub(answer: &'static str) -> (String, Arc<AtomicU64>) {
@@ -4085,6 +4158,100 @@ mod tests {
         )
         .await;
         assert_eq!(cancelled["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_apply_save_failure_keeps_pairing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let session = whatsapp_session_dir(home);
+        std::fs::create_dir_all(&session).expect("session dir");
+        std::fs::write(
+            session.join("creds.json"),
+            json!({
+                "me": { "id": "15550001111:3@s.whatsapp.net", "name": "Hermes Test" },
+            })
+            .to_string(),
+        )
+        .expect("creds");
+        let state = test_state(home);
+        let started = body_json(
+            start_whatsapp_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/start"),
+                Json(json!({ "mode": "bot", "allowed_users": "1555 000 2222" })),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(started["status"], "connected");
+        let pairing_id = started["pairing_id"]
+            .as_str()
+            .expect("pairing id")
+            .to_owned();
+
+        // Malformed config.yaml: the journaled save must fail before
+        // either file moves, and the pairing record must survive.
+        std::fs::write(home.join("config.yaml"), "a: [\n").expect("bad config");
+        let env_before = std::fs::read(home.join(".env")).ok();
+        let yaml_before = std::fs::read(home.join("config.yaml")).expect("yaml bytes");
+        let (status, _) = body_status(
+            apply_whatsapp_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/x/apply"),
+                AxPath(pairing_id.clone()),
+                Json(json!({})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(home.join(".env")).ok(), env_before);
+        assert_eq!(
+            std::fs::read(home.join("config.yaml")).expect("yaml"),
+            yaml_before
+        );
+        let status_body = body_json(
+            get_whatsapp_onboarding_status(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/x"),
+                AxPath(pairing_id.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status_body["status"], "connected");
+
+        // Fixed YAML: the same apply succeeds with the existing body
+        // and consumes the pairing.
+        std::fs::write(home.join("config.yaml"), "model: m\n").expect("good config");
+        let applied = body_json(
+            apply_whatsapp_onboarding(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/x/apply"),
+                AxPath(pairing_id.clone()),
+                Json(json!({})),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(applied["ok"], true);
+        assert_eq!(applied["platform"], "whatsapp");
+        assert_eq!(applied["needs_restart"], true);
+        let env_text = std::fs::read_to_string(home.join(".env")).expect("env after apply");
+        assert!(env_text.contains("WHATSAPP_DM_POLICY=pairing"));
+        assert!(env_text.contains("WHATSAPP_ENABLED=true"));
+        assert!(env_text.contains("WHATSAPP_ALLOWED_USERS=15550002222"));
+        let (status, _) = body_status(
+            get_whatsapp_onboarding_status(
+                State(state.clone()),
+                uri("/api/messaging/whatsapp/onboarding/x"),
+                AxPath(pairing_id),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
