@@ -6885,7 +6885,8 @@ enum KanbanToolGrant<'a> {
 }
 
 /// The core registry builder every public variant and the shared
-/// turn runner use, with the turn's kanban tool grant.
+/// turn runner use, with the turn's kanban tool grant and no chat
+/// speech destination.
 fn build_core_tool_registry_with_grant(
     skills_roots: &[PathBuf],
     profile_home: &Path,
@@ -6893,6 +6894,39 @@ fn build_core_tool_registry_with_grant(
     kanban_grant: KanbanToolGrant<'_>,
     turn_model: Option<&str>,
     base_dir: Option<&Path>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
+    build_core_tool_registry_with_grant_and_speech(
+        skills_roots,
+        profile_home,
+        secrets,
+        kanban_grant,
+        turn_model,
+        base_dir,
+        None,
+    )
+}
+
+/// [`build_core_tool_registry_with_grant`] plus the turn's trusted
+/// chat speech destination (plan 07 S14a): `Some` only from
+/// `run_chat_turn` carrying a worker-built [`speech::ChatSpeech`],
+/// whose platform and bounded sink bind this turn's
+/// `text_to_speech`. Every other entry point passes `None` and
+/// keeps the `default` platform with no destination.
+#[allow(clippy::too_many_arguments)]
+fn build_core_tool_registry_with_grant_and_speech(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_grant: KanbanToolGrant<'_>,
+    turn_model: Option<&str>,
+    base_dir: Option<&Path>,
+    speech: Option<&speech::ChatSpeech>,
 ) -> Result<
     (
         Arc<HermesToolRegistry>,
@@ -7094,19 +7128,20 @@ fn build_core_tool_registry_with_grant(
     // image/video: the schema follows the configured provider
     // (ElevenLabs advertises `find_voices`), and a missing provider
     // config or key yields a typed error on invocation from the
-    // lazy resolver, never at registration. The shared builder
-    // passes the `default` delivery platform; chat composition
-    // supplies its platform through plan 07 S14a (see
-    // `speech::tts_tool_config`).
+    // lazy resolver, never at registration. Without a chat speech
+    // destination the delivery platform is `default` and no sink
+    // is bound; a chat turn's trusted destination (plan 07 S14a)
+    // supplies its arrival platform and per-turn sink instead.
     let stage2_fallback = serde_json::Value::Null;
     let stage2_ref = stage2_config.as_ref().unwrap_or(&stage2_fallback);
     registry
-        .register_text_to_speech(speech::tts_tool_config(
+        .register_text_to_speech(speech::tts_tool_config_with_chat_speech(
             profile_home,
             stage2_ref,
             secrets,
             http_transport.clone(),
             "default",
+            speech,
         ))
         .map_err(|e| e.to_string())?;
     let browser_config = browser_exec_config(stage2_config.as_ref(), secrets);
@@ -9115,6 +9150,12 @@ pub struct ChatTurn<'a> {
     /// Admitted Discord origin for Discord chat turns (`None`
     /// everywhere else): Discord tools register only for it.
     pub discord_origin: Option<DiscordOrigin>,
+    /// Trusted per-turn speech destination (plan 07 S14a): the
+    /// arrival platform and bounded typed sink the messaging
+    /// worker built for this admitted event. `None` keeps the
+    /// `text_to_speech` tool on the `default` platform with no
+    /// outbox.
+    pub speech: Option<speech::ChatSpeech>,
 }
 
 /// `reasoning_effort` override from chat `preferences`, using
@@ -9234,6 +9275,16 @@ pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, 
     if !turn.preferences.is_null() && !turn.preferences.is_object() {
         return Err("chat turn preferences must be a JSON object".to_owned());
     }
+    if let Some(chat_speech) = &turn.speech {
+        let platform = chat_speech.platform.trim();
+        if platform.is_empty()
+            || platform
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("chat turn speech platform must be a non-empty token".to_owned());
+        }
+    }
     run_common_turn(CommonTurn {
         profile_home: turn.home,
         profile_name: turn.profile,
@@ -9256,6 +9307,7 @@ pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, 
         preferences: Some(turn.preferences),
         desktop: None,
         discord_origin: turn.discord_origin,
+        speech: turn.speech,
     })
     .await
 }
@@ -9557,6 +9609,7 @@ pub async fn run_unattended_turn_bound_to_kanban(
         preferences: None,
         desktop: None,
         discord_origin: None,
+        speech: None,
     })
     .await
 }
@@ -9703,6 +9756,7 @@ async fn run_unattended_turn_inner(
         // desktop hook.
         desktop: None,
         discord_origin: None,
+        speech: None,
     })
     .await
 }
@@ -9785,6 +9839,7 @@ pub async fn run_desktop_turn(turn: DesktopTurn<'_>) -> Result<UnattendedTurnOut
         preferences: None,
         desktop: Some(turn.setup),
         discord_origin: None,
+        speech: None,
     })
     .await
 }
@@ -9858,6 +9913,9 @@ struct CommonTurn<'a> {
     /// Admitted Discord origin (T3); `Some` only on chat turns
     /// carrying one. Unattended turns never set this.
     discord_origin: Option<DiscordOrigin>,
+    /// Trusted chat speech destination (plan 07 S14a); `Some`
+    /// only on chat turns carrying one.
+    speech: Option<speech::ChatSpeech>,
 }
 
 async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
@@ -9883,6 +9941,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         preferences,
         desktop,
         discord_origin,
+        speech,
     } = req;
     // Emergency stop first, before transport or any database is
     // touched (shared sentinel semantics with the CLI): an
@@ -9941,13 +10000,14 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // same model `make_transport` just built the turn transport
     // with; thread it into the registry so the vision tool's
     // main-model fallback cannot diverge from it.
-    let (core, mcp_host) = build_core_tool_registry_with_grant(
+    let (core, mcp_host) = build_core_tool_registry_with_grant_and_speech(
         skills_roots,
         profile_home,
         Some(secrets),
         kanban,
         Some(&model),
         base_dir,
+        speech.as_ref(),
     )?;
     // Desktop tools enter only through the server's hook, on this
     // turn's own registry, before the gate wraps it.
@@ -16998,6 +17058,7 @@ fallback_providers:
             }),
             gate,
             discord_origin: None,
+            speech: None,
         })
         .await;
         let error = refused.expect_err("paused home must refuse the chat turn");
@@ -17039,6 +17100,7 @@ fallback_providers:
             }),
             gate,
             discord_origin: None,
+            speech: None,
         })
         .await;
         let error = refused.expect_err("blank session must refuse");
@@ -17269,6 +17331,7 @@ fallback_providers:
             observer: observer.clone(),
             gate: gate.clone(),
             discord_origin: None,
+            speech: None,
         })
         .await
         .expect("first chat turn runs");
@@ -17326,6 +17389,7 @@ fallback_providers:
             observer: observer.clone(),
             gate: gate.clone(),
             discord_origin: None,
+            speech: None,
         })
         .await
         .expect("other-session chat turn runs");
@@ -17349,6 +17413,7 @@ fallback_providers:
             observer: observer.clone(),
             gate: gate.clone(),
             discord_origin: None,
+            speech: None,
         })
         .await
         .expect("second chat turn runs");
@@ -17448,6 +17513,7 @@ fallback_providers:
             }),
             gate,
             discord_origin: None,
+            speech: None,
         })
         .await
     }
@@ -18105,6 +18171,7 @@ fallback_providers:
                 }),
                 gate,
                 discord_origin: None,
+                speech: None,
             })
             .await
             .expect("turn")

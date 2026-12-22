@@ -63,7 +63,7 @@ use hermes_media::tts_elevenlabs::ElevenLabsTts;
 use hermes_media::tts_gemini::{GeminiTts, compose_gemini_prompt};
 use hermes_media::tts_minimax::{MiniMaxTts, MiniMaxTtsOptions};
 use hermes_tools::handler_fn;
-use hermes_tools::text_to_speech::{TtsEngine, TtsResolveFuture};
+use hermes_tools::text_to_speech::{SpeechSink, TtsEngine, TtsResolveFuture};
 use serde_json::{Value, json};
 
 use super::{ProfileSecrets, secret_nonempty};
@@ -880,7 +880,41 @@ pub fn tts_tool_config(
         elevenlabs,
         resolve,
         find_voices,
+        speech_sink: None,
     }
+}
+
+/// One chat turn's trusted speech destination (plan 07 S14a): the
+/// platform the message arrived on and the per-turn typed sink its
+/// worker created for that admitted event. Built only by the
+/// messaging worker from the post-admission event; tool arguments
+/// can never supply or override either field.
+pub struct ChatSpeech {
+    /// Arrival platform (`telegram`, `matrix`, ...).
+    pub platform: String,
+    /// Bounded per-turn speech outbox sink.
+    pub sink: SpeechSink,
+}
+
+/// [`tts_tool_config`] for a chat turn (plan 07 S14a): when a
+/// [`ChatSpeech`] destination is present, its trusted platform and
+/// sink replace the caller platform (`default` on the shared
+/// builder path) and the absent sink. Without one, the result is
+/// exactly [`tts_tool_config`]'s.
+pub fn tts_tool_config_with_chat_speech(
+    home: &Path,
+    config: &Value,
+    secrets: Option<&ProfileSecrets>,
+    transport: Arc<dyn HttpTransport>,
+    platform: &str,
+    speech: Option<&ChatSpeech>,
+) -> hermes_tools::text_to_speech::TtsToolConfig {
+    let mut cfg = tts_tool_config(home, config, secrets, transport, platform);
+    if let Some(speech) = speech {
+        cfg.platform = speech.platform.clone();
+        cfg.speech_sink = Some(speech.sink.clone());
+    }
+    cfg
 }
 
 /// The ElevenLabs `find_voices` search callback (plan 07 S03b),
@@ -2063,9 +2097,10 @@ mod tests {
 
     use super::super::ProfileSecrets;
     use super::{
-        NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, ResolvedStt, ResolvedTts, SpeechKind,
-        SpeechRoute, deepinfra_speech_model, deepinfra_speech_model_within, no_deepinfra_model,
-        resolve_speech_route, resolve_stt, resolve_tts, tts_tool_config,
+        ChatSpeech, NOUS_GATEWAY_UNAVAILABLE, OPENAI_SPEECH_BASE_URL, ResolvedStt, ResolvedTts,
+        SpeechKind, SpeechRoute, deepinfra_speech_model, deepinfra_speech_model_within,
+        no_deepinfra_model, resolve_speech_route, resolve_stt, resolve_tts, tts_tool_config,
+        tts_tool_config_with_chat_speech,
     };
 
     /// One injected profile snapshot; nothing here reads the process env.
@@ -2841,6 +2876,152 @@ mod tests {
         assert_eq!(captured_b.len(), 1, "one beta synthesis request");
         assert_eq!(xi_key(&captured_b[0].0), vec!["beta-elevenlabs-key"]);
         assert_eq!(transport_a.captured().len(), 1, "alpha untouched by beta");
+    }
+
+    /// Minimal Ogg Opus page the container sniffer accepts as voice.
+    fn ogg_opus_bytes() -> Vec<u8> {
+        let mut packet = b"OpusHead".to_vec();
+        packet.push(1);
+        packet.push(1);
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.extend_from_slice(&48_000u32.to_le_bytes());
+        packet.extend_from_slice(&0i16.to_le_bytes());
+        packet.push(0);
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS\x00\x02");
+        page.extend_from_slice(&[0u8; 8]);
+        page.extend_from_slice(&[0u8; 12]);
+        page.push(1);
+        page.push(packet.len() as u8);
+        page.extend_from_slice(&packet);
+        page
+    }
+
+    fn ogg_audio_response() -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "audio/ogg".into())],
+            body: ogg_opus_bytes(),
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_speech_platform_is_bound_to_arrival() {
+        use hermes_contracts::{ToolCall, ToolRegistry as _};
+        use hermes_tools::HermesToolRegistry;
+        use hermes_tools::text_to_speech::{SpeechAttachment, SpeechSink};
+
+        // Plan 07 S14a: the chat turn's trusted platform binds the
+        // speech registry. The same profile built without a chat
+        // destination keeps the `default` platform and no sink, and
+        // a forged `platform` tool argument changes neither.
+        let home = tempdir();
+        let config = json!({"tts": {"provider": "elevenlabs"}});
+        let secrets = profile(&[("ELEVENLABS_API_KEY", "arrival-key")]);
+        let recorded: Arc<Mutex<Vec<SpeechAttachment>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: SpeechSink = {
+            let recorded = recorded.clone();
+            Arc::new(move |items: Vec<SpeechAttachment>| {
+                recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(items);
+                Ok(())
+            })
+        };
+        let chat = ChatSpeech {
+            platform: "telegram".to_owned(),
+            sink,
+        };
+
+        let transport_telegram = Arc::new(CatalogTransport::answering(vec![ogg_audio_response()]));
+        let shared_telegram: Arc<dyn HttpTransport> = transport_telegram.clone();
+        let cfg_telegram = tts_tool_config_with_chat_speech(
+            home.path(),
+            &config,
+            Some(&secrets),
+            shared_telegram,
+            "default",
+            Some(&chat),
+        );
+        assert_eq!(cfg_telegram.platform, "telegram");
+        assert!(cfg_telegram.speech_sink.is_some());
+        let registry_telegram = HermesToolRegistry::new();
+        registry_telegram
+            .register_text_to_speech(cfg_telegram)
+            .expect("register telegram text_to_speech");
+        let unwrap_envelope =
+            |value: serde_json::Value| value.get("content").cloned().unwrap_or(value);
+        let out_telegram = unwrap_envelope(
+            registry_telegram
+                .dispatch(ToolCall {
+                    name: "text_to_speech".to_string(),
+                    arguments: json!({"text": "Hello arrival", "platform": "cli"}),
+                })
+                .await
+                .expect("dispatch telegram text_to_speech"),
+        );
+        assert_eq!(out_telegram["success"], json!(true), "{out_telegram}");
+        let captured_telegram = transport_telegram.captured();
+        assert_eq!(captured_telegram.len(), 1, "one telegram synthesis request");
+        assert!(
+            captured_telegram[0]
+                .0
+                .url
+                .contains("output_format=opus_48000_64"),
+            "telegram arrival must ask for the native voice format: {}",
+            captured_telegram[0].0.url
+        );
+        {
+            let items = recorded.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(items.len(), 1, "telegram synthesis exports one item");
+            assert!(items[0].voice, "telegram ogg opus item is voice audio");
+            assert!(items[0].name.ends_with(".ogg"), "{}", items[0].name);
+        }
+
+        // The stub-free default registry for the same profile: the
+        // forged telegram argument is ignored, no native format is
+        // asked for, and nothing reaches the chat sink.
+        let transport_default = Arc::new(CatalogTransport::answering(vec![ogg_audio_response()]));
+        let shared_default: Arc<dyn HttpTransport> = transport_default.clone();
+        let cfg_default = tts_tool_config(
+            home.path(),
+            &config,
+            Some(&secrets),
+            shared_default,
+            "default",
+        );
+        assert_eq!(cfg_default.platform, "default");
+        assert!(cfg_default.speech_sink.is_none());
+        let registry_default = HermesToolRegistry::new();
+        registry_default
+            .register_text_to_speech(cfg_default)
+            .expect("register default text_to_speech");
+        let out_default = unwrap_envelope(
+            registry_default
+                .dispatch(ToolCall {
+                    name: "text_to_speech".to_string(),
+                    arguments: json!({"text": "Hello default", "platform": "telegram"}),
+                })
+                .await
+                .expect("dispatch default text_to_speech"),
+        );
+        assert_eq!(out_default["success"], json!(true), "{out_default}");
+        let captured_default = transport_default.captured();
+        assert_eq!(captured_default.len(), 1, "one default synthesis request");
+        assert!(
+            captured_default[0]
+                .0
+                .url
+                .contains("output_format=mp3_44100_128"),
+            "default arrival must not ask for the native voice format: {}",
+            captured_default[0].0.url
+        );
+        assert_eq!(
+            recorded.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "the default registry has no chat destination"
+        );
     }
 
     #[tokio::test]

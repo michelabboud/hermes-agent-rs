@@ -45,14 +45,15 @@ use hermes_gateway::{Event, Kind};
 use hermes_security::{RegexSecretScanner, SecretScanner};
 use hermes_store::messaging::Mailbox;
 use hermes_store::{SessionRepo, StoreError, StoreHolder, StoreResult};
+use hermes_tools::text_to_speech::SpeechAttachment;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use super::ChatHandler;
 use super::approvals::{PromptGate, Snapshot};
 use super::busy::{Child, Lease, Next, Outcome, Queued, SteerReceipts, Turn};
 use super::media;
 use super::stream::{Artifact, Artifacts, Finish, Preview, Pump, StreamConfig, is_silent};
+use super::{BoundedSpeechOutbox, ChatHandler};
 use crate::chat_access::{DmRule, Policy, ReplyMode, Verdict, check};
 use crate::commands::Context;
 use crate::commands::jobs::{self, Job, Started};
@@ -426,6 +427,17 @@ impl ChatHandler {
         };
         let event = &work.queued.event;
 
+        // Plan 07 S14a: one bounded speech outbox for this admitted
+        // event, bound to its profile, route, platform, and turn
+        // generation. The worker retains it until the turn settles
+        // below; cancelled and failed turns discard the list.
+        let speech_outbox = Arc::new(BoundedSpeechOutbox::new(
+            self.catalog.profile.name.clone(),
+            event.msg.platform.clone(),
+            event.route.chat.clone(),
+            work.generation(),
+        ));
+
         // A private reply stays on its own route: no typing, no previews,
         // no public sends. The pump never starts; the finished reply goes
         // out directly through send_for with the trusted event.
@@ -433,13 +445,16 @@ impl ChatHandler {
             let (preview, _) = Preview::new(binding.adapter.limits().text);
             let preview = preview.with_receipts(work.receipts.clone());
             let id = work.obligation(&binding.account);
-            let answer = self.answer(work, &fresh, preview, permit).await;
+            let answer = self
+                .answer(work, &fresh, preview, permit, &speech_outbox)
+                .await;
             let (finish, result) = self.conclude(work, &fresh, answer).await;
             if let Some(finish) = finish
                 && let Err(error) = self.deliver_finish(event, binding.reply, &id, finish).await
             {
                 log("an answer was not delivered", &error);
             }
+            settle_speech_outbox(&speech_outbox, &result);
             return result;
         }
 
@@ -466,7 +481,9 @@ impl ChatHandler {
             finish,
         );
         let answered = async {
-            let answer = self.answer(work, &fresh, preview, permit).await;
+            let answer = self
+                .answer(work, &fresh, preview, permit, &speech_outbox)
+                .await;
             let (finish, result) = self.conclude(work, &fresh, answer).await;
             match finish {
                 // The pump has already failed when nobody takes it.
@@ -476,16 +493,19 @@ impl ChatHandler {
             result
         };
         let (result, shown) = tokio::join!(answered, shown);
-        match shown {
+        let result = match shown {
             Err(error) if !matches!(result, Ok(Outcome::Cancelled)) => {
                 if work.cancel.is_cancelled() && result.is_ok() {
-                    return Ok(Outcome::Cancelled);
+                    Ok(Outcome::Cancelled)
+                } else {
+                    log("an answer was not delivered", &error);
+                    result
                 }
-                log("an answer was not delivered", &error);
-                result
             }
             _ => result,
-        }
+        };
+        settle_speech_outbox(&speech_outbox, &result);
+        result
     }
 
     /// The binding a stored message belongs to. `None` when the message does
@@ -644,6 +664,7 @@ impl ChatHandler {
         fresh: &Fresh,
         preview: Preview,
         permit: Result<Permit, Failure>,
+        speech_outbox: &BoundedSpeechOutbox,
     ) -> Result<Finish, Failure> {
         let _permit = permit?;
         let home = self.catalog.profile.home.as_path();
@@ -672,8 +693,17 @@ impl ChatHandler {
         let ran = async {
             let session = self.settle_session(work, fresh, session, &store).await?;
             inflight = self.track(&session);
-            self.run(work, fresh, &session, &prompt, &images, &store, preview)
-                .await
+            self.run(
+                work,
+                fresh,
+                &session,
+                &prompt,
+                &images,
+                &store,
+                preview,
+                speech_outbox,
+            )
+            .await
         };
         let ran = ran.await;
         // Closing a database can block.
@@ -783,6 +813,7 @@ impl ChatHandler {
         images: &[PathBuf],
         store: &Arc<StoreHolder>,
         preview: Preview,
+        speech_outbox: &BoundedSpeechOutbox,
     ) -> Result<UnattendedTurnOutcome, Failure> {
         let (profile, event) = (&self.catalog.profile, &work.queued.event);
         // Approvals are answered in the chat, and so by its session.
@@ -844,6 +875,7 @@ impl ChatHandler {
             observer: Arc::new(preview),
             gate: Arc::new(gate),
             discord_origin,
+            speech: Some(speech_outbox.chat_speech()),
         })
         .await;
         if work.cancel.is_cancelled() {
@@ -1131,6 +1163,23 @@ fn copy(store: &StoreHolder, parent: &str, sid: &str) -> StoreResult<bool> {
 }
 
 // ------------------------------------------------------------------ answer
+
+/// Settle one turn's speech outbox (plan 07 S14a): a completed
+/// turn consumes the pending list exactly once — the returned
+/// items are what plan 07 S14 delivers — and every other outcome
+/// discards the list.
+fn settle_speech_outbox(
+    outbox: &BoundedSpeechOutbox,
+    result: &Result<Outcome, String>,
+) -> Vec<SpeechAttachment> {
+    match result {
+        Ok(Outcome::Done) => outbox.take(),
+        _ => {
+            outbox.discard();
+            Vec::new()
+        }
+    }
+}
 
 /// The text and the files of a finished turn. Without a text the files are
 /// the answer, unless the turn was interrupted.

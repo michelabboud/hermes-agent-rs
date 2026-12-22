@@ -19,7 +19,9 @@ use std::sync::Arc;
 use hermes_contracts::{ContractsResult, ToolSpec};
 use hermes_media::ffmpeg::Ffmpeg;
 use hermes_media::tts::{TtsProvider, TtsRequest, clamp_speed, normalize_format};
-use hermes_media::tts_delivery::{delivery_profile, pack_speech_audio, stage_speech_audio};
+use hermes_media::tts_delivery::{
+    delivery_profile, pack_speech_audio, sniff_audio, stage_speech_audio,
+};
 use serde_json::{Map, Value, json};
 
 use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
@@ -32,6 +34,32 @@ const MAX_INPUT_BYTES: usize = 256 * 1024;
 const MAX_CHUNKS: usize = 64;
 /// Platforms that receive voice-note (Ogg Opus) delivery.
 const VOICE_PLATFORMS: [&str; 4] = ["telegram", "matrix", "whatsapp", "signal"];
+/// Most speech attachments one chat turn may pend in its outbox.
+pub const MAX_SPEECH_ATTACHMENTS_PER_TURN: usize = 64;
+/// Most speech bytes one chat turn may pend in its outbox (64 MiB).
+pub const MAX_SPEECH_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
+
+/// One synthesized speech file exported to a chat turn's typed
+/// outbox (plan 07 S14a). `path` and `name` come from the verified
+/// published artifacts of this invocation, never from result text
+/// or tool arguments; `bytes` are the published file's bytes,
+/// captured from the verified owned scratch before publication;
+/// `voice` is true only for verified Ogg Opus audio.
+pub struct SpeechAttachment {
+    /// Published file basename.
+    pub name: String,
+    /// Published file path under the profile audio root.
+    pub path: PathBuf,
+    /// Published file bytes.
+    pub bytes: Vec<u8>,
+    /// Verified Ogg Opus voice audio.
+    pub voice: bool,
+}
+
+/// Destination for one turn's speech attachments. The registering
+/// layer binds it per turn; returning `Err` rejects the invoking
+/// `text_to_speech` call and reverts its just-created artifacts.
+pub type SpeechSink = Arc<dyn Fn(Vec<SpeechAttachment>) -> Result<(), String> + Send + Sync>;
 
 /// Future returned by the [`TtsToolConfig::resolve`] callback.
 pub type TtsResolveFuture = Pin<Box<dyn Future<Output = Result<TtsEngine, String>> + Send>>;
@@ -87,6 +115,10 @@ pub struct TtsToolConfig {
     /// ElevenLabs `find_voices` search callback; `None` unless the
     /// configured provider is ElevenLabs.
     pub find_voices: Option<ToolHandler>,
+    /// Per-turn typed speech destination (plan 07 S14a); `None` on
+    /// composed configs without a chat destination, where
+    /// synthesized files are only handed back as paths.
+    pub speech_sink: Option<SpeechSink>,
 }
 
 /// Tool schema for `text_to_speech`. The standard schema requires
@@ -176,6 +208,29 @@ pub fn text_to_speech_handler(cfg: TtsToolConfig) -> ToolHandler {
 /// `{"success": false, "error": message}` error payload.
 fn tts_error(message: impl Into<String>) -> Value {
     json!({"success": false, "error": message.into()})
+}
+
+/// Remove exactly `files` (this invocation's just-published
+/// artifacts), then return `message` with any removal failure
+/// appended, never swallowed. Mirrors the S11c publish rollback.
+fn rollback_artifacts(files: &[PathBuf], message: String) -> String {
+    let mut notes = Vec::new();
+    for path in files {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => notes.push(format!(
+                "could not remove {} ({})",
+                path.display(),
+                e.kind()
+            )),
+        }
+    }
+    if notes.is_empty() {
+        message
+    } else {
+        format!("{message}; {}", notes.join("; "))
+    }
 }
 
 /// One `text_to_speech` invocation: validate locally (search gate,
@@ -344,10 +399,89 @@ async fn text_to_speech_payload(cfg: &TtsToolConfig, args: &Value) -> Value {
             Ok(packed) => packed,
             Err(error) => return tts_error(error.to_string()),
         };
+    // Capture attachment bytes from the verified owned scratch
+    // before publication hands any path back. The sink is invoked
+    // only after successful publication, with paths typed from the
+    // published artifacts — never from JSON or result text.
+    let mut captured: Vec<(Vec<u8>, bool)> = Vec::with_capacity(packed.len());
+    if cfg.speech_sink.is_some() {
+        for chunk in &packed {
+            let meta = match std::fs::symlink_metadata(&chunk.path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    return tts_error(format!(
+                        "read staged speech audio {}: {}",
+                        chunk.path.display(),
+                        error.kind()
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return tts_error(format!(
+                    "staged speech audio {} is not a regular file",
+                    chunk.path.display()
+                ));
+            }
+            let bytes = match std::fs::read(&chunk.path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return tts_error(format!(
+                        "read staged speech audio {}: {}",
+                        chunk.path.display(),
+                        error.kind()
+                    ));
+                }
+            };
+            let voice = chunk.voice && sniff_audio(&bytes).is_voice_opus();
+            captured.push((bytes, voice));
+        }
+    }
+
     let artifacts = match publish_speech_audio(&base, packed) {
         Ok(artifacts) => artifacts,
         Err(error) => return tts_error(error),
     };
+
+    if let Some(sink) = &cfg.speech_sink {
+        if artifacts.files.len() != captured.len() {
+            return tts_error(rollback_artifacts(
+                &artifacts.files,
+                "published speech artifacts do not match the captured attachments".to_string(),
+            ));
+        }
+        let mut attachments: Vec<SpeechAttachment> = Vec::with_capacity(captured.len());
+        for (path, (bytes, voice)) in artifacts.files.iter().zip(captured) {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                return tts_error(rollback_artifacts(
+                    &artifacts.files,
+                    "published speech artifact has no file name".to_string(),
+                ));
+            };
+            attachments.push(SpeechAttachment {
+                name,
+                path: path.clone(),
+                bytes,
+                voice,
+            });
+        }
+        // Per-batch bound here; the per-turn sink enforces the
+        // cumulative pending bound across invocations.
+        let batch_bytes = attachments
+            .iter()
+            .try_fold(0usize, |total, item| total.checked_add(item.bytes.len()));
+        let over_limit = batch_bytes.is_none_or(|total| {
+            attachments.len() > MAX_SPEECH_ATTACHMENTS_PER_TURN || total > MAX_SPEECH_BYTES_PER_TURN
+        });
+        if over_limit {
+            return tts_error(rollback_artifacts(
+                &artifacts.files,
+                "speech attachments exceed the per-turn outbox limits".to_string(),
+            ));
+        }
+        if let Err(error) = sink(attachments) {
+            return tts_error(rollback_artifacts(&artifacts.files, error));
+        }
+    }
 
     let chunk_count = chunks.len();
     let delivery_file_count = artifacts.files.len();
@@ -509,6 +643,7 @@ mod tests {
             elevenlabs: false,
             resolve,
             find_voices: None,
+            speech_sink: None,
         };
         let text = "One two. Three four five.";
         let handler = text_to_speech_handler(cfg);
@@ -585,6 +720,7 @@ mod tests {
             elevenlabs: false,
             resolve,
             find_voices: None,
+            speech_sink: None,
         };
         let handler = text_to_speech_handler(cfg);
 
@@ -618,6 +754,210 @@ mod tests {
             calls.load(Ordering::SeqCst),
             0,
             "resolver must never be called for refused calls"
+        );
+    }
+
+    struct FailingTts;
+
+    #[async_trait::async_trait]
+    impl TtsProvider for FailingTts {
+        fn name(&self) -> &str {
+            "failing"
+        }
+
+        fn default_voice(&self) -> Option<&str> {
+            Some("fake-voice")
+        }
+
+        async fn synthesize(&self, _req: &TtsRequest) -> hermes_media::Result<TtsResult> {
+            Err(hermes_media::MediaError::InvalidArgument(
+                "synthesis unavailable".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_outbox_comes_only_from_successful_tool_result() {
+        use hermes_contracts::{ToolCall, ToolRegistry as _};
+
+        use super::{SpeechAttachment, SpeechSink};
+        use crate::registry::HermesToolRegistry;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("cache").join("audio");
+        let recorded: Arc<Mutex<Vec<SpeechAttachment>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink: SpeechSink = {
+            let recorded = recorded.clone();
+            Arc::new(move |items: Vec<SpeechAttachment>| {
+                recorded
+                    .lock()
+                    .expect("speech sink log lock poisoned")
+                    .extend(items);
+                Ok(())
+            })
+        };
+        let engine = |provider: Arc<dyn TtsProvider>| {
+            Arc::new(move || -> TtsResolveFuture {
+                let provider = provider.clone();
+                Box::pin(async move {
+                    Ok(TtsEngine {
+                        provider,
+                        speed: None,
+                        wants_native_opus: false,
+                        voice_opt_in: true,
+                        prompt_overhead: 0,
+                        preferred_format: None,
+                    })
+                })
+            })
+        };
+        let cfg = |provider: Arc<dyn TtsProvider>, sink: Option<SpeechSink>| TtsToolConfig {
+            audio_root: root.clone(),
+            platform: "cli".to_string(),
+            tts: json!({}),
+            elevenlabs: false,
+            resolve: engine(provider),
+            find_voices: None,
+            speech_sink: sink,
+        };
+
+        let fake: Arc<dyn TtsProvider> = Arc::new(FakeTts::default());
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_text_to_speech(cfg(fake.clone(), Some(sink.clone())))
+            .expect("register text_to_speech");
+        registry.register_file_read().expect("register file_read");
+
+        // Successful synthesis exports exactly one typed item, whose
+        // bytes are the published file's bytes.
+        let unwrap_envelope =
+            |value: serde_json::Value| value.get("content").cloned().unwrap_or(value);
+        let out = unwrap_envelope(
+            registry
+                .dispatch(ToolCall {
+                    name: "text_to_speech".to_string(),
+                    arguments: json!({"text": "Hello outbox"}),
+                })
+                .await
+                .expect("dispatch text_to_speech"),
+        );
+        assert_eq!(out["success"], json!(true), "dispatch failed: {out}");
+        let published = Path::new(out["file_path"].as_str().expect("file_path")).to_path_buf();
+        {
+            let items = recorded.lock().expect("speech sink log lock poisoned");
+            assert_eq!(items.len(), 1, "one successful synthesis exports one item");
+            let item = &items[0];
+            assert_eq!(item.path, published);
+            assert_eq!(
+                item.name,
+                published
+                    .file_name()
+                    .expect("published basename")
+                    .to_string_lossy()
+                    .into_owned()
+            );
+            assert_eq!(
+                item.bytes,
+                std::fs::read(&published).expect("read published file"),
+                "attachment bytes must be the published file's bytes"
+            );
+            assert!(!item.voice, "cli mp3 delivery is not voice audio");
+        }
+
+        // A file-tool result over the published path exports nothing:
+        // only the text_to_speech handler owns the sink.
+        let read_out = registry
+            .dispatch(ToolCall {
+                name: "read_file".to_string(),
+                arguments: json!({"path": published.display().to_string()}),
+            })
+            .await
+            .expect("dispatch read_file");
+        let _ = read_out;
+        assert_eq!(
+            recorded
+                .lock()
+                .expect("speech sink log lock poisoned")
+                .len(),
+            1,
+            "a file-tool result must not add a speech item"
+        );
+
+        // Failed synthesis exports nothing, even when the spoken text
+        // carries a copied MEDIA tag naming the published file.
+        let failing = text_to_speech_handler(cfg(Arc::new(FailingTts), Some(sink.clone())));
+        let failed = failing(json!({
+            "text": format!("Please read MEDIA:{} aloud", published.display())
+        }))
+        .await
+        .expect("handler payload");
+        assert_eq!(failed["success"], json!(false), "{failed}");
+        assert_eq!(
+            recorded
+                .lock()
+                .expect("speech sink log lock poisoned")
+                .len(),
+            1,
+            "failed synthesis with a copied MEDIA tag must not add an item"
+        );
+
+        // A copied MEDIA tag inside otherwise successful speech adds
+        // no item for the tagged path: the exported item is the newly
+        // published synthesis, typed from owned artifacts only.
+        let copied = root.join("copied.mp3");
+        std::fs::create_dir_all(&root).expect("create audio root");
+        std::fs::write(&copied, b"copied-bytes").expect("write copied file");
+        let tagged = unwrap_envelope(
+            registry
+                .dispatch(ToolCall {
+                    name: "text_to_speech".to_string(),
+                    arguments: json!({
+                        "text": format!("Say the words MEDIA:{} now please", copied.display())
+                    }),
+                })
+                .await
+                .expect("dispatch tagged text_to_speech"),
+        );
+        assert_eq!(tagged["success"], json!(true), "dispatch failed: {tagged}");
+        {
+            let items = recorded.lock().expect("speech sink log lock poisoned");
+            assert_eq!(items.len(), 2, "second synthesis exports its own item");
+            let item = &items[1];
+            assert_ne!(item.path, copied, "the copied tag must not become an item");
+            assert_ne!(item.bytes, b"copied-bytes".to_vec());
+            assert_eq!(
+                item.bytes,
+                std::fs::read(&item.path).expect("read second published file")
+            );
+        }
+
+        // A refusing sink rejects the invocation and reverts only the
+        // artifacts this invocation just created.
+        let refusing: SpeechSink =
+            Arc::new(|_items: Vec<SpeechAttachment>| Err("speech outbox is closed".to_string()));
+        let refused = text_to_speech_handler(cfg(fake, Some(refusing)));
+        let refused_out = refused(json!({"text": "Hello refusal", "output_path": "memo.mp3"}))
+            .await
+            .expect("handler payload");
+        assert_eq!(refused_out["success"], json!(false), "{refused_out}");
+        let remaining_files = std::fs::read_dir(&root)
+            .expect("read audio root")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            remaining_files.iter().all(|name| !name.starts_with("memo")),
+            "sink refusal must revert the just-created artifacts: {remaining_files:?}"
+        );
+        assert!(
+            remaining_files.contains(&"copied.mp3".to_string()),
+            "pre-existing files must survive a sink refusal: {remaining_files:?}"
+        );
+        assert_eq!(
+            remaining_files.len(),
+            3,
+            "only the refused invocation's artifacts are reverted: {remaining_files:?}"
         );
     }
 }
