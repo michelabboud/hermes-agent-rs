@@ -3261,6 +3261,7 @@ dependencies = [
  "hermes-contracts",
  "hermes-cron",
  "hermes-desktop-bridge",
+ "hermes-discord",
  "hermes-gateway",
  "hermes-goals",
  "hermes-home",

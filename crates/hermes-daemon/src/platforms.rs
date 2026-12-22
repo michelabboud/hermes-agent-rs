@@ -56,6 +56,7 @@ pub use crate::chat_access::{DmRule, ReplyMode};
 use crate::cron_ticker::ProfileInfo;
 use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
+pub mod discord;
 pub mod options;
 pub mod telegram;
 
@@ -98,7 +99,8 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 
 /// Every converted platform, keyed by its platform id. Adding a platform
 /// is one module and one tuple here; nothing else switches on platform.
-pub const FACTORIES: &[(&str, Factory)] = &[("telegram", telegram::build)];
+pub const FACTORIES: &[(&str, Factory)] =
+    &[("discord", discord::build), ("telegram", telegram::build)];
 
 /// Whether `name` is the platform id of a converted platform. Ids are
 /// lowercase and compared as written. A registered platform need not be
@@ -788,7 +790,7 @@ mod tests {
         let keys: Vec<&str> = FACTORIES.iter().map(|(key, _)| *key).collect();
         assert_eq!(
             keys,
-            ["telegram"],
+            ["discord", "telegram"],
             "every converted platform is registered once"
         );
         assert!(keys.into_iter().all(registered));
