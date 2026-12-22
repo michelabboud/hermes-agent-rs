@@ -5797,8 +5797,11 @@ fn media_roots(profile_home: &Path) -> (PathBuf, PathBuf) {
 /// config; `xai` from the profile `xai-oauth` pool first, else
 /// `XAI_API_KEY`, with `XAI_IMAGE_MODEL` pinning the model over
 /// scoped config and its base pinned to the xAI inference origin
-/// so a bearer can never be sent to another host). Unset
-/// selection keeps the fal fallback inside the handler.
+/// so a bearer can never be sent to another host; `openai-codex`
+/// from the profile `providers.openai-codex` OAuth grant together
+/// with its allowlisted official base, inserted only when an
+/// active grant exists so selection never falls back to an API
+/// key). Unset selection keeps the fal fallback inside the handler.
 fn image_gen_config(
     profile_home: &Path,
     config: Option<&serde_json::Value>,
@@ -5888,6 +5891,33 @@ fn image_gen_config(
             "xai".to_owned(),
             hermes_tools::ProviderEndpoint {
                 api_key: Some(credential),
+                base_url,
+                model,
+            },
+        );
+    }
+    // Codex (F3c): the profile `providers.openai-codex` OAuth
+    // access token together with its allowlisted official base —
+    // `image_gen.openai-codex.base_url` only when it passes the
+    // official-endpoint check, else the Codex backend default —
+    // resolved as one pair from the active Codex provider, never
+    // from image tool arguments. No active grant inserts no
+    // endpoint: the handler answers the named `auth_required`
+    // authorization guidance and never falls back to an API key.
+    // `OPENAI_IMAGE_MODEL` outranks scoped config.
+    if let Some(oauth_token) = codex_oauth_key(profile_home) {
+        let candidate = media_provider_base_url(config, "image_gen", "openai-codex");
+        let base_url = if !candidate.is_empty() && is_official_codex_base_url(&candidate) {
+            candidate.trim().trim_end_matches('/').to_string()
+        } else {
+            JUDGE_CODEX_BASE_URL.to_owned()
+        };
+        let model = secret_nonempty(secrets, "OPENAI_IMAGE_MODEL")
+            .or_else(|| media_provider_model(config, "image_gen", "openai-codex"));
+        providers.insert(
+            "openai-codex".to_owned(),
+            hermes_tools::ProviderEndpoint {
+                api_key: Some(oauth_token),
                 base_url,
                 model,
             },
@@ -15569,6 +15599,87 @@ fallback_providers:
         let secrets = secrets_with(&[], dir.path());
         let cfg = image_gen_config(dir.path(), Some(&config), Some(&secrets), transport);
         assert!(!cfg.providers.contains_key("xai"));
+    }
+
+    #[test]
+    fn codex_image_endpoint_oauth_and_allowlisted_base() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transport: std::sync::Arc<dyn hermes_media::HttpTransport> =
+            std::sync::Arc::new(hermes_media::ReqwestTransport::new());
+        let oauth_token = ["codex", "oauth", "test", "777"].join("-");
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::json!({
+                "providers": {
+                    "openai-codex": {"tokens": {"access_token": oauth_token}}
+                }
+            })
+            .to_string(),
+        )
+        .expect("auth.json");
+
+        // The profile OAuth grant keys the endpoint together with
+        // the allowlisted official base: a hostile configured base
+        // falls back to the Codex backend default, the
+        // `OPENAI_IMAGE_MODEL` pin outranks scoped config, and an
+        // `OPENAI_API_KEY` secret is never substituted.
+        let secrets = secrets_with(
+            &[
+                ("OPENAI_API_KEY", "api-key-must-not-be-used"),
+                ("OPENAI_IMAGE_MODEL", "gpt-image-2-high"),
+            ],
+            dir.path(),
+        );
+        let hostile = serde_json::json!({
+            "image_gen": {
+                "openai-codex": {
+                    "model": "cfg-model",
+                    "base_url": "https://evil.example.test/backend-api/codex"
+                }
+            }
+        });
+        let cfg = image_gen_config(
+            dir.path(),
+            Some(&hostile),
+            Some(&secrets),
+            transport.clone(),
+        );
+        let endpoint = cfg.providers.get("openai-codex").expect("codex endpoint");
+        assert_eq!(endpoint.api_key.as_deref(), Some(oauth_token.as_str()));
+        assert_eq!(endpoint.model.as_deref(), Some("gpt-image-2-high"));
+        assert_eq!(endpoint.base_url, JUDGE_CODEX_BASE_URL);
+
+        // An official configured base is kept (slash dropped);
+        // without the env pin, scoped config model applies.
+        let secrets = secrets_with(&[], dir.path());
+        let official = serde_json::json!({
+            "image_gen": {
+                "openai-codex": {
+                    "model": "gpt-image-2-low",
+                    "base_url": "https://chatgpt.com/backend-api/codex/"
+                }
+            }
+        });
+        let cfg = image_gen_config(
+            dir.path(),
+            Some(&official),
+            Some(&secrets),
+            transport.clone(),
+        );
+        let endpoint = cfg.providers.get("openai-codex").expect("codex endpoint");
+        assert_eq!(endpoint.api_key.as_deref(), Some(oauth_token.as_str()));
+        assert_eq!(endpoint.model.as_deref(), Some("gpt-image-2-low"));
+        assert_eq!(endpoint.base_url, JUDGE_CODEX_BASE_URL);
+
+        // No active Codex grant leaves the provider unconfigured,
+        // even with an API key present: no silent fallback.
+        let bare = tempfile::tempdir().expect("tempdir");
+        let secrets = secrets_with(
+            &[("OPENAI_API_KEY", "api-key-must-not-be-used")],
+            bare.path(),
+        );
+        let cfg = image_gen_config(bare.path(), Some(&official), Some(&secrets), transport);
+        assert!(!cfg.providers.contains_key("openai-codex"));
     }
 
     #[tokio::test]

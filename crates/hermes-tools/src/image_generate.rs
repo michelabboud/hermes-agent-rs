@@ -16,7 +16,11 @@
 //! with per-model knob filtering; default model chain with
 //! classified fallback), `xai` (POST `/images/generations` with
 //! ratio + resolution, edits via `/images/edits` with at most
-//! three preflight-validated sources). Selection mirrors
+//! three preflight-validated sources), `openai-codex` (profile
+//! OAuth credential scoped to the official Codex endpoint, POST
+//! `/images/generations` + JSON `/images/edits` with at most
+//! sixteen normalised sources behind the `gpt-image-2` tiers).
+//! Selection mirrors
 //! upstream `image_gen.provider`: the registering layer resolves it (and
 //! every key/base/model) into [`ImageGenToolConfig`] from profile secrets —
 //! this crate never reads env or config files, and keys are never logged.
@@ -63,6 +67,7 @@ use serde_json::{Value, json};
 
 use crate::registry::{HermesToolRegistry, RegistrationOptions, ToolHandler, handler_fn};
 
+mod codex;
 mod krea;
 mod meta;
 mod openrouter;
@@ -71,7 +76,7 @@ pub(crate) mod xai;
 /// Canonical (upstream) tool name.
 pub const IMAGE_GENERATE_NAME: &str = "image_generate";
 /// Providers this build actually implements.
-pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 7] = [
+pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 8] = [
     "fal",
     "deepinfra",
     "openai",
@@ -79,10 +84,11 @@ pub const IMPLEMENTED_IMAGE_PROVIDERS: [&str; 7] = [
     "krea",
     "openrouter",
     "xai",
+    "openai-codex",
 ];
 /// Upstream provider ids deliberately not implemented here (named in
 /// `unsupported_provider` errors, never silently rerouted).
-pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 2] = ["openai-codex", "nous"];
+pub const UNSUPPORTED_IMAGE_PROVIDERS: [&str; 1] = ["nous"];
 /// Delivery-image download timeout (upstream `save_url_image` timeout).
 pub const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Local source inlining cap (bytes read from a profile-local file).
@@ -322,6 +328,11 @@ fn caps_for_provider(config: &ImageGenToolConfig, provider: &str) -> ImageCapabi
             max_reference_images: xai::MAX_SOURCE_IMAGES - 1,
             supports_upscale: false,
         },
+        "openai-codex" => ImageCapabilities {
+            modalities: vec!["text".into(), "image".into()],
+            max_reference_images: codex::MAX_SOURCE_IMAGES,
+            supports_upscale: false,
+        },
         _ => {
             let model_pin = config
                 .providers
@@ -502,6 +513,11 @@ fn key_env_for(provider: &str) -> &'static str {
         "krea" => "KREA_API_KEY",
         "openrouter" => "OPENROUTER_API_KEY",
         "xai" => "XAI_API_KEY",
+        // No env key: the upstream `_NO_AUTH` guidance names the
+        // active Codex OAuth grant instead of an API key.
+        "openai-codex" => {
+            "Codex OAuth access token (providers.openai-codex in auth.json; sign in with Codex)"
+        }
         _ => "the provider API key",
     }
 }
@@ -514,6 +530,7 @@ fn default_base_for(provider: &str) -> &'static str {
         "krea" => krea::DEFAULT_BASE_URL,
         "openrouter" => openrouter::DEFAULT_BASE_URL,
         "xai" => xai::DEFAULT_BASE_URL,
+        "openai-codex" => codex::DEFAULT_BASE_URL,
         _ => FAL_DEFAULT_BASE_URL,
     }
 }
@@ -1231,6 +1248,15 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    } else if provider == "openai-codex" {
+        // Codex preflights its sixteen-source cap and normalises
+        // sources itself (F3c, `_normalize_input_images`); the
+        // generic inlining would open files before the cap trips.
+        raw_sources
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     } else {
         match inline_local_sources(&config.profile_home, &raw_sources).await {
             Ok(s) => s,
@@ -1349,6 +1375,7 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
     let mut openrouter_extra: Option<Value> = None;
     let mut krea_extras: Option<Value> = None;
     let mut xai_extras: Option<Value> = None;
+    let mut codex_extras: Option<Value> = None;
     let result: MediaResult<hermes_media::image_gen::ImageGenResult> = match provider {
         "deepinfra" => {
             let client = match DeepInfraImageClient::new(
@@ -1410,6 +1437,22 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
                 }
             }
         }
+        "openai-codex" => match codex::generate_codex(config, endpoint, &request).await {
+            Ok(outcome) => {
+                codex_extras = Some(outcome.extras);
+                Ok(outcome.result)
+            }
+            Err(failure) => {
+                return image_error(
+                    &failure.message,
+                    failure.error_type,
+                    provider,
+                    &failure.model,
+                    &prompt,
+                    aspect,
+                );
+            }
+        },
         "openrouter" => {
             match openrouter::generate_openrouter(config, endpoint, &request, &image_knobs).await {
                 Ok(outcome) => {
@@ -1590,6 +1633,14 @@ async fn image_generate_payload(config: &ImageGenToolConfig, args: &Value) -> Va
         }
     }
     if let Some(extras) = xai_extras
+        && let Some(extras) = extras.as_object()
+        && let Some(envelope) = payload.as_object_mut()
+    {
+        for (key, value) in extras {
+            envelope.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(extras) = codex_extras
         && let Some(extras) = extras.as_object()
         && let Some(envelope) = payload.as_object_mut()
     {
@@ -1872,7 +1923,7 @@ mod tests {
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("FAL_KEY"), "{err}");
         assert!(
-            err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter, xai"),
+            err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter, xai, openai-codex"),
             "{err}"
         );
         assert!(fake.captured().is_empty());
@@ -1903,7 +1954,9 @@ mod tests {
             assert_eq!(out["provider"], provider, "{out}");
             let err = out["error"].as_str().unwrap();
             assert!(
-                err.contains("fal, deepinfra, openai, meta-ai, krea, openrouter, xai"),
+                err.contains(
+                    "fal, deepinfra, openai, meta-ai, krea, openrouter, xai, openai-codex"
+                ),
                 "{err}"
             );
             assert!(err.contains(provider), "{err}");
