@@ -46,15 +46,15 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{
     CloseFrame as AxCloseFrame, Message as AxMessage, WebSocket, WebSocketUpgrade,
 };
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
@@ -67,6 +67,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite;
 
 use crate::dashboard_api::{DashboardState, profile_home};
+use crate::dashboard_auth::token_digest;
 
 /// Ticket lifetime, matching Python `ws_tickets.TTL_SECONDS` and the
 /// SPA's `getWsTicket` contract.
@@ -146,29 +147,222 @@ fn verify_ticket_with<C: Clock>(
     Ok(claims)
 }
 
-/// Authenticate a chat query credential and return the ticket subject
-/// (gated identity passthrough): a verified ticket yields its minted
-/// subject, and a `?token=` whose value actually matches the
-/// dashboard token (constant-time compare in `RuntimeState`) yields
-/// `loopback`. Mere presence of the `token` key is NOT a credential:
-/// browsers cannot set `Authorization` on a websocket handshake, so
-/// the ticket flow (minted only behind the guarded
-/// `POST /api/auth/ws-ticket`) is primary and the token value is the
-/// fallback. Pub/events and the attach registry key by this subject,
-/// so named subjects and loopback never cross-deliver. `None` =
-/// rejected.
+// ---- gated socket tickets (single-use, family-bound) -----------------------
+
+/// Gated socket-ticket lifetime, matching the SPA's `getWsTicket`
+/// contract (`{ticket, ttl_seconds}`). Separate from the signed
+/// [`TICKET_TTL_SECONDS`]: socket tickets are opaque store
+/// entries, not HMAC tokens.
+pub(crate) const SOCKET_TICKET_TTL_SECONDS: u64 = 30;
+
+/// Live-socket cap for provisioned-bearer grants, whose identity
+/// never expires (`VerifiedDashboard.expires_at` 0): their grant
+/// carries mint-time + this cap for the D9b lease.
+pub(crate) const SOCKET_PROVISIONED_CAP_SECONDS: u64 = 24 * 60 * 60;
+
+/// Process-scoped subject for provisioned-bearer sockets: no
+/// session family exists to scope them to.
+const SOCKET_PROVISIONED_SUBJECT: &str = "provisioned";
+
+/// Max outstanding socket tickets; minting past it (after
+/// purging expired entries) is a 503, never an eviction.
+const SOCKET_TICKET_CAP: usize = 256;
+
+/// Epoch-seconds clock for socket-ticket lifetimes; swappable in
+/// tests so ticket expiry stays hermetic.
+type SocketClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_socket_clock() -> SocketClock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+    })
+}
+
+/// Verified socket grant from the verifying function: the bus
+/// subject for attach replay and event fan-out, the session
+/// family it stays bound to (`None` for provisioned bearers and
+/// off-mode loopback), and the socket lifetime the D9b lease
+/// enforces (`u64::MAX` = governed by family liveness, not the
+/// grant).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SocketGrant {
+    pub subject: String,
+    pub family: Option<String>,
+    pub expires_at: u64,
+}
+
+/// One outstanding ticket: the minted bus subject, the family it
+/// is bound to (`None` = provisioned, never family-checked),
+/// and its redemption window.
+struct SocketEntry {
+    subject: String,
+    family: Option<String>,
+    issued_at: u64,
+    expires_at: u64,
+}
+
+struct SocketTicketsInner {
+    clock: SocketClock,
+    entries: HashMap<[u8; 32], SocketEntry>,
+}
+
+/// Single-use gated socket-ticket store. Entries are keyed by
+/// ticket digest (raw tickets never rest here); one mutex guards
+/// the clock and the map, expired entries purge on every use
+/// path, and redemption pops. No ties to the signed
+/// [`TicketVerifier`] flow.
+pub(crate) struct SocketTickets {
+    inner: Mutex<SocketTicketsInner>,
+}
+
+impl SocketTickets {
+    fn new(clock: SocketClock) -> Self {
+        Self {
+            inner: Mutex::new(SocketTicketsInner {
+                clock,
+                entries: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Mint one ticket for `subject`, bound to `family`. `None`
+    /// at capacity (after purging expired entries).
+    fn issue(&self, subject: String, family: Option<String>) -> Option<(String, u64)> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = (inner.clock)();
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+        if inner.entries.len() >= SOCKET_TICKET_CAP {
+            return None;
+        }
+        let ticket: String = random_bytes(32)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        inner.entries.insert(
+            token_digest(&ticket),
+            SocketEntry {
+                subject,
+                family,
+                issued_at: now,
+                expires_at: now.saturating_add(SOCKET_TICKET_TTL_SECONDS),
+            },
+        );
+        Some((ticket, SOCKET_TICKET_TTL_SECONDS))
+    }
+
+    /// Redeem one ticket, single-use: unknown and expired tickets
+    /// are rejected (expired entries are consumed), and
+    /// family-bound tickets additionally require `family_live`.
+    /// A dead family's ticket is consumed too: it can never
+    /// redeem again. Family-bound grants carry no independent
+    /// expiry (family liveness governs); provisioned grants
+    /// carry the 24 h socket cap from mint.
+    fn redeem(&self, ticket: &str, family_live: impl Fn(&str) -> bool) -> Option<SocketGrant> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let now = (inner.clock)();
+        inner.entries.retain(|_, entry| entry.expires_at > now);
+        let entry = inner.entries.remove(&token_digest(ticket))?;
+        if let Some(family) = &entry.family
+            && !family_live(family)
+        {
+            return None;
+        }
+        let expires_at = if entry.family.is_some() {
+            u64::MAX
+        } else {
+            entry
+                .issued_at
+                .saturating_add(SOCKET_PROVISIONED_CAP_SECONDS)
+        };
+        Some(SocketGrant {
+            subject: entry.subject,
+            family: entry.family,
+            expires_at,
+        })
+    }
+
+    /// Swap the clock and drop every entry. Tests only: the
+    /// store is a process singleton, so gated socket tests
+    /// serialize on `SOCKET_TICKETS_TEST_LOCK` and reset here.
+    #[cfg(test)]
+    fn test_reset(&self, clock: SocketClock) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        inner.clock = clock;
+        inner.entries.clear();
+    }
+}
+
+/// Process socket-ticket store. `routes()` is stateless, so —
+/// like the ticket issuer and the pub/events bus — the store
+/// lives in a `OnceLock` singleton.
+fn socket_tickets() -> &'static SocketTickets {
+    static STORE: OnceLock<SocketTickets> = OnceLock::new();
+    STORE.get_or_init(|| SocketTickets::new(system_socket_clock()))
+}
+
+/// Authenticate a chat query credential and return the verified
+/// socket grant. Strict priority chain, mode-aware:
+///
+/// - A present `ticket` key is authoritative: gated mode redeems
+///   ONLY single-use socket tickets (expiry, then family liveness
+///   for family-bound tickets), while off mode verifies ONLY the
+///   legacy single-use signed ticket (compat). A failed redeem
+///   returns `None` — never a fallback to another credential.
+/// - Without a `ticket` key, off mode keeps its legacy behavior:
+///   a `?token=` whose value actually matches the dashboard token
+///   (constant-time compare in `RuntimeState`) yields the
+///   `loopback` subject. Mere presence of the `token` key is NOT
+///   a credential: browsers cannot set `Authorization` on a
+///   websocket handshake, so the ticket flow (minted only behind
+///   the guarded `POST /api/auth/ws-ticket`) is primary and the
+///   token value is the fallback.
+/// - Gated mode without a socket ticket rejects: legacy
+///   `?token=` values and signed tickets authenticate nothing.
+///
+/// Pub/events and the attach registry key by the grant subject,
+/// so named subjects, provisioned, and loopback never
+/// cross-deliver. `None` = rejected.
 pub(crate) fn authenticate_subject(
     state: &DashboardState,
     query: &HashMap<String, String>,
-) -> Option<String> {
+) -> Option<SocketGrant> {
+    let gated = state.dashboard_auth().required();
     if let Some(ticket) = query.get("ticket") {
+        if gated {
+            let auth = state.dashboard_auth();
+            return socket_tickets().redeem(ticket, |family| auth.family_active(family));
+        }
         let claims = verify_ticket_with(ticket_verifier(), ticket).ok()?;
-        Some(claims.subject)
-    } else if query
+        return Some(SocketGrant {
+            subject: claims.subject,
+            family: None,
+            expires_at: claims.expires_at.max(0) as u64,
+        });
+    }
+    if gated {
+        return None;
+    }
+    if query
         .get("token")
         .is_some_and(|value| state.dashboard_token_matches(value))
     {
-        Some(LOOPBACK_SUBJECT.to_string())
+        Some(SocketGrant {
+            subject: LOOPBACK_SUBJECT.to_string(),
+            family: None,
+            expires_at: u64::MAX,
+        })
     } else {
         None
     }
@@ -190,7 +384,62 @@ pub(crate) fn ws_browser_refusal(headers: &HeaderMap) -> Option<Response> {
 }
 
 /// `POST /api/auth/ws-ticket` — SPA shape `{ticket, ttl_seconds}`.
-pub async fn post_ws_ticket(State(_state): State<DashboardState>) -> Response {
+///
+/// A present `VerifiedDashboard` extension mints a single-use
+/// socket ticket: session bearers (family `Some`) mint tickets
+/// bound to that family after a family-liveness check —
+/// revoked/expired families get 401 without issuing — while
+/// provisioned bearers (family `None`, whose `expires_at` 0
+/// means never expiring) mint unbound tickets. Gated mints
+/// answer `{ticket, ttl_seconds: 30}` with `no-store`; a full
+/// store is 503. Without the extension, off mode keeps the
+/// legacy HMAC issuer byte-for-byte, and gated mode answers 401
+/// (a guard bypass must never mint).
+pub async fn post_ws_ticket(State(state): State<DashboardState>, request: Request) -> Response {
+    if let Some(verified) = request
+        .extensions()
+        .get::<crate::dashboard_auth_routes::VerifiedDashboard>()
+    {
+        let (subject, family) = match &verified.family {
+            Some(family) => {
+                if !state.dashboard_auth().family_active(family) {
+                    return err_response(
+                        StatusCode::UNAUTHORIZED,
+                        "dashboard session ended; sign in again",
+                    );
+                }
+                (
+                    format!("{}:{}", verified.identity.user_id, family),
+                    Some(family.clone()),
+                )
+            }
+            // Provisioned bearer: no family to bind to, and its
+            // `expires_at` 0 means never expiring — never min it
+            // into the ticket TTL.
+            None => (SOCKET_PROVISIONED_SUBJECT.to_owned(), None),
+        };
+        return match socket_tickets().issue(subject, family) {
+            Some((ticket, ttl_seconds)) => {
+                let mut resp = Json(json!({
+                    "ticket": ticket,
+                    "ttl_seconds": ttl_seconds,
+                }))
+                .into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+                resp
+            }
+            None => err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "socket ticket store at capacity",
+            ),
+        };
+    }
+    if state.dashboard_auth().required() {
+        return err_response(StatusCode::UNAUTHORIZED, "authentication required");
+    }
     match issue_ticket_with(ticket_issuer(), &random_jti()) {
         Ok(ticket) => Json(json!({
             "ticket": ticket,
@@ -269,12 +518,13 @@ enum Credential {
 }
 
 /// A presented ticket must verify (single-use); when no ticket is
-/// presented the SPA's injected `?token=` is accepted only when its
-/// value matches the dashboard token. A wrong or empty token value
-/// is rejected — presence of the key alone authenticates nothing.
-/// `?internal=` is rejected: this daemon mints no internal
-/// credential. An external PTY child can attach to the tui-gateway
-/// directly via `HERMES_TUI_GATEWAY_URL`.
+/// presented the SPA's injected `?token=` is accepted only in off
+/// mode and only when its value matches the dashboard token — in
+/// gated mode even the correct dashboard token is rejected. A
+/// wrong or empty token value is rejected — presence of the key
+/// alone authenticates nothing. `?internal=` is rejected: this
+/// daemon mints no internal credential. An external PTY child can
+/// attach to the tui-gateway directly via `HERMES_TUI_GATEWAY_URL`.
 fn ws_credential(state: &DashboardState, query: &HashMap<String, String>) -> Credential {
     if query.contains_key("ticket") {
         if authenticate_subject(state, query).is_some() {
@@ -282,9 +532,10 @@ fn ws_credential(state: &DashboardState, query: &HashMap<String, String>) -> Cre
         } else {
             Credential::Rejected
         }
-    } else if query
-        .get("token")
-        .is_some_and(|value| state.dashboard_token_matches(value))
+    } else if !state.dashboard_auth().required()
+        && query
+            .get("token")
+            .is_some_and(|value| state.dashboard_token_matches(value))
     {
         Credential::LoopbackToken
     } else {
@@ -808,12 +1059,13 @@ async fn ws_with_upstream(
         return refusal;
     }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    let Some(subject) = authenticate_subject(state, &query) else {
+    let Some(grant) = authenticate_subject(state, &query) else {
         return err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
         );
     };
+    let subject = grant.subject;
     let Some(upstream) = upstream else {
         return err_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1306,12 +1558,13 @@ fn pub_events_key(
     state: &DashboardState,
     query: &HashMap<String, String>,
 ) -> Result<(String, String), Response> {
-    let Some(subject) = authenticate_subject(state, query) else {
+    let Some(grant) = authenticate_subject(state, query) else {
         return Err(err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
         ));
     };
+    let subject = grant.subject;
     let channel = query.get("channel").map(String::as_str).unwrap_or("");
     if !valid_channel(channel) {
         return Err(err_response(StatusCode::BAD_REQUEST, "invalid channel"));
@@ -1567,13 +1820,77 @@ pub fn routes() -> Router<DashboardState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dashboard_auth::{Channel, DashboardAuth, Identity, OAuthSettings, SessionGrant};
+    use crate::dashboard_auth_routes::VerifiedDashboard;
     use hermes_desktop_bridge::FakeClock;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::state::RuntimeState;
 
     fn test_state(home: &Path) -> DashboardState {
         Arc::new(RuntimeState::new(4242, home.to_path_buf()))
+    }
+
+    /// Serialize the gated socket-ticket tests: the store is a
+    /// process singleton with a test-swapped clock. Async-aware:
+    /// the guard spans awaits across the whole test body.
+    static SOCKET_TICKETS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Gated ledger on a fake clock. `for_tests` alone leaves
+    /// `required()` false, so the fixture pins a (never
+    /// contacted) OAuth provider to flip the gate.
+    fn gated_test_auth(now: &Arc<AtomicU64>) -> DashboardAuth {
+        DashboardAuth::for_tests(now.clone(), 3600, 3600).with_oauth_for_tests(
+            OAuthSettings::Nous {
+                client_id: "agent:d9a-test".to_owned(),
+                portal_url: "https://portal.example.invalid/"
+                    .parse()
+                    .expect("portal url"),
+            },
+        )
+    }
+
+    fn gated_test_state(home: &Path, now: &Arc<AtomicU64>) -> DashboardState {
+        let auth = gated_test_auth(now);
+        assert!(auth.required(), "gated fixture must require auth");
+        Arc::new(RuntimeState::new(4242, home.to_path_buf()).with_dashboard_auth(auth))
+    }
+
+    fn socket_test_clock(now: &Arc<AtomicU64>) -> SocketClock {
+        let now = now.clone();
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
+
+    fn socket_test_identity() -> Identity {
+        Identity {
+            user_id: "d9a-op".to_owned(),
+            email: "d9a-op@example.com".to_owned(),
+            display_name: "D9a Op".to_owned(),
+            org_id: String::new(),
+            provider: "basic".to_owned(),
+        }
+    }
+
+    fn ws_ticket_request(verified: Option<VerifiedDashboard>) -> Request {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/api/auth/ws-ticket")
+            .body(axum::body::Body::empty())
+            .expect("ticket request");
+        if let Some(verified) = verified {
+            request.extensions_mut().insert(verified);
+        }
+        request
+    }
+
+    fn session_verified(grant: &SessionGrant) -> VerifiedDashboard {
+        VerifiedDashboard {
+            identity: grant.identity.clone(),
+            expires_at: grant.expires_at,
+            family: Some(grant.family.clone()),
+            channel: Some(Channel::Browser),
+        }
     }
 
     #[test]
@@ -1722,7 +2039,8 @@ mod tests {
     async fn ws_ticket_handler_shape_and_production_verify() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
-        let body = body_json(post_ws_ticket(State(state.clone())).await).await;
+        let body =
+            body_json(post_ws_ticket(State(state.clone()), ws_ticket_request(None)).await).await;
         assert_eq!(body["ttl_seconds"], TICKET_TTL_SECONDS);
         let ticket = body["ticket"].as_str().expect("ticket string").to_string();
         assert!(!ticket.is_empty());
@@ -1757,6 +2075,188 @@ mod tests {
         assert_eq!(ws_credential(&state, &q), Credential::Rejected);
         q.clear();
         q.insert("internal".to_string(), "whatever".to_string());
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
+    }
+
+    #[tokio::test]
+    async fn gated_ws_ticket_one_use_expiry_and_logout() {
+        let _lock = SOCKET_TICKETS_TEST_LOCK.lock().await;
+        let now = Arc::new(AtomicU64::new(1_700_000_000));
+        socket_tickets().test_reset(socket_test_clock(&now));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profiles").join("default");
+        std::fs::create_dir_all(&home).expect("home");
+        let state = gated_test_state(&home, &now);
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+        let family = grant.family.clone();
+
+        // Mint behind the verified session family.
+        let resp = post_ws_ticket(
+            State(state.clone()),
+            ws_ticket_request(Some(session_verified(&grant))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+        );
+        let body = body_json(resp).await;
+        assert_eq!(body["ttl_seconds"], SOCKET_TICKET_TTL_SECONDS);
+        let ticket = body["ticket"].as_str().expect("ticket string").to_owned();
+
+        // Single-use: first redeem resolves the identity+family
+        // subject, replay fails.
+        let mut q = HashMap::new();
+        q.insert("ticket".to_string(), ticket.clone());
+        let redeemed = authenticate_subject(&state, &q).expect("first redeem");
+        assert_eq!(redeemed.subject, format!("d9a-op:{family}"));
+        assert_eq!(redeemed.family, Some(family.clone()));
+        assert!(
+            authenticate_subject(&state, &q).is_none(),
+            "replay rejected"
+        );
+
+        // Expiry: a fresh ticket past its TTL is rejected.
+        let resp = post_ws_ticket(
+            State(state.clone()),
+            ws_ticket_request(Some(session_verified(&grant))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let ticket = body["ticket"].as_str().expect("ticket string").to_owned();
+        now.fetch_add(SOCKET_TICKET_TTL_SECONDS + 1, Ordering::SeqCst);
+        let mut q = HashMap::new();
+        q.insert("ticket".to_string(), ticket);
+        assert!(
+            authenticate_subject(&state, &q).is_none(),
+            "expired ticket rejected"
+        );
+
+        // Logout kills outstanding tickets and blocks new mints.
+        let resp = post_ws_ticket(
+            State(state.clone()),
+            ws_ticket_request(Some(session_verified(&grant))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let ticket = body["ticket"].as_str().expect("ticket string").to_owned();
+        state.dashboard_auth().revoke_family(&family);
+        let mut q = HashMap::new();
+        q.insert("ticket".to_string(), ticket);
+        assert!(
+            authenticate_subject(&state, &q).is_none(),
+            "logout kills tickets"
+        );
+        let resp = post_ws_ticket(
+            State(state.clone()),
+            ws_ticket_request(Some(session_verified(&grant))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Provisioned bearer (family None, expires_at 0 = never
+        // expiring): mints a ticket that redeems fine — the zero
+        // expiry must not zero the ticket TTL.
+        let provisioned = VerifiedDashboard {
+            identity: socket_test_identity(),
+            expires_at: 0,
+            family: None,
+            channel: None,
+        };
+        let resp = post_ws_ticket(State(state.clone()), ws_ticket_request(Some(provisioned))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["ttl_seconds"], SOCKET_TICKET_TTL_SECONDS);
+        let ticket = body["ticket"].as_str().expect("ticket string").to_owned();
+        let mut q = HashMap::new();
+        q.insert("ticket".to_string(), ticket);
+        let redeemed = authenticate_subject(&state, &q).expect("provisioned redeems");
+        assert_eq!(redeemed.subject, "provisioned");
+        assert_eq!(redeemed.family, None);
+        assert_eq!(
+            redeemed.expires_at,
+            now.load(Ordering::SeqCst) + SOCKET_PROVISIONED_CAP_SECONDS,
+        );
+    }
+
+    #[tokio::test]
+    async fn gated_ws_rejects_legacy() {
+        let _lock = SOCKET_TICKETS_TEST_LOCK.lock().await;
+        let now = Arc::new(AtomicU64::new(1_700_000_000));
+        socket_tickets().test_reset(socket_test_clock(&now));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("profiles").join("default");
+        std::fs::create_dir_all(&home).expect("home");
+        let state = gated_test_state(&home, &now);
+        let grant = state
+            .dashboard_auth()
+            .mint(socket_test_identity(), Channel::Browser, None)
+            .expect("mint");
+
+        // A guard bypass must not mint: no extension in gated
+        // mode is 401.
+        let resp = post_ws_ticket(State(state.clone()), ws_ticket_request(None)).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct dashboard token alone: rejected in gated mode.
+        let mut q = HashMap::new();
+        q.insert(
+            "token".to_string(),
+            state.dashboard_session_token().to_owned(),
+        );
+        assert!(authenticate_subject(&state, &q).is_none());
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
+
+        // Signed legacy ticket from the old issuer path: rejected
+        // in gated mode.
+        let legacy = issue_ticket_with(ticket_issuer(), &random_jti()).expect("legacy ticket");
+        let mut q = HashMap::new();
+        q.insert("ticket".to_string(), legacy);
+        assert!(authenticate_subject(&state, &q).is_none());
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
+
+        // A present `ticket` key never falls back: a consumed
+        // ticket plus the correct token still rejects.
+        let resp = post_ws_ticket(
+            State(state.clone()),
+            ws_ticket_request(Some(session_verified(&grant))),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        let ticket = body["ticket"].as_str().expect("ticket string").to_owned();
+        let mut q = HashMap::new();
+        q.insert("ticket".to_string(), ticket);
+        assert!(
+            authenticate_subject(&state, &q).is_some(),
+            "fresh socket ticket redeems"
+        );
+        q.insert(
+            "token".to_string(),
+            state.dashboard_session_token().to_owned(),
+        );
+        assert!(
+            authenticate_subject(&state, &q).is_none(),
+            "consumed ticket never falls back to token"
+        );
+        assert_eq!(ws_credential(&state, &q), Credential::Rejected);
+
+        // Garbage ticket plus the correct token: same, no fallback.
+        let mut q = HashMap::new();
+        q.insert("ticket".to_string(), "not-a-socket-ticket".to_string());
+        q.insert(
+            "token".to_string(),
+            state.dashboard_session_token().to_owned(),
+        );
+        assert!(authenticate_subject(&state, &q).is_none());
         assert_eq!(ws_credential(&state, &q), Credential::Rejected);
     }
 
