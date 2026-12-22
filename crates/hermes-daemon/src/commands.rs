@@ -40,6 +40,7 @@ pub mod history;
 pub mod info;
 pub mod jobs;
 pub mod preferences;
+pub mod prompts;
 pub mod session;
 pub mod settings;
 pub mod transcript;
