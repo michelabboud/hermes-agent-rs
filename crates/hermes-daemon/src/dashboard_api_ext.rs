@@ -1164,7 +1164,9 @@ fn toolset_tools(name: &str, registry_names: &BTreeSet<String>) -> Vec<String> {
         "vision" => &["vision_analyze"],
         "video" => &["video_analyze"],
         "image_gen" => &["image_generate"],
-        "video_gen" => &["video_generate"],
+        // Upstream exact entry; the xAI edit/extend tools join the
+        // row only once a builder registers them (intersection below).
+        "video_gen" => &["video_generate", "xai_video_edit", "xai_video_extend"],
         "x_search" => &["x_search"],
         "tts" => &["text_to_speech"],
         "skills" => &["skills_list", "skill_view", "skill_manage"],
@@ -1188,7 +1190,9 @@ fn toolset_tools(name: &str, registry_names: &BTreeSet<String>) -> Vec<String> {
         ],
         "memory" => &["memory"],
         "session_search" => &["session_search"],
-        "connections" => &["manage_connections", "manage_catalog"],
+        // Upstream exact entry (`catalog`/`manage_catalog` is a
+        // separate desktop-session toolset, not this row).
+        "connections" => &["manage_connections"],
         "clarify" => &["clarify"],
         "delegation" => &["delegate_task"],
         "cronjob" => &["cronjob_manage"],
@@ -7614,11 +7618,11 @@ mod tests {
     /// Wave B6-1/C7: the toolset catalog lists only toolsets whose
     /// tools the normal profile builder can actually dispatch
     /// (web, browser, terminal, file, code execution, image/video
-    /// generation, skills, kanban) plus the config-only `stt`;
-    /// enabling a still-absent toolset (`x_search`, which the core
-    /// builder never registers) is a named refusal that changes
-    /// nothing, while disabling one stays allowed as config
-    /// cleanup.
+    /// generation, skills, kanban, connections) plus the
+    /// config-only `stt`; enabling a still-absent toolset
+    /// (`x_search`, which the core builder never registers) is a
+    /// named refusal that changes nothing, while disabling one
+    /// stays allowed as config cleanup.
     #[tokio::test]
     async fn toolset_catalog_only_dispatchable_and_enable_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7634,6 +7638,7 @@ mod tests {
             [
                 "browser",
                 "code_execution",
+                "connections",
                 "file",
                 "image_gen",
                 "kanban",
@@ -7653,6 +7658,19 @@ mod tests {
                 "row advertises no dispatchable tool: {row}"
             );
         }
+        // The connections row carries exactly upstream's entry: the
+        // core builder registers `manage_connections` (connectors
+        // on by default), never `manage_catalog` (desktop catalog
+        // toolset, plan C6b).
+        let connections = rows
+            .iter()
+            .find(|r| r["name"] == "connections")
+            .expect("connections toolset");
+        assert_eq!(
+            connections["tools"],
+            json!(["manage_connections"]),
+            "connections row lists exactly the upstream tools: {connections}"
+        );
         let at_rows = list_toolsets_at(
             dir.path(),
             None,
