@@ -3274,6 +3274,7 @@ dependencies = [
  "hermes-secrets",
  "hermes-security",
  "hermes-skills",
+ "hermes-slack",
  "hermes-store",
  "hermes-telegram",
  "hermes-tools",
