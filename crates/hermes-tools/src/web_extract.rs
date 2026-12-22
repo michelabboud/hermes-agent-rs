@@ -19,12 +19,13 @@
 //! Format notes vs upstream vendor extractors: HTML becomes
 //! markdown-lite (headings, links, images, block structure;
 //! hand-rolled tag scan, no new dependency). `application/pdf`
-//! bodies return a named `unsupported-format` error entry — PDF
-//! text extraction is not implemented in this build (upstream
-//! vendors extract PDFs server-side). Non-text bodies likewise
-//! return `unsupported-format` naming the content type. Origin
-//! HTTP >= 400 keeps the (converted) error body as content with
-//! error `HTTP <status> from origin`, mirroring upstream
+//! bodies (or PDF-magic bytes under another MIME) are decoded to
+//! text through the shared Poppler extractor; its coverage
+//! warnings keep page counts and gaps but drop the local shell
+//! commands, which cannot run against a URL. Other non-text
+//! bodies return `unsupported-format` naming the content type.
+//! Origin HTTP >= 400 keeps the (converted) error body as content
+//! with error `HTTP <status> from origin`, mirroring upstream
 //! `_common.origin_http_error`.
 //!
 //! Payload mirrors upstream: `{"results": [{url, title, content,
@@ -140,14 +141,13 @@ impl HermesToolRegistry {
 }
 
 /// The hand-written JSON schema for `web_extract`, ported from
-/// upstream `WEB_EXTRACT_SCHEMA`. One honest divergence: upstream
-/// vendor extractors read PDFs server-side; this build's direct
-/// fetch returns a named `unsupported-format` error for PDF bodies,
-/// so the description says so instead of promising PDF support.
+/// upstream `WEB_EXTRACT_SCHEMA`. PDF bodies are decoded to text
+/// through the shared Poppler extractor (a coverage note names
+/// pages that lacked a text layer).
 pub fn web_extract_spec() -> ToolSpec {
     ToolSpec {
         name: WEB_EXTRACT_NAME.to_string(),
-        description: "Extract content from web page URLs. Returns clean page content in markdown/text (no LLM summarization — fast). Pages within the char budget (default 15000) return whole; larger pages return a head+tail window with a footer telling you the full text's saved file path and the read_file call to page through the omitted middle. Inline images appear as [IMAGE: alt] placeholders; real image URLs are kept as links. PDF URLs return an unsupported-format error in this build. If a URL fails, times out, or needs JS, login or clicks, use a browser tool instead.".to_string(),
+        description: "Extract content from web page URLs. Returns clean page content in markdown/text (no LLM summarization — fast). Pages within the char budget (default 15000) return whole; larger pages return a head+tail window with a footer telling you the full text's saved file path and the read_file call to page through the omitted middle. Inline images appear as [IMAGE: alt] placeholders; real image URLs are kept as links. PDF URLs are decoded to text, with a coverage note when pages lack a text layer. If a URL fails, times out, or needs JS, login or clicks, use a browser tool instead.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -445,11 +445,13 @@ async fn fetch_one(config: &WebExtractConfig, url: &str) -> Result<FetchedPage, 
         } else {
             None
         };
-        let (title, content) = convert_body(&resp)?;
+        // The final URL is model-visible: strip userinfo and
+        // credential-shaped query components before returning or
+        // quoting it in decoder warnings.
+        let display_url = scrub_url_for_display(&current_url);
+        let (title, content) = convert_body(&resp, &display_url).await?;
         return Ok(FetchedPage {
-            // The final URL is model-visible: strip userinfo and
-            // credential-shaped query components before returning.
-            final_url: scrub_url_for_display(&current_url),
+            final_url: display_url,
             title,
             content,
             error: origin_error,
@@ -541,9 +543,15 @@ fn normalize_absolute_path(path: &str) -> String {
 }
 
 /// Convert one fetched body to `(title, readable content)` by
-/// content type. PDF and non-text bodies are the named
-/// `unsupported-format` errors described in the module docs.
-fn convert_body(resp: &hermes_media::HttpResponse) -> Result<(String, String), String> {
+/// content type. PDF bodies go through A1's shared Poppler
+/// decoder (`display_url` is the scrubbed final URL quoted in
+/// warnings); malformed PDFs surface as the per-URL extraction
+/// error. Non-text bodies are the named `unsupported-format`
+/// errors described in the module docs.
+async fn convert_body(
+    resp: &hermes_media::HttpResponse,
+    display_url: &str,
+) -> Result<(String, String), String> {
     let mime = resp
         .header("content-type")
         .unwrap_or("")
@@ -554,12 +562,12 @@ fn convert_body(resp: &hermes_media::HttpResponse) -> Result<(String, String), S
         .to_ascii_lowercase();
     let is_pdf = mime == "application/pdf" || resp.body.len() >= 5 && &resp.body[..5] == b"%PDF-";
     if is_pdf {
-        return Err(
-            "unsupported-format: URL returned a PDF (application/pdf); PDF text \
-             extraction is not implemented in this build — open it with a \
-             browser or PDF tool instead"
-                .to_string(),
-        );
+        // Bytes are already bounded by `execute_limited` under
+        // `WEB_EXTRACT_MAX_BYTES`; the decoder's own stdout cap
+        // applies on top. Titles are page-only, so PDFs keep an
+        // empty title.
+        let text = crate::file_read::extract_pdf(&resp.body, display_url).await?;
+        return Ok((String::new(), strip_pdf_shell_commands(&text)));
     }
     let text_like = mime.starts_with("text/")
         || matches!(
@@ -585,6 +593,29 @@ fn convert_body(resp: &hermes_media::HttpResponse) -> Result<(String, String), S
     } else {
         Ok((String::new(), text.trim_end().to_string()))
     }
+}
+
+/// Rewrite A1's local recovery commands for a fetched URL. The
+/// rendered coverage/OCR warnings quote the display path inside a
+/// backticked `pdftoppm -jpeg ...` shell command, which cannot run
+/// against a URL — so the command span is replaced with a
+/// downloaded-copy pointer. Page counts, gap maps and the
+/// vision/OCR-skill guidance survive untouched. The match requires
+/// the flag space after `pdftoppm`, so the replacement (a bare
+/// tool mention) never matches again and the rewrite is idempotent.
+fn strip_pdf_shell_commands(text: &str) -> String {
+    const REPLACEMENT: &str = "`pdftoppm` on a downloaded copy";
+    let mut out = text.to_string();
+    let mut from = 0;
+    while let Some(rel) = out[from..].find("`pdftoppm ") {
+        let start = from + rel;
+        let Some(end) = out[start + 1..].find('`').map(|p| start + 1 + p) else {
+            break;
+        };
+        out.replace_range(start..=end, REPLACEMENT);
+        from = start + REPLACEMENT.len();
+    }
+    out
 }
 
 /// Tags whose whole subtree is dropped (scripts, styles, document
@@ -1654,23 +1685,103 @@ mod tests {
         assert_eq!(stored, body.trim_end());
     }
 
+    /// Minimal two-page PDF with uncompressed text (the A1
+    /// `file_read` fixture shape, inlined: integration fixtures
+    /// cannot be shared with unit tests). Xref byte offsets are
+    /// computed from the buffer length before each object. Each text
+    /// line sits in its own text block so Poppler renders line
+    /// breaks deterministically.
+    fn two_page_pdf() -> Vec<u8> {
+        let stream_one = "BT /F1 24 Tf 72 720 Td (First page holds one single line.) Tj ET";
+        let stream_two = "BT /F1 24 Tf 72 720 Td (Second page opens the passage.) Tj ET\n\
+             BT /F1 24 Tf 72 690 Td (Second page closes the passage.) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+             /Resources << /Font << /F1 7 0 R >> >> >>"
+                .to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R \
+             /Resources << /Font << /F1 7 0 R >> >> >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream_one}\nendstream",
+                stream_one.len()
+            ),
+            format!(
+                "<< /Length {} >>\nstream\n{stream_two}\nendstream",
+                stream_two.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut buf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(buf.len());
+            buf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref_pos = buf.len();
+        buf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+        for offset in &offsets {
+            buf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        buf.extend_from_slice(
+            format!("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
+                .as_bytes(),
+        );
+        buf
+    }
+
     #[tokio::test]
-    async fn pdf_and_binary_return_named_unsupported_format() {
+    async fn extract_pdf_by_mime_or_magic() {
+        let pdf = two_page_pdf();
         let fake = FakeHttp::new(vec![
             HttpResponse {
                 status: 200,
                 headers: vec![("content-type".into(), "application/pdf".into())],
-                body: b"%PDF-1.7 fake".to_vec(),
+                body: pdf.clone(),
             },
+            // Wrong MIME but PDF magic bytes: still extracted.
             HttpResponse {
                 status: 200,
-                headers: vec![("content-type".into(), "image/png".into())],
-                body: vec![0x89, b'P', b'N', b'G'],
+                headers: vec![("content-type".into(), "application/octet-stream".into())],
+                body: pdf,
             },
         ]);
         let payload = web_extract_payload(
             &config_for(&fake),
-            &json!({"urls": ["https://example.test/paper.pdf", "https://example.test/cat.png"]}),
+            &json!({"urls": ["https://example.test/paper.pdf", "https://example.test/download.bin"]}),
+        )
+        .await;
+        let rows = results(&payload);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["url"], "https://example.test/paper.pdf");
+        assert_eq!(rows[1]["url"], "https://example.test/download.bin");
+        for row in rows {
+            assert_eq!(row["error"], Value::Null, "{payload}");
+            assert_eq!(row["title"], "", "{payload}");
+            let content = row["content"].as_str().unwrap();
+            assert!(
+                content.contains("First page holds one single line."),
+                "{content}"
+            );
+            assert!(
+                content.contains("Second page closes the passage."),
+                "{content}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_remains_unsupported() {
+        let fake = FakeHttp::new(vec![HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "image/png".into())],
+            body: vec![0x89, b'P', b'N', b'G'],
+        }]);
+        let payload = web_extract_payload(
+            &config_for(&fake),
+            &json!({"urls": ["https://example.test/cat.png"]}),
         )
         .await;
         let rows = results(&payload);
@@ -1682,20 +1793,55 @@ mod tests {
             "{payload}"
         );
         assert!(
-            rows[0]["error"].as_str().unwrap().contains("PDF"),
+            rows[0]["error"].as_str().unwrap().contains("image/png"),
             "{payload}"
         );
+        assert_eq!(rows[0]["content"], "");
+    }
+
+    #[tokio::test]
+    async fn malformed_pdf_is_per_url_extraction_error() {
+        let fake = FakeHttp::new(vec![HttpResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/pdf".into())],
+            body: b"%PDF-1.7 not a real document".to_vec(),
+        }]);
+        let payload = web_extract_payload(
+            &config_for(&fake),
+            &json!({"urls": ["https://example.test/broken.pdf"]}),
+        )
+        .await;
+        let rows = results(&payload);
+        let err = rows[0]["error"].as_str().unwrap();
+        assert!(err.contains("malformed or encrypted"), "{payload}");
+        assert_eq!(rows[0]["content"], "");
+        assert_eq!(rows[0]["url"], "https://example.test/broken.pdf");
+    }
+
+    #[test]
+    fn coverage_warnings_drop_shell_commands_keep_gaps() {
+        let note = "[EXTRACTION COVERAGE WARNING: 2 of 10 pages in this PDF yielded no text. \
+             Those pages are likely scanned images (or blank) — their content is MISSING from the \
+             extracted text below, even where section headers appear with empty bodies. Unreadable \
+             gaps, each labeled with the last text extracted before it:\n\
+             \x20\x20pages 3-4 (2 pages) — after \"Page 2 carries plenty\" (p2)\n\
+             Decide which gaps you actually need — do NOT OCR or render everything. For the gaps \
+             that matter, render just that range with `pdftoppm -jpeg -r 150 -f <first> -l <last> 'https://example.test/paper.pdf' $TMPDIR/page` \
+             and inspect each image with the vision_analyze tool, or use the \
+             ocr-and-documents skill (marker-pdf) for bulk OCR of large ranges.]\n";
+        let stripped = strip_pdf_shell_commands(note);
         assert!(
-            rows[1]["error"]
-                .as_str()
-                .unwrap()
-                .contains("unsupported-format"),
-            "{payload}"
+            !stripped.contains("https://example.test/paper.pdf"),
+            "{stripped}"
         );
-        assert!(
-            rows[1]["error"].as_str().unwrap().contains("image/png"),
-            "{payload}"
-        );
+        assert!(!stripped.contains("$TMPDIR/page"), "{stripped}");
+        assert!(stripped.contains("2 of 10 pages"), "{stripped}");
+        assert!(stripped.contains("pages 3-4 (2 pages)"), "{stripped}");
+        assert!(stripped.contains("vision_analyze"), "{stripped}");
+        // Stripped output is stable: rescanning never loops or rewrites.
+        assert_eq!(strip_pdf_shell_commands(&stripped), stripped);
+        // Plain page text without commands passes through unchanged.
+        assert_eq!(strip_pdf_shell_commands("hello\nworld"), "hello\nworld");
     }
 
     #[tokio::test]
