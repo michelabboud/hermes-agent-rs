@@ -54,6 +54,20 @@ pub fn config_max_turns_at(home: &Path) -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
+/// `tools.tool_search` from one home's `config.yaml`, resolved
+/// through the same profile reader as [`config_max_turns_at`]
+/// (merged defaults underneath, managed pins on top) and passed
+/// to [`hermes_tools::ToolSearchConfig::from_raw`]. A missing or
+/// unparseable profile config yields the defaults, as does a
+/// surface that creates an `AgentConfig` without a profile.
+pub fn tool_search_config_at(profile_home: &Path) -> hermes_tools::ToolSearchConfig {
+    let values = profile_config_values_at(profile_home);
+    let node = values
+        .as_ref()
+        .and_then(|values| values.merged.get("tools")?.get("tool_search"));
+    hermes_tools::ToolSearchConfig::from_raw(node)
+}
+
 /// `cron.catch_up_missed` from one home's `config.yaml` (nested
 /// `cron:` map or flat dotted key; bool only). `None` = unset, so
 /// callers keep the Python default (`true`); a per-job `catch_up`
@@ -8264,6 +8278,7 @@ fn turn_agent_config(
     if let Some(max_turns) = config_max_turns_at(profile_home) {
         config.max_iterations = max_turns;
     }
+    config.tool_search = tool_search_config_at(profile_home);
     config.reasoning_effort = match reasoning_effort {
         Some(effort) => Some(effort.to_owned()),
         None => secrets
@@ -14338,6 +14353,68 @@ fallback_providers:
         )
         .expect("rewrite config");
         assert_eq!(config_catch_up_missed_at(dir.path()), Some(true));
+    }
+
+    #[test]
+    fn profile_tool_search_off_is_loaded() {
+        fn schema(name: &str) -> serde_json::Value {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": name,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            })
+        }
+        fn visible_names(
+            config: &hermes_tools::ToolSearchConfig,
+            original: &[serde_json::Value],
+        ) -> Vec<String> {
+            hermes_tools::assemble_deferred(original, config, None)
+                .0
+                .iter()
+                .map(|definition| {
+                    definition["function"]["name"]
+                        .as_str()
+                        .expect("function name")
+                        .to_owned()
+                })
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = vec![schema("todo_list"), schema("read_file")];
+        // No profile setting: the default deferral hides `todo_list`
+        // behind the bridge.
+        let default_names = visible_names(&tool_search_config_at(dir.path()), &original);
+        assert!(
+            default_names.iter().any(|name| name == "tool_search"),
+            "{default_names:?}"
+        );
+        assert!(
+            !default_names.iter().any(|name| name == "todo_list"),
+            "{default_names:?}"
+        );
+        // `tools.tool_search: false` loads as deferral off: every
+        // scoped tool stays eager and no bridge is advertised, in
+        // the reader and in the production chat/cron agent config.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "tools:\n  tool_search: false\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            visible_names(&tool_search_config_at(dir.path()), &original),
+            ["todo_list", "read_file"]
+        );
+        let secrets = ProfileSecrets::load_from_process_env(dir.path(), None);
+        let config =
+            chat_agent_config(dir.path(), &secrets, "model", "cli", &serde_json::json!({}));
+        assert_eq!(
+            visible_names(&config.tool_search, &original),
+            ["todo_list", "read_file"]
+        );
     }
 
     #[test]

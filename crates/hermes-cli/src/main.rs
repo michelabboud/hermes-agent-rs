@@ -134,7 +134,7 @@ pub(crate) use hermes_agent::turn_factory::{
     config_max_turns_at, config_model_at, config_model_provider_at, config_reasoning_effort_at,
     config_service_tier_at, config_terminal_backend_at, judge_wire_for,
     make_transport_with_provider, resolve_chat_model, resolve_judge_base, resolve_judge_key,
-    terminal_disabled, terminal_tool_allowed,
+    terminal_disabled, terminal_tool_allowed, tool_search_config_at,
 };
 
 use legacy_tools::ToolsetFilters;
@@ -7115,12 +7115,14 @@ fn config_compression_threshold_at(home: &Path) -> Option<f64> {
 }
 
 /// Chat-path agent config: the model plus the configured
-/// `agent.max_turns` cap when the profile sets one.
+/// `agent.max_turns` cap when the profile sets one, and the
+/// profile's `tools.tool_search` deferral settings.
 fn chat_agent_config(ctx: &ChatContext) -> AgentConfig {
     let mut config = AgentConfig::new(ctx.model.clone());
     if let Some(max_turns) = ctx.max_turns {
         config.max_iterations = max_turns;
     }
+    config.tool_search = tool_search_config_at(&ctx.profile_home);
     config.reasoning_effort = ctx.reasoning_effort.clone();
     config.service_tier = ctx.service_tier.clone();
     config
@@ -15487,6 +15489,7 @@ fn legacy_turn_config(
     if cfg.api_key.is_some() || opts.base_url.is_some() {
         let mut agent_cfg = AgentConfig::new(fallback_model.to_owned());
         opts.apply_to_agent_config(&mut agent_cfg, model_override);
+        agent_cfg.tool_search = tool_search_config_at(profile_home);
         Ok((cfg, agent_cfg))
     } else {
         Err(format!(
@@ -28129,6 +28132,33 @@ mod tests {
         assert_eq!(chat_agent_config(&ctx).max_iterations, usize::MAX);
         ctx.max_turns = Some(3);
         assert_eq!(chat_agent_config(&ctx).max_iterations, 3);
+    }
+
+    #[test]
+    fn chat_agent_config_applies_tool_search_setting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "tools:\n  tool_search: false\n",
+        )
+        .expect("write config");
+        let ctx = seed_test_context(dir.path());
+        let original = vec![
+            serde_json::json!({"type": "function", "function": {"name": "todo_list", "description": "todo", "parameters": {"type": "object", "properties": {}}}}),
+            serde_json::json!({"type": "function", "function": {"name": "read_file", "description": "read", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        let (visible, catalog) =
+            hermes_tools::assemble_deferred(&original, &chat_agent_config(&ctx).tool_search, None);
+        let names: Vec<&str> = visible
+            .iter()
+            .map(|definition| {
+                definition["function"]["name"]
+                    .as_str()
+                    .expect("function name")
+            })
+            .collect();
+        assert_eq!(names, ["todo_list", "read_file"]);
+        assert!(catalog.is_empty());
     }
 
     #[tokio::test]
