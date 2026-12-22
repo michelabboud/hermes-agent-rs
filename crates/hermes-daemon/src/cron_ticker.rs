@@ -811,6 +811,27 @@ impl CronTicker {
     }
 }
 
+/// Store an hourly job of the profile at `home` that has been due for a
+/// minute and reports to `target` on `platform`, for a test of the whole
+/// daemon. Returns its id.
+#[cfg(test)]
+pub(crate) fn seed_overdue_chat_job(
+    home: &Path,
+    platform: &str,
+    target: &str,
+    prompt: &str,
+) -> String {
+    let hourly = hermes_cron::Schedule::interval(60).unwrap();
+    let mut job = hermes_cron::NewJob::prompt(hourly, prompt);
+    job.platform = platform.to_owned();
+    job.target = target.to_owned();
+    let created = Zoned::now()
+        .checked_sub(jiff::SignedDuration::from_mins(61))
+        .unwrap();
+    let store = hermes_cron::CronStore::open(&home.join("cron.db")).unwrap();
+    store.create_job(&job, &created).unwrap().id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

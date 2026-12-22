@@ -2262,7 +2262,7 @@ async fn watch_signals(shutdown: watch::Sender<bool>, signal: watch::Sender<bool
     shutdown.send_replace(true);
 }
 
-/// What [`serve_home`] takes from the process it runs in.
+/// What [`serve_listening`] takes from the process it runs in.
 struct Host {
     /// The process environment, captured exactly once. The cron ticker,
     /// the other drivers, the chats and the dashboard all resolve against
@@ -2352,11 +2352,82 @@ async fn keep_alive(mut stopping: ShutdownReceiver) -> u64 {
 /// only the messages of its own jobs.
 const RECOVERY_GRACE: Duration = Duration::from_secs(5);
 
-/// Serve `resolved_home` on `binds` until `host.shutdown` flips. The module
-/// docs give the order.
+/// Where the two HTTP listeners come from.
+enum Listen {
+    /// Bound here, once this process owns the home.
+    Bind(BindConfig),
+    /// Already bound, so that a test knows the addresses beforehand.
+    #[cfg(test)]
+    Bound {
+        gateway: tokio::net::TcpListener,
+        dashboard: tokio::net::TcpListener,
+    },
+}
+
+impl Listen {
+    /// The addresses the listeners have, or are to be bound to.
+    fn addrs(&self) -> Result<BindConfig, DaemonError> {
+        match self {
+            Self::Bind(binds) => Ok(*binds),
+            #[cfg(test)]
+            Self::Bound { gateway, dashboard } => {
+                let unbound = "0.0.0.0:0".parse().expect("a literal address");
+                Ok(BindConfig::with_addrs(
+                    bound_addr(gateway, unbound, "gateway")?,
+                    bound_addr(dashboard, unbound, DASHBOARD_LISTENER)?,
+                ))
+            }
+        }
+    }
+
+    /// The gateway and the dashboard listener.
+    async fn open(self) -> Result<(tokio::net::TcpListener, tokio::net::TcpListener), DaemonError> {
+        let binds = match self {
+            Self::Bind(binds) => binds,
+            #[cfg(test)]
+            Self::Bound { gateway, dashboard } => return Ok((gateway, dashboard)),
+        };
+        let gateway = tokio::net::TcpListener::bind(binds.gateway)
+            .await
+            .map_err(|source| DaemonError::Bind {
+                addr: binds.gateway,
+                listener: "gateway".to_owned(),
+                source,
+            })?;
+        // Adopted from systemd when socket-activated for this process
+        // (I06a), else bound here; either way before PID publication.
+        Ok((gateway, dashboard_listener(binds.dashboard).await?))
+    }
+}
+
+/// The address `listener` really has; `asked` is named in the error.
+fn bound_addr(
+    listener: &tokio::net::TcpListener,
+    asked: std::net::SocketAddr,
+    name: &str,
+) -> Result<std::net::SocketAddr, DaemonError> {
+    listener.local_addr().map_err(|source| DaemonError::Bind {
+        addr: asked,
+        listener: name.to_owned(),
+        source,
+    })
+}
+
+/// Serve `resolved_home` on `binds` until `host.shutdown` flips.
 async fn serve_home(
     resolved_home: std::path::PathBuf,
     binds: BindConfig,
+    host: Host,
+) -> Result<DrainReport, DaemonError> {
+    serve_listening(resolved_home, Listen::Bind(binds), host).await
+}
+
+/// Serve `resolved_home` on `listen` until `host.shutdown` flips. The module
+/// docs give the order. Production and every test of the whole daemon run
+/// this; what differs between them comes in through `listen` and `host`.
+async fn serve_listening(
+    resolved_home: std::path::PathBuf,
+    listen: Listen,
     host: Host,
 ) -> Result<DrainReport, DaemonError> {
     // Python-live diversion BEFORE anything opens a database
@@ -2393,6 +2464,7 @@ async fn serve_home(
     // anything binds. `from_env` already rejects non-loopback
     // values while parsing; this is the startup-boundary check for
     // every resolved address.
+    let binds = listen.addrs()?;
     binds.validate_loopback()?;
 
     // Ownership: refuse a second instance before binding. The
@@ -2416,26 +2488,9 @@ async fn serve_home(
     state.set_python_root(python_root.clone());
     state.set_env_snapshot(env.clone());
 
-    let gateway_listener =
-        tokio::net::TcpListener::bind(binds.gateway)
-            .await
-            .map_err(|source| DaemonError::Bind {
-                addr: binds.gateway,
-                listener: "gateway".to_owned(),
-                source,
-            })?;
-    // Adopted from systemd when socket-activated for this process
-    // (I06a), else bound here; either way before PID publication.
-    let dashboard_listener = dashboard_listener(binds.dashboard).await?;
-    let bound = |listener: &tokio::net::TcpListener, addr, name: &str| {
-        listener.local_addr().map_err(|source| DaemonError::Bind {
-            addr,
-            listener: name.to_owned(),
-            source,
-        })
-    };
-    let gateway_addr = bound(&gateway_listener, binds.gateway, "gateway")?;
-    let dashboard_addr = bound(&dashboard_listener, binds.dashboard, DASHBOARD_LISTENER)?;
+    let (gateway_listener, dashboard_listener) = listen.open().await?;
+    let gateway_addr = bound_addr(&gateway_listener, binds.gateway, "gateway")?;
+    let dashboard_addr = bound_addr(&dashboard_listener, binds.dashboard, DASHBOARD_LISTENER)?;
 
     // The bots of every profile, built but not started. When the
     // diversion was refused there are none and no store is opened.
@@ -3288,6 +3343,11 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod messaging_e2e;
+#[cfg(test)]
+mod messaging_fixture;
+
 /// The whole daemon on a temporary home: loopback listeners, a scripted
 /// model and fake bots behind the factory seam.
 #[cfg(test)]
@@ -3300,7 +3360,7 @@ mod boot_tests {
 
     use axum::response::IntoResponse;
     use hermes_agent::turn_factory::ProcessEnvSnapshot;
-    use hermes_cron::{CronStore, NewJob, Schedule};
+    use hermes_cron::CronStore;
     use hermes_gateway::admission::PlatformAdmission;
     use hermes_gateway::{
         AdapterError, Event, InboundMessage, Kind, OutboundMessage, PlatformAdapter, ReceiptId,
@@ -3598,15 +3658,8 @@ mod boot_tests {
         /// Store a job of `profile` that has been due for a minute and
         /// reports to chat C of its bot.
         fn due_job(&self, profile: &str) -> String {
-            let every = Schedule::interval(60).unwrap();
-            let mut job = NewJob::prompt(every, "write the report");
-            job.platform = PLATFORM.to_owned();
-            job.target = "C".to_owned();
-            let created = jiff::ZonedDateTime::now()
-                .checked_sub(jiff::SignedDuration::from_mins(61))
-                .unwrap();
-            let store = CronStore::open(&self.home(profile).join("cron.db")).unwrap();
-            store.create_job(&job, &created).unwrap().id
+            let home = self.home(profile);
+            crate::cron_ticker::seed_overdue_chat_job(&home, PLATFORM, "C", "write the report")
         }
     }
 
