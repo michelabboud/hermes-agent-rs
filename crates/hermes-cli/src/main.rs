@@ -70,6 +70,7 @@ mod legacy_tools;
 mod legacy_trajectories;
 mod native_install;
 mod native_service;
+mod pairing;
 mod pets;
 mod plugin_inventory;
 mod tui;
@@ -2109,6 +2110,9 @@ enum Command {
     Mcp(McpArgs),
     /// Multi-profile collaboration board (`kanban boards/list/create/...`)
     Kanban(KanbanArgs),
+    /// Chat-bot pairing: who may message the bot
+    /// (`pairing list/approve/revoke/clear-pending`)
+    Pairing(pairing::PairingArgs),
     /// Self-update from remote checkpoint tags (`--check` reports
     /// without applying; default applies in the foreground)
     Update(UpdateArgs),
@@ -2206,7 +2210,6 @@ const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
     "login",
     "logout",
     "logs",
-    "pairing",
     "peer",
     "security",
     "status",
@@ -2368,6 +2371,7 @@ const KNOWN_TOP_LEVEL_COMMANDS: &[&str] = &[
     "memory",
     "mcp",
     "kanban",
+    "pairing",
     "update",
     "install",
     "uninstall",
@@ -2695,6 +2699,11 @@ fn prescan_unknown_command(raw: &[String]) -> Option<String> {
         return Some(head);
     }
     let head = scan.head?;
+    // clap knows command words only as written: `Pairing approve ...`
+    // would become a prompt and send the pairing code to the model.
+    if pairing::is_miscased_head(&head) && !scan.query_intent {
+        return Some(head);
+    }
     if KNOWN_TOP_LEVEL_COMMANDS.contains(&head.to_lowercase().as_str()) {
         return None;
     }
@@ -21951,7 +21960,13 @@ async fn main() -> ExitCode {
     // 3. Clap parse. clap exits the process itself on --help/errors.
     let mut cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
-        Err(e) => e.exit(),
+        Err(e) => match pairing::usage_error(scan_arg_roles(raw).head.as_deref(), &e) {
+            Some(text) => {
+                eprintln!("{text}");
+                return ExitCode::from(pairing::USAGE_EXIT);
+            }
+            None => e.exit(),
+        },
     };
     // Refused-flag family (top-level or chat surface): one honest
     // line + exit 1 naming the flag, before any profile work.
@@ -22062,6 +22077,7 @@ async fn main() -> ExitCode {
                 Some(Command::Memory(_)) => "memory",
                 Some(Command::Mcp(_)) => "mcp",
                 Some(Command::Kanban(_)) => "kanban",
+                Some(Command::Pairing(_)) => "pairing",
                 Some(Command::Update(_)) => "update",
                 Some(Command::Install(_)) => "install",
                 Some(Command::Uninstall { .. }) => "uninstall",
@@ -22593,6 +22609,7 @@ async fn main() -> ExitCode {
         Command::Memory(args) => run_memory(&profile, args),
         Command::Mcp(args) => run_mcp(&profile, args),
         Command::Kanban(args) => run_kanban(&profile, args),
+        Command::Pairing(args) => pairing::run(&profile, args).await,
         Command::Hooks(args) => cli_tails_b::run_hooks(&profile, args),
         Command::Verify(args) => cli_tails_b::run_verify(args),
         Command::Skin(args) => cli_tails_b::run_skin(&profile, args),
