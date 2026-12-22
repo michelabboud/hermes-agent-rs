@@ -28,17 +28,27 @@ fn malformed(detail: impl Into<String>) -> AdapterError {
     }
 }
 
+/// Most decimal digits a 64-bit Discord snowflake can have.
+const MAX_SNOWFLAKE_DIGITS: usize = 20;
+
 /// Validate a Discord snowflake id string, returning its numeric form.
-/// Uses twilight's typed `Id` so the same representation flows into
-/// parsed gateway payloads.
+///
+/// Accepts 1..=20 ASCII digits naming a nonzero `u64` and nothing
+/// else: no sign, whitespace, or Unicode digits. The check runs before
+/// twilight's typed `Id` is built because `Id::new` panics on zero.
+/// The error names only `field`; the refused value is untrusted input
+/// and is never echoed.
 pub fn parse_snowflake(raw: &str, field: &str) -> Result<u64, AdapterError> {
-    let parsed: u64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| malformed(format!("{field} is not a numeric snowflake: {raw:?}")))?;
-    // Round-trip through twilight's typed id to prove the representation.
-    let _typed: Id<MessageMarker> = Id::new(parsed);
-    Ok(parsed)
+    let invalid = || malformed(format!("{field} is not a valid Discord snowflake"));
+    if raw.is_empty()
+        || raw.len() > MAX_SNOWFLAKE_DIGITS
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let parsed: u64 = raw.parse().map_err(|_| invalid())?;
+    let typed: Id<MessageMarker> = Id::new_checked(parsed).ok_or_else(invalid)?;
+    Ok(typed.get())
 }
 
 /// Split `text` into chunks of at most `max_chars` characters each,
