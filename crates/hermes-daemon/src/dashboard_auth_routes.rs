@@ -2,9 +2,9 @@
 //!
 //! Public login surface mounted by D5 ahead of the dashboard
 //! guard: the login page, provider discovery, the login redirect,
-//! password login, and logout. Every response carries
-//! `Cache-Control: no-store`; errors are fixed strings that never
-//! echo credentials. OAuth arms land in D7b; the guard in D5.
+//! password login, logout, and the OAuth round trip. Every
+//! response carries `Cache-Control: no-store`; errors are fixed
+//! strings that never echo credentials.
 
 // D5 mounts `routes`; until then the module is exercised by its tests.
 #![allow(dead_code)]
@@ -29,6 +29,10 @@ use crate::dashboard_auth::{
     AuthError, Channel, DashboardAuth, Identity, OAuthSettings, SessionGrant, token_digest,
 };
 use crate::http::HttpState;
+
+/// Browser OAuth round trip: start and callback handlers.
+#[path = "dashboard_auth_oauth.rs"]
+pub(crate) mod oauth;
 
 /// Browser session cookies: access and refresh. Always Secure,
 /// host-only (no Domain), Lax, Path=/.
@@ -55,11 +59,16 @@ pub(crate) struct VerifiedDashboard {
     pub channel: Option<Channel>,
 }
 
-/// Exact public routes: the login page, provider discovery, and
-/// the login redirect. D5 mounts this allowlist; D7b, D8b, and
-/// W1/W2 extend it. Exact method and path only — no prefixes.
+/// Exact public routes: the login page, provider discovery,
+/// the login redirect, and the OAuth callback. D5 mounts this
+/// allowlist; D8b and W1/W2 extend it. Exact method and path
+/// only — no prefixes.
 pub(crate) fn is_public(method: &Method, path: &str) -> bool {
-    *method == Method::GET && matches!(path, "/login" | "/api/auth/providers" | "/auth/login")
+    *method == Method::GET
+        && matches!(
+            path,
+            "/login" | "/api/auth/providers" | "/auth/login" | "/auth/callback"
+        )
 }
 
 /// Dashboard login routes for the dashboard listener. D5 mounts
@@ -69,6 +78,7 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/login", get(get_login))
         .route("/api/auth/providers", get(get_providers))
         .route("/auth/login", get(get_auth_login))
+        .route("/auth/callback", get(get_auth_callback))
         .route("/auth/password-login", post(post_password_login))
         .route("/auth/logout", post(post_logout))
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
@@ -149,8 +159,8 @@ async fn get_providers(State(state): State<HttpState>) -> Response {
 }
 
 /// `GET /auth/login`: Basic redirects to the login page with the
-/// encoded safe next. Unknown providers — including OAuth until
-/// D7b adds its arm — are 404.
+/// encoded safe next; the configured OAuth provider starts its
+/// round trip. Unknown providers are 404.
 async fn get_auth_login(
     State(state): State<HttpState>,
     request: Request<axum::body::Body>,
@@ -160,13 +170,31 @@ async fn get_auth_login(
         .and_then(|next| safe_next_path(&next))
         .unwrap_or_else(|| "/".to_owned());
     let basic = matches!(state.dashboard_auth().interactive(), Some(("basic", _, _)));
+    let oauth_name = match state.dashboard_auth().oauth() {
+        Some(OAuthSettings::Nous { .. }) => Some("nous"),
+        Some(OAuthSettings::SelfHosted { .. }) => Some("self-hosted"),
+        None => None,
+    };
     match query_value(query, "provider") {
         Some(provider) if provider == "basic" && basic => {
             let location = format!("/login?next={}", percent_encode(&next));
             (StatusCode::FOUND, [(LOCATION, location)]).into_response()
         }
+        Some(provider) if Some(provider.as_str()) == oauth_name => {
+            let native = query_value(query, "native");
+            oauth::start(&state, next, native).await
+        }
         _ => err(StatusCode::NOT_FOUND, "Unknown provider"),
     }
+}
+
+/// `GET /auth/callback`: the OAuth round trip lands here; the
+/// handler consumes the pending row once and mints a session.
+async fn get_auth_callback(
+    State(state): State<HttpState>,
+    request: Request<axum::body::Body>,
+) -> Response {
+    oauth::callback(&state, request).await
 }
 
 /// One JSON string field: missing is `None`, over-limit or
@@ -280,8 +308,8 @@ async fn post_password_login(
 
 /// `POST /auth/logout`: revoke the verified family, or the family
 /// behind the presented browser cookies. Either way expire both
-/// session cookies at Path=/ and 302 to `/login`. Never refreshes.
-/// PKCE cookie names land with D7b; none exist to expire yet.
+/// session cookies plus any PKCE handle at Path=/ and 302 to
+/// `/login`. Never refreshes.
 async fn post_logout(
     State(state): State<HttpState>,
     request: Request<axum::body::Body>,
@@ -305,7 +333,11 @@ async fn post_logout(
             );
         }
     }
-    let expired = [expire_cookie(ACCESS_COOKIE), expire_cookie(REFRESH_COOKIE)];
+    let expired = [
+        expire_cookie(ACCESS_COOKIE),
+        expire_cookie(REFRESH_COOKIE),
+        expire_cookie(oauth::PKCE_COOKIE),
+    ];
     with_cookies(
         (StatusCode::FOUND, [(LOCATION, "/login")]).into_response(),
         &expired,
@@ -1092,7 +1124,8 @@ mod tests {
             "fresh session verifies"
         );
 
-        // Logout revokes the family, expires both cookies, 302s.
+        // Logout revokes the family, expires both session
+        // cookies plus any PKCE handle, 302s.
         let logout = client
             .post(format!("{base}/auth/logout"))
             .header("cookie", &cookie_header)
@@ -1102,10 +1135,16 @@ mod tests {
         assert_eq!(logout.status(), 302);
         assert_eq!(logout.headers().get(LOCATION).expect("location"), "/login");
         let cleared = set_cookies(&logout);
-        assert_eq!(cleared.len(), 2);
+        assert_eq!(cleared.len(), 3);
         for cookie in &cleared {
             assert!(cookie.contains("Max-Age=0"), "cleared {cookie}");
             assert!(cookie.contains("Path=/"), "exact path {cookie}");
+        }
+        for name in ["hermes_session_at", "hermes_session_rt", oauth::PKCE_COOKIE] {
+            assert!(
+                cleared.iter().any(|cookie| cookie.starts_with(name)),
+                "expires {name}: {cleared:?}"
+            );
         }
         assert!(
             state
@@ -1354,7 +1393,12 @@ mod tests {
 
     #[test]
     fn dashboard_auth_public_routes_are_exact() {
-        for path in ["/login", "/api/auth/providers", "/auth/login"] {
+        for path in [
+            "/login",
+            "/api/auth/providers",
+            "/auth/login",
+            "/auth/callback",
+        ] {
             assert!(is_public(&Method::GET, path), "{path}");
             assert!(!is_public(&Method::POST, path), "POST {path}");
         }

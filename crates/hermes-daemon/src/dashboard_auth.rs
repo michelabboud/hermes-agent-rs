@@ -9,6 +9,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::dashboard_auth_oidc::{Endpoints, LoginProof, UpstreamGrant};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD as BASE64_URL};
 use ring::{
@@ -150,7 +151,7 @@ fn scrypt_digest(password: &[u8], salt: &[u8]) -> [u8; SCRYPT_DIGEST_LEN] {
 /// Constant-time equality through ring HMAC verification: the tag
 /// of a fixed context under one side verifies only under the
 /// identical other side.
-fn ct_equal(first: &[u8], second: &[u8]) -> bool {
+pub(crate) fn ct_equal(first: &[u8], second: &[u8]) -> bool {
     const CONTEXT: &[u8] = b"hermes-dashboard-compare-v1";
     let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, first), CONTEXT);
     hmac::verify(
@@ -210,6 +211,10 @@ struct Family {
     access_expires_at: u64,
     refresh_expires_at: u64,
     provider: Option<String>,
+    /// Upstream IdP grant for provider-backed renewal. D7b
+    /// stores it; D7c reads it.
+    #[allow(dead_code)]
+    upstream: Option<UpstreamGrant>,
 }
 
 /// Session ledger: families by random ID, token digests indexed
@@ -228,12 +233,56 @@ struct BasicSettings {
     verifier: PasswordVerifier,
 }
 
+/// One pending browser OAuth round trip: server-side PKCE and
+/// OIDC state keyed by the cookie handle. No `Debug`: holds
+/// verifiers and internal URLs.
+pub(crate) struct OAuthPending {
+    pub(crate) state: String,
+    pub(crate) verifier: String,
+    pub(crate) nonce: String,
+    pub(crate) provider: String,
+    pub(crate) next: String,
+    pub(crate) callback_url: String,
+    pub(crate) endpoints: Endpoints,
+    /// Native-loopback handle for the D8b handoff. D7b rejects
+    /// native handles, so this stays `None` until then.
+    #[allow(dead_code)]
+    pub(crate) native: Option<String>,
+    expires_at: u64,
+}
+
+impl OAuthPending {
+    /// New row; `insert_oauth_pending` stamps the 600 s expiry.
+    pub(crate) fn new(
+        state: String,
+        verifier: String,
+        nonce: String,
+        provider: String,
+        next: String,
+        callback_url: String,
+        endpoints: Endpoints,
+    ) -> Self {
+        OAuthPending {
+            state,
+            verifier,
+            nonce,
+            provider,
+            next,
+            callback_url,
+            endpoints,
+            native: None,
+            expires_at: 0,
+        }
+    }
+}
+
 /// Listener session ledger with immutable policy. One mutex owns
 /// indexes and transitions. No `Debug`: holds auth records.
 pub(crate) struct DashboardAuth {
     policy: SessionPolicy,
     clock: Clock,
     ledger: std::sync::Mutex<Ledger>,
+    oauth_pending: std::sync::Mutex<std::collections::HashMap<String, OAuthPending>>,
     enabled: bool,
     basic: Option<BasicSettings>,
     session_token_digest: Option<[u8; 32]>,
@@ -274,6 +323,7 @@ impl DashboardAuth {
                 by_access: std::collections::HashMap::new(),
                 by_refresh: std::collections::HashMap::new(),
             }),
+            oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             enabled,
             basic: None,
             session_token_digest: None,
@@ -340,6 +390,7 @@ impl DashboardAuth {
                 access_expires_at: expires_at,
                 refresh_expires_at,
                 provider: None,
+                upstream: None,
             },
         );
         Ok(SessionGrant {
@@ -464,6 +515,104 @@ impl DashboardAuth {
     /// through [`Self::revoke`].
     pub(crate) fn revoke_family(&self, id: &str) {
         drop_family(&mut lock_ledger(&self.ledger), id);
+    }
+
+    /// Store one pending OAuth round trip under its cookie
+    /// handle, stamped with the 600 s TTL. Sweeps expired rows
+    /// first, then refuses past 256 live rows.
+    pub(crate) fn insert_oauth_pending(
+        &self,
+        handle: &str,
+        mut pending: OAuthPending,
+    ) -> Result<(), AuthError> {
+        let now = (self.clock)();
+        let mut store = self
+            .oauth_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        store.retain(|_, row| row.expires_at > now);
+        if store.len() >= OAUTH_PENDING_CAP {
+            return Err(AuthError::Capacity);
+        }
+        pending.expires_at = now.saturating_add(OAUTH_PENDING_TTL_SECS);
+        store.insert(handle.to_owned(), pending);
+        Ok(())
+    }
+
+    /// Atomically consume one pending row: unknown or expired
+    /// handles yield nothing, and the row is gone either way.
+    pub(crate) fn take_oauth_pending(&self, handle: &str) -> Option<OAuthPending> {
+        let now = (self.clock)();
+        let mut store = self
+            .oauth_pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let row = store.remove(handle)?;
+        (row.expires_at > now).then_some(row)
+    }
+
+    /// Mint one OAuth session family from a verified login proof:
+    /// access capped at the proof expiry, the optional upstream
+    /// grant stored for D7c renewal. Without a grant the proof
+    /// expiry caps the refresh too.
+    pub(crate) fn mint_oauth(
+        &self,
+        proof: LoginProof,
+        channel: Channel,
+    ) -> Result<SessionGrant, AuthError> {
+        if !self.enabled {
+            return Err(AuthError::Unavailable);
+        }
+        let now = (self.clock)();
+        if proof.expiry <= now {
+            return Err(AuthError::Expired);
+        }
+        let mut ledger = lock_ledger(&self.ledger);
+        purge_expired(&mut ledger, now);
+        if ledger.families.len() >= MAX_FAMILIES {
+            return Err(AuthError::Capacity);
+        }
+        let family = nonce()?;
+        let access_token = nonce()?;
+        let refresh_token = nonce()?;
+        let expires_at = proof
+            .expiry
+            .min(now.saturating_add(self.policy.access_ttl_secs));
+        let refresh_expires_at = if proof.upstream.is_some() {
+            now.saturating_add(self.policy.refresh_ttl_secs)
+        } else {
+            proof
+                .expiry
+                .min(now.saturating_add(self.policy.refresh_ttl_secs))
+        };
+        ledger
+            .by_access
+            .insert((channel, token_digest(&access_token)), family.clone());
+        ledger
+            .by_refresh
+            .insert((channel, token_digest(&refresh_token)), family.clone());
+        let identity = proof.identity.clone();
+        ledger.families.insert(
+            family.clone(),
+            Family {
+                provider: Some(identity.provider.clone()),
+                upstream: proof.upstream,
+                identity: identity.clone(),
+                channel,
+                access_digest: token_digest(&access_token),
+                refresh_digest: token_digest(&refresh_token),
+                access_expires_at: expires_at,
+                refresh_expires_at,
+            },
+        );
+        Ok(SessionGrant {
+            access_token,
+            refresh_token,
+            expires_at,
+            refresh_expires_at,
+            family,
+            identity,
+        })
     }
 
     /// Record one password attempt for the proxy peer: `Ok` inside
@@ -1202,6 +1351,7 @@ pub(crate) fn load_with_env(
             by_access: std::collections::HashMap::new(),
             by_refresh: std::collections::HashMap::new(),
         }),
+        oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
         enabled,
         basic,
         session_token_digest,
@@ -1257,6 +1407,10 @@ const ACCESS_TTL_MAX_SECS: u64 = 43200;
 const BASIC_REFRESH_TTL_SECS: u64 = 2592000;
 /// Live families before mint reports capacity.
 const MAX_FAMILIES: usize = 256;
+/// Live pending OAuth round trips before start reports
+/// capacity, and their TTL in seconds.
+const OAUTH_PENDING_CAP: usize = 256;
+const OAUTH_PENDING_TTL_SECS: u64 = 600;
 /// Password-login budget: 10 attempts per 60 s sliding window
 /// per proxy peer. Denials report capacity — the route maps that
 /// to 429 — and never run the KDF.
@@ -1374,6 +1528,69 @@ mod tests {
 
     fn test_auth(now: Arc<std::sync::atomic::AtomicU64>) -> DashboardAuth {
         DashboardAuth::for_tests(now, 3600, 2592000)
+    }
+
+    fn nous_oauth_settings() -> OAuthSettings {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "dashboard:\n  public_url: https://dash.example.com\n  oauth:\n    client_id: agent:inst-7\n",
+        )
+        .expect("write config");
+        load_with_env(dir.path(), &std::collections::HashMap::new())
+            .expect("auth loads")
+            .oauth()
+            .cloned()
+            .expect("oauth configured")
+    }
+
+    async fn pending_row(cfg: &OAuthSettings, tag: &str) -> OAuthPending {
+        let endpoints = crate::dashboard_auth_oidc::endpoints(cfg)
+            .await
+            .expect("nous endpoints are static");
+        OAuthPending::new(
+            format!("state-{tag}"),
+            format!("verifier-{tag}"),
+            format!("nonce-{tag}"),
+            "nous".to_owned(),
+            "/".to_owned(),
+            "https://dash.example.com/auth/callback".to_owned(),
+            endpoints,
+        )
+    }
+
+    #[tokio::test]
+    async fn oauth_pending_store_caps_and_expires() {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(1_700_000_000));
+        let auth = test_auth(now.clone());
+        let cfg = nous_oauth_settings();
+
+        for i in 0..256 {
+            let row = pending_row(&cfg, &format!("live-{i}")).await;
+            assert!(
+                auth.insert_oauth_pending(&format!("handle-{i}"), row)
+                    .is_ok(),
+                "row {i} stores"
+            );
+        }
+        let overflow = pending_row(&cfg, "overflow").await;
+        assert_eq!(
+            auth.insert_oauth_pending("handle-overflow", overflow),
+            Err(AuthError::Capacity)
+        );
+
+        assert!(auth.take_oauth_pending("handle-unknown").is_none());
+        let taken = auth
+            .take_oauth_pending("handle-0")
+            .expect("live row consumes");
+        assert_eq!(taken.state, "state-live-0");
+        assert!(auth.take_oauth_pending("handle-0").is_none());
+
+        now.fetch_add(601, std::sync::atomic::Ordering::SeqCst);
+        assert!(auth.take_oauth_pending("handle-1").is_none());
+        // The sweep on insert reclaims the expired rows.
+        let fresh = pending_row(&cfg, "fresh").await;
+        assert!(auth.insert_oauth_pending("handle-fresh", fresh).is_ok());
     }
 
     fn test_auth_user(auth: &DashboardAuth, index: usize) {
