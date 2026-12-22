@@ -3,18 +3,21 @@
 //! The stub binds `127.0.0.1:0` and records every request (method,
 //! content type, raw body) so tests assert the exact Bot API calls
 //! `editMessageText`, `deleteMessage`, `sendChatAction`,
-//! `setMessageReaction`, `getChat` and the multipart uploads make.
+//! `setMessageReaction`, `getChat` and the multipart uploads make,
+//! plus the `getFile` + `/file/bot<TOKEN>/<path>` download pair.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
-use axum::routing::post;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use hermes_gateway::{
-    Kind, Limits, MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, Route,
+    AdapterError, FileKind, Kind, Limits, MediaMessage, MediaSource, OutboundMessage,
+    PlatformAdapter, RemoteFile, Route,
 };
 use hermes_telegram::TelegramAdapter;
 use serde_json::{Value, json};
@@ -40,6 +43,20 @@ struct StubState {
     flood_always: AtomicBool,
     /// Reject any request carrying `message_thread_id` as a vanished topic.
     thread_gone: AtomicBool,
+    /// `getFile` answer: the `file_path` returned (JSON `null` when
+    /// `None`) and the optional `file_size`.
+    file_path: std::sync::Mutex<Option<String>>,
+    file_size: std::sync::Mutex<Option<u64>>,
+    /// Bytes served by the file route.
+    file_body: std::sync::Mutex<Vec<u8>>,
+    /// Serve the file body as a stream, without `Content-Length`.
+    file_no_length: AtomicBool,
+    /// Answer the file route with a 302 to `/elsewhere`.
+    file_redirect: AtomicBool,
+    /// Paths requested on the file route, in order.
+    file_requests: std::sync::Mutex<Vec<String>>,
+    /// Requests that reached the redirect destination.
+    elsewhere_hits: AtomicU32,
 }
 
 async fn handle(
@@ -89,6 +106,18 @@ async fn handle(
         "deleteMessage" | "sendChatAction" | "setMessageReaction" => {
             Json(json!({"ok": true, "result": true}))
         }
+        "getFile" => {
+            let path = state.file_path.lock().expect("stub lock").clone();
+            let mut result = json!({
+                "file_id": "opaque",
+                "file_unique_id": "uniq",
+                "file_path": path,
+            });
+            if let Some(size) = *state.file_size.lock().expect("stub lock") {
+                result["file_size"] = json!(size);
+            }
+            Json(json!({"ok": true, "result": result}))
+        }
         "getChat" => Json(json!({
             "ok": true,
             "result": {
@@ -100,9 +129,33 @@ async fn handle(
     }
 }
 
+async fn file_handler(State(state): State<Arc<StubState>>, Path(path): Path<String>) -> Response {
+    state.file_requests.lock().expect("stub lock").push(path);
+    if state.file_redirect.load(Ordering::SeqCst) {
+        return (StatusCode::FOUND, [(header::LOCATION, "/elsewhere")]).into_response();
+    }
+    let body = state.file_body.lock().expect("stub lock").clone();
+    if state.file_no_length.load(Ordering::SeqCst) {
+        // A stream body has no exact size, so hyper sends it chunked
+        // with no Content-Length header.
+        return Body::from_stream(Body::from(body).into_data_stream()).into_response();
+    }
+    body.into_response()
+}
+
+async fn elsewhere(State(state): State<Arc<StubState>>) -> Vec<u8> {
+    state.elsewhere_hits.fetch_add(1, Ordering::SeqCst);
+    b"leaked".to_vec()
+}
+
 async fn spawn_stub(state: Arc<StubState>) -> String {
     let app = Router::new()
         .route(&format!("/bot{DUMMY_TOKEN}/{{method}}"), post(handle))
+        .route(
+            &format!("/file/bot{DUMMY_TOKEN}/{{*path}}"),
+            get(file_handler),
+        )
+        .route("/elsewhere", get(elsewhere))
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -822,4 +875,193 @@ async fn topic_failure_is_never_retried_in_parent_chat() {
             r.method
         );
     }
+}
+
+/// Configure the `getFile` answer and the served bytes.
+fn serve_file(state: &StubState, path: Option<&str>, size: Option<u64>, body: &[u8]) {
+    *state.file_path.lock().expect("stub lock") = path.map(ToOwned::to_owned);
+    *state.file_size.lock().expect("stub lock") = size;
+    *state.file_body.lock().expect("stub lock") = body.to_vec();
+    state.file_requests.lock().expect("stub lock").clear();
+}
+
+fn remote_file(mime: Option<&str>, size: Option<u64>) -> RemoteFile {
+    RemoteFile {
+        id: "opaque".to_owned(),
+        kind: FileKind::Image,
+        name: None,
+        mime: mime.map(ToOwned::to_owned),
+        size,
+    }
+}
+
+fn file_requests(state: &StubState) -> Vec<String> {
+    state.file_requests.lock().expect("stub lock").clone()
+}
+
+/// Neither the token nor a request URL may surface in a download error.
+fn assert_redacted(err: &AdapterError) {
+    for rendered in [format!("{err:?}"), err.to_string()] {
+        assert!(!rendered.contains(DUMMY_TOKEN), "{rendered}");
+        assert!(!rendered.contains("/file/bot"), "{rendered}");
+        assert!(!rendered.contains("http://"), "{rendered}");
+    }
+}
+
+#[tokio::test]
+async fn download_ok() {
+    let (adapter, state) = setup().await;
+    let jpeg = [0xff, 0xd8, 0xff, 0xe0];
+    serve_file(&state, Some("photos/f.jpg"), Some(4), &jpeg);
+
+    let got = adapter
+        .download(&remote_file(Some("image/jpeg"), Some(4)), 1024)
+        .await
+        .expect("download ok");
+    assert_eq!(got.bytes, jpeg);
+    assert_eq!(got.mime, "image/jpeg");
+    {
+        let requests = state.requests.lock().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "getFile");
+        assert_eq!(json_body(&requests[0]), json!({"file_id": "opaque"}));
+    }
+    assert_eq!(file_requests(&state), ["photos/f.jpg"]);
+
+    // No declared MIME falls back to octet-stream; a response without
+    // Content-Length inside the limit is accepted.
+    state.file_no_length.store(true, Ordering::SeqCst);
+    serve_file(&state, Some("photos/f.jpg"), None, &jpeg);
+    let got = adapter
+        .download(&remote_file(None, Some(4)), 4)
+        .await
+        .expect("length-less download within the limit");
+    assert_eq!(got.bytes, jpeg);
+    assert_eq!(got.mime, "application/octet-stream");
+}
+
+#[tokio::test]
+async fn download_bound() {
+    let (adapter, state) = setup().await;
+    state.file_no_length.store(true, Ordering::SeqCst);
+    serve_file(&state, Some("photos/f.jpg"), None, b"123456789");
+
+    // Precondition: the stub really omits Content-Length here.
+    let direct = reqwest::get(format!(
+        "{}/file/bot{DUMMY_TOKEN}/photos/f.jpg",
+        adapter.config().base_url
+    ))
+    .await
+    .expect("direct stub fetch");
+    assert!(direct.headers().get(header::CONTENT_LENGTH).is_none());
+    assert_eq!(direct.bytes().await.expect("direct body").len(), 9);
+    state.file_requests.lock().expect("stub lock").clear();
+
+    // The provider under-declares (4 bytes) and streams 9 with no
+    // length: the running count refuses past the limit of 8.
+    let err = adapter
+        .download(&remote_file(Some("image/jpeg"), Some(4)), 8)
+        .await
+        .expect_err("9 streamed bytes exceed a limit of 8");
+    assert_redacted(&err);
+    assert_eq!(file_requests(&state), ["photos/f.jpg"]);
+
+    // A declared Content-Length over the limit is refused as well.
+    state.file_no_length.store(false, Ordering::SeqCst);
+    serve_file(&state, Some("photos/f.jpg"), None, b"123456789");
+    let err = adapter
+        .download(&remote_file(None, Some(4)), 8)
+        .await
+        .expect_err("declared 9 bytes exceed a limit of 8");
+    assert_redacted(&err);
+
+    // An empty body is never a download.
+    serve_file(&state, Some("photos/f.jpg"), None, b"");
+    adapter
+        .download(&remote_file(None, Some(4)), 8)
+        .await
+        .expect_err("empty data refused");
+}
+
+#[tokio::test]
+async fn download_refuses_before_fetch() {
+    let (adapter, state) = setup().await;
+    serve_file(&state, Some("photos/f.jpg"), Some(4), b"1234");
+    let cap = 20 * 1024 * 1024_u64;
+
+    // Refused before getFile: zero limit, unknown, zero or known
+    // oversize, oversize against the 20 MiB cloud cap, empty id.
+    let mut empty_id = remote_file(None, Some(4));
+    empty_id.id.clear();
+    let cases = [
+        (remote_file(None, Some(4)), 0),
+        (remote_file(None, None), 1024),
+        (remote_file(None, Some(0)), 1024),
+        (remote_file(None, Some(9)), 8),
+        (remote_file(None, Some(cap + 1)), usize::MAX),
+        (empty_id, 1024),
+    ];
+    for (file, max) in cases {
+        let err = adapter
+            .download(&file, max)
+            .await
+            .expect_err("refused before any request");
+        assert_redacted(&err);
+    }
+    assert!(state.requests.lock().await.is_empty());
+
+    // getFile's own size is checked too: refused before the fetch.
+    serve_file(&state, Some("photos/f.jpg"), Some(9), b"123456789");
+    adapter
+        .download(&remote_file(None, Some(4)), 8)
+        .await
+        .expect_err("getFile size over the limit");
+    assert_eq!(state.requests.lock().await.len(), 1);
+    assert!(file_requests(&state).is_empty());
+}
+
+#[tokio::test]
+async fn download_path_matrix() {
+    let (adapter, state) = setup().await;
+    let bad: [Option<&str>; 16] = [
+        None,
+        Some(""),
+        Some("/etc/passwd"),
+        Some("photos/../../etc/passwd"),
+        Some(".."),
+        Some("."),
+        Some("photos/./f.jpg"),
+        Some("photos/%2e%2e/f.jpg"),
+        Some("photos/f%2Ejpg"),
+        Some("photos/f.jpg?x=1"),
+        Some("photos/f.jpg#frag"),
+        Some("photos\\f.jpg"),
+        Some("photos//f.jpg"),
+        Some("photos/f.jpg/"),
+        Some("photos/f jpg"),
+        Some("photos/\u{444}.jpg"),
+    ];
+    for path in bad {
+        serve_file(&state, path, Some(4), b"1234");
+        let err = adapter
+            .download(&remote_file(None, Some(4)), 1024)
+            .await
+            .expect_err("unsafe file_path refused");
+        assert_redacted(&err);
+        assert!(
+            file_requests(&state).is_empty(),
+            "{path:?} reached the file route"
+        );
+    }
+
+    // A redirect is refused and never followed, even on loopback.
+    state.file_redirect.store(true, Ordering::SeqCst);
+    serve_file(&state, Some("photos/f.jpg"), Some(4), b"1234");
+    let err = adapter
+        .download(&remote_file(None, Some(4)), 1024)
+        .await
+        .expect_err("redirect refused");
+    assert_redacted(&err);
+    assert_eq!(file_requests(&state), ["photos/f.jpg"]);
+    assert_eq!(state.elsewhere_hits.load(Ordering::SeqCst), 0);
 }
