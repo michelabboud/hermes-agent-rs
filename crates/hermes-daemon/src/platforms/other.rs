@@ -9,17 +9,26 @@
 //! under `platforms.<id>.extra` unless a helper names its own spot
 //! ([`enabled`] reads `platforms.<id>.enabled`).
 
-// Consumed by the Plan 03 factories starting with P03-02; until then
-// the helpers are exercised by this module's tests only.
+// Consumed by the Plan 03 factories starting with P03-02 (helpers)
+// and P03-03 (the worker wrapper); until then they are exercised by
+// this module's tests only.
 #![allow(dead_code)]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use tokio::sync::Semaphore;
+use hermes_gateway::messaging::{Choice, Download, Event, Limits, LiveState, RemoteFile, Route};
+use hermes_gateway::{
+    AdapterCapabilities, AdapterError, ChatInfo, InboundMessage, MediaMessage, OutboundMessage,
+    PlatformAdapter, ReceiptId,
+};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::task::JoinHandle;
 
 use super::Boot;
 
@@ -169,6 +178,298 @@ async fn refuse_when_busy(
     next.run(request).await
 }
 
+/// The owned network work of one adapter worker: one connection or
+/// poll operation at a time, run to completion or cancellation.
+pub(super) type WorkerFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// The one-shot producer factory handed over at construction. It
+/// captures owned settings (endpoints, timeouts, credentials); the
+/// future it builds receives the same inner `Arc` every outbound
+/// verb uses, so inbound and outbound share one adapter instance.
+type WorkerFactory<A> = Box<dyn FnOnce(Arc<A>) -> WorkerFuture + Send>;
+
+/// Lifecycle of the worker task under the wrapper's async mutex.
+enum WorkerState<A> {
+    /// Never started; the factory is still available.
+    Initial(Option<WorkerFactory<A>>),
+    /// `start` ran and the worker task is owned here.
+    Running(JoinHandle<()>),
+    /// The worker was stopped by `quiesce` or `shutdown`; the
+    /// one-shot factory is spent.
+    Stopped,
+}
+
+/// A [`PlatformAdapter`] that owns one cancellable background worker
+/// beside the inner adapter it delegates to.
+///
+/// The seam later producers (WhatsApp bridge polling, Signal SSE,
+/// Pub/Sub pull, IMAP idle, sockets) plug into:
+///
+/// - [`WorkerAdapter::new`] takes the inner adapter as an `Arc` and a
+///   one-shot factory. The factory may capture owned settings; the
+///   future it returns receives a clone of that same `Arc`, so the
+///   worker and every outbound path act on one instance. The
+///   producer uses its configured timeouts and reconnect schedule
+///   directly and never briefly installs a half-initialized
+///   connection in shared adapter state.
+/// - `start` (the trait verb) calls `inner.start()` exactly once and
+///   only then spawns the worker. Concurrent or repeated starts are
+///   no-ops while running. Workers never run from `next_event`.
+/// - `quiesce` detaches the task handle from the state, aborts and
+///   awaits it, and only then calls `inner.quiesce()`. `shutdown`
+///   stops the worker the same way, then calls `inner.shutdown()`.
+/// - A producer whose initialization fails terminally must close
+///   its own input inbox before returning, so the supervisor reads
+///   the adapter as closed instead of active. A two-way-socket
+///   producer must close its owned writer as the worker exits
+///   (dropping the future on abort already drops what it owns).
+///
+/// Every other trait verb, including Plan 01's `settled`, delegates
+/// to the same inner `Arc`.
+pub(super) struct WorkerAdapter<A> {
+    inner: Arc<A>,
+    state: AsyncMutex<WorkerState<A>>,
+}
+
+impl<A: PlatformAdapter + 'static> WorkerAdapter<A> {
+    pub(super) fn new(
+        inner: Arc<A>,
+        run: impl FnOnce(Arc<A>) -> WorkerFuture + Send + 'static,
+    ) -> Self {
+        Self {
+            inner,
+            state: AsyncMutex::new(WorkerState::Initial(Some(Box::new(run)))),
+        }
+    }
+
+    /// Detach the worker handle from the state, abort it and await
+    /// its exit. A never-started adapter keeps its factory, so a
+    /// later `start` still works; a stopped one stays stopped.
+    async fn stop_worker(&self) {
+        let handle = {
+            let mut state = self.state.lock().await;
+            // Restore the previous state unless it owned a handle:
+            // only a running worker transitions to stopped here.
+            match std::mem::replace(&mut *state, WorkerState::Stopped) {
+                WorkerState::Running(handle) => Some(handle),
+                previous => {
+                    *state = previous;
+                    None
+                }
+            }
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+            // Awaiting the aborted task is what makes quiesce a
+            // join, not a fire-and-forget abort. Cancellation is
+            // the expected error; a panic is named on the boot log.
+            if let Err(err) = handle.await
+                && err.is_panic()
+            {
+                eprintln!(
+                    "hermes-agent gateway: {}: adapter worker panicked",
+                    self.inner.platform()
+                );
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<A: PlatformAdapter + 'static> PlatformAdapter for WorkerAdapter<A> {
+    fn platform(&self) -> &str {
+        self.inner.platform()
+    }
+
+    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+        self.inner.send(msg).await
+    }
+
+    async fn next_inbound(&self) -> Option<InboundMessage> {
+        self.inner.next_inbound().await
+    }
+
+    async fn next_event(&self) -> Option<Event> {
+        self.inner.next_event().await
+    }
+
+    async fn shutdown(&self) {
+        self.stop_worker().await;
+        self.inner.shutdown().await;
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn send_media(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.inner.send_media(msg).await
+    }
+
+    async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
+        self.inner.send_voice(msg).await
+    }
+
+    async fn edit_message(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.inner.edit_message(chat_id, message_id, content).await
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<(), AdapterError> {
+        self.inner.delete_message(chat_id, message_id).await
+    }
+
+    async fn send_typing(&self, chat_id: &str) -> Result<(), AdapterError> {
+        self.inner.send_typing(chat_id).await
+    }
+
+    async fn add_reaction(
+        &self,
+        chat_id: &str,
+        emoji: &str,
+        message_id: &str,
+    ) -> Result<(), AdapterError> {
+        self.inner.add_reaction(chat_id, emoji, message_id).await
+    }
+
+    async fn remove_reaction(
+        &self,
+        chat_id: &str,
+        emoji: &str,
+        message_id: &str,
+    ) -> Result<(), AdapterError> {
+        self.inner.remove_reaction(chat_id, emoji, message_id).await
+    }
+
+    async fn get_chat_info(&self, chat_id: &str) -> Result<ChatInfo, AdapterError> {
+        self.inner.get_chat_info(chat_id).await
+    }
+
+    fn limits(&self) -> Limits {
+        self.inner.limits()
+    }
+
+    async fn send_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.inner.send_to(route, msg).await
+    }
+
+    async fn media_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+        voice: bool,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.inner.media_to(route, msg, voice).await
+    }
+
+    async fn approval_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+        id: &str,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.inner.approval_to(route, msg, id).await
+    }
+
+    async fn document_to(
+        &self,
+        route: &Route,
+        msg: &MediaMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.inner.document_to(route, msg).await
+    }
+
+    async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
+        self.inner.typing_in(route).await
+    }
+
+    async fn download(&self, file: &RemoteFile, max: usize) -> Result<Download, AdapterError> {
+        self.inner.download(file, max).await
+    }
+
+    fn parse_target(&self, target: &str) -> Result<Route, AdapterError> {
+        self.inner.parse_target(target)
+    }
+
+    async fn answer_callback(&self, id: &str, text: &str) -> Result<(), AdapterError> {
+        self.inner.answer_callback(id, text).await
+    }
+
+    async fn start(&self) -> Result<(), AdapterError> {
+        let mut state = self.state.lock().await;
+        // The lock is held across inner.start(): a concurrent start
+        // waits here and then observes Running, so the inner start
+        // and the spawn each happen exactly once. Already running or
+        // stopped adapters are a no-op.
+        let WorkerState::Initial(factory) = &mut *state else {
+            return Ok(());
+        };
+        // Inner first: when it refuses, nothing spawns and the
+        // factory stays available for a retry.
+        self.inner.start().await?;
+        let Some(run) = factory.take() else {
+            return Ok(());
+        };
+        let handle = tokio::spawn(run(Arc::clone(&self.inner)));
+        *state = WorkerState::Running(handle);
+        Ok(())
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.stop_worker().await;
+        self.inner.quiesce().await
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.inner.settled(event_id, accepted).await
+    }
+
+    fn plan_route(&self, event: &mut Event) -> Result<(), AdapterError> {
+        self.inner.plan_route(event)
+    }
+
+    async fn prepare_route(&self, event: &mut Event) -> Result<(), AdapterError> {
+        self.inner.prepare_route(event).await
+    }
+
+    fn report_verdict(&self, event: &Event, authorized: bool) {
+        self.inner.report_verdict(event, authorized)
+    }
+
+    fn private_reply(&self, event: &Event) -> bool {
+        self.inner.private_reply(event)
+    }
+
+    async fn send_for(
+        &self,
+        event: &Event,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.inner.send_for(event, msg).await
+    }
+
+    fn live_state(&self) -> Option<LiveState> {
+        self.inner.live_state()
+    }
+
+    async fn send_choices(
+        &self,
+        route: &Route,
+        text: &str,
+        choices: &[Choice],
+    ) -> Result<ReceiptId, AdapterError> {
+        self.inner.send_choices(route, text, choices).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -181,7 +482,7 @@ mod tests {
     use axum::routing::post;
     use hermes_agent::turn_factory::{ProcessEnvSnapshot, ProfileSecrets};
 
-    use super::{Boot, guard_routes, hook_path};
+    use super::{Boot, WorkerAdapter, guard_routes, hook_path};
     use crate::cron_ticker::ProfileInfo;
 
     fn profile_info(name: &str, home: &std::path::Path) -> ProfileInfo {
@@ -369,5 +670,127 @@ mod tests {
             [b"one".to_vec()].as_slice()
         );
         server.abort();
+    }
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use hermes_gateway::{InboundMessage, OutboundMessage, PlatformAdapter};
+
+    struct FakeAdapter {
+        starts: Arc<AtomicUsize>,
+        sends: Arc<AtomicUsize>,
+        settled_calls: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PlatformAdapter for FakeAdapter {
+        fn platform(&self) -> &str {
+            "fake"
+        }
+        async fn send(
+            &self,
+            _msg: &OutboundMessage,
+        ) -> Result<String, hermes_gateway::AdapterError> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            Ok("receipt".to_owned())
+        }
+        async fn next_inbound(&self) -> Option<InboundMessage> {
+            None
+        }
+        async fn start(&self) -> Result<(), hermes_gateway::AdapterError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn settled(&self, event_id: &str, accepted: bool) {
+            self.settled_calls
+                .lock()
+                .unwrap()
+                .push((event_id.to_owned(), accepted));
+        }
+    }
+
+    /// Sets its flag when dropped: proves the worker task was
+    /// cancelled and joined before `quiesce` returned.
+    struct DropGuard {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_starts_once_and_quiesce_joins() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let settled_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(FakeAdapter {
+            starts: Arc::clone(&starts),
+            sends: Arc::clone(&sends),
+            settled_calls: Arc::clone(&settled_calls),
+        });
+        let spawn_counter = Arc::clone(&spawns);
+        let drop_flag = Arc::clone(&dropped);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_flag = Arc::clone(&entered);
+        let worker = Arc::new(WorkerAdapter::new(inner, move |_inner| {
+            spawn_counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let _guard = DropGuard {
+                    dropped: Arc::clone(&drop_flag),
+                };
+                entered_flag.notify_one();
+                std::future::pending::<()>().await;
+            })
+        }));
+
+        // Concurrent starts produce exactly one inner start and one
+        // spawned worker.
+        let first = Arc::clone(&worker);
+        let second = Arc::clone(&worker);
+        let (one, two) = tokio::join!(async move { first.start().await }, async move {
+            second.start().await
+        },);
+        one.expect("first start");
+        two.expect("second start");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "inner.start ran once");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "one worker spawned");
+        worker.start().await.expect("repeat start is a no-op");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "still one start");
+        // Wait until the worker actually runs: an abort before its
+        // first poll would drop a future that never built the guard.
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("worker entered");
+        assert!(!dropped.load(Ordering::SeqCst), "worker is parked");
+
+        // Quiesce aborts and joins the worker: the guard drops
+        // before quiesce returns.
+        worker.quiesce().await.expect("quiesce");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "quiesce returned before the worker task dropped its guard"
+        );
+
+        // Verbs still delegate to the same inner Arc after quiesce.
+        let receipt = worker
+            .send(&OutboundMessage {
+                chat_id: "chat".to_owned(),
+                text: "hi".to_owned(),
+                reply_to: None,
+            })
+            .await
+            .expect("send delegates");
+        assert_eq!(receipt, "receipt");
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        worker.settled("evt-1", true).await;
+        assert_eq!(
+            settled_calls.lock().unwrap().as_slice(),
+            [("evt-1".to_owned(), true)].as_slice()
+        );
     }
 }
