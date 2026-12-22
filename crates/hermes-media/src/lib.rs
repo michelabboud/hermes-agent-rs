@@ -44,6 +44,7 @@ pub mod image_gen;
 pub mod media_files;
 pub mod speech_audio;
 pub mod speech_config;
+pub mod speech_wav;
 pub mod stt;
 pub mod stt_prepare;
 pub mod transport;

@@ -1275,6 +1275,7 @@ fn stt_prep_options(
         threshold_db,
         keep_ms: config_u32(stt, "cloud_trim_keep_ms").unwrap_or(defaults.keep_ms),
         silk_decoder,
+        cloud: defaults.cloud,
     })
 }
 

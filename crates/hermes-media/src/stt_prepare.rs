@@ -38,6 +38,12 @@
 //!    non-blank texts are joined with one space, and the first provider error
 //!    is returned as the result — never a partial transcript.
 //!
+//! Local providers (`local`, `local_command`) and any provider prepared
+//! with [`SttPrepOptions::cloud`] false skip steps 2–5 entirely: the
+//! validated original (CAF/Silk normalized to WAV as in step 0) is
+//! transcribed in one call, with no trim, transcode, split or
+//! per-request limits. Remote providers still use the configured caps.
+//!
 //! All temporary files live under the one `TempDir`, which is removed when it
 //! drops, on success and on every error path.
 //!
@@ -102,6 +108,13 @@ const ANALYSIS_MIN_RATE: u32 = 1_000;
 /// Silence trimming applied to cloud transcription input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SttPrepOptions {
+    /// Whether the provider is a cloud (HTTP) provider (default `true`).
+    /// `false` marks a local or named command provider: preparation
+    /// then routes the validated original upload straight to one
+    /// transcription call, with no cloud trim, transcode or chunk
+    /// split. Providers named `local` or `local_command` always take
+    /// that branch, whatever this flag says.
+    pub cloud: bool,
     /// Trim leading and trailing silence from audio of at least
     /// [`CLOUD_TRIM_MIN_SECS`] before upload.
     pub trim_silence: bool,
@@ -118,6 +131,7 @@ pub struct SttPrepOptions {
 impl Default for SttPrepOptions {
     fn default() -> Self {
         Self {
+            cloud: true,
             trim_silence: true,
             threshold_db: DEFAULT_TRIM_THRESHOLD_DB,
             keep_ms: DEFAULT_TRIM_KEEP_MS,
@@ -205,6 +219,13 @@ async fn transcribe_with_limits(
         .ok_or_else(|| {
             MediaError::InvalidArgument(format!("Unsupported format: {name} has no extension"))
         })?;
+
+    // Local providers, and named command providers prepared with
+    // `cloud: false`, transcribe the validated original directly: no
+    // cloud trim, transcode, chunk split or per-request upload limits.
+    if !prep.cloud || is_local_provider_name(provider.name()) {
+        return transcribe_local_direct(provider, path, &ext, opts, prep, ffmpeg).await;
+    }
 
     // CAF and Silk are converted to WAV first; no vendor sees either.
     let normalized = normalize_voice_input(path, &ext, prep, ffmpeg).await?;
@@ -325,6 +346,36 @@ struct NormalizedInput {
     workspace: Workspace,
     wav: PathBuf,
     upload: AudioUpload,
+}
+
+/// True for the reserved local provider names, which always take the
+/// local preparation branch (the `local` file adapter and the reserved
+/// `local_command` command provider).
+fn is_local_provider_name(name: &str) -> bool {
+    matches!(name.trim(), "local" | "local_command")
+}
+
+/// Transcribe one validated source with a local (or non-cloud command)
+/// provider in a single call, with the caller's hints unchanged.
+///
+/// CAF and Silk are first normalized to WAV exactly as on the cloud
+/// path (a failed conversion is an error, never the original bytes).
+/// Every other format goes up as the validated original, read under
+/// [`MAX_SPEECH_SOURCE_BYTES`]; there is no silence trim, no
+/// transcode, no chunk split and no per-request provider limit.
+async fn transcribe_local_direct(
+    provider: &dyn SttProvider,
+    path: &Path,
+    ext: &str,
+    opts: &SttOptions,
+    prep: &SttPrepOptions,
+    ffmpeg: &Ffmpeg,
+) -> Result<Transcript> {
+    let upload = match normalize_voice_input(path, ext, prep, ffmpeg).await? {
+        Some(input) => input.upload,
+        None => read_audio_upload(path, MAX_SPEECH_SOURCE_BYTES).await?,
+    };
+    provider.transcribe(&upload, opts).await
 }
 
 /// Convert formats that cloud vendors do not take to 16 kHz mono WAV before
@@ -1293,6 +1344,82 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0.filename, "clip.wav");
         assert!(calls[0].0.data == original);
+    }
+
+    #[tokio::test]
+    async fn local_provider_bypasses_cloud_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        // 14 s with long silent edges: the cloud path would trim it.
+        let original = wav_bytes(&[(5.0, false), (4.0, true), (5.0, false)]);
+        let src = source_file(&dir, "Padded.wav", &original);
+        assert!(SttPrepOptions::default().cloud, "cloud is the default");
+
+        for provider_name in ["local", "local_command"] {
+            let provider = FakeStt::new(provider_name, vec![Some("words")]);
+            let transcript = transcribe_file(
+                &provider,
+                &src,
+                &SttOptions::default(),
+                &SttPrepOptions::default(),
+                &Ffmpeg::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(transcript.text, "words");
+            let calls = provider.calls();
+            assert_eq!(calls.len(), 1, "{provider_name}: one direct call");
+            assert_eq!(calls[0].0.filename, "Padded.wav");
+            assert!(
+                calls[0].0.data == original,
+                "{provider_name}: original bytes, no trim or transcode"
+            );
+        }
+
+        // Per-request limits do not apply on the local branch either.
+        let provider = FakeStt::new("local", vec![Some("words")]);
+        let limits = UploadLimits {
+            max_bytes: 1024,
+            max_duration: Some(0.1),
+        };
+        transcribe_with_limits(
+            &provider,
+            &src,
+            &SttOptions::default(),
+            &SttPrepOptions::default(),
+            &Ffmpeg::default(),
+            limits,
+        )
+        .await
+        .unwrap();
+        let calls = provider.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].0.data == original, "limits ignored locally");
+    }
+
+    #[tokio::test]
+    async fn noncloud_prep_bypasses_cloud_preparation_for_named_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = wav_bytes(&[(5.0, false), (4.0, true), (5.0, false)]);
+        let src = source_file(&dir, "Padded.wav", &original);
+        let provider = FakeStt::new("my-command", vec![Some("words")]);
+        let prep = SttPrepOptions {
+            cloud: false,
+            ..SttPrepOptions::default()
+        };
+
+        let transcript = transcribe_file(
+            &provider,
+            &src,
+            &SttOptions::default(),
+            &prep,
+            &Ffmpeg::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(transcript.text, "words");
+        let calls = provider.calls();
+        assert_eq!(calls.len(), 1, "one direct call, no chunking");
+        assert!(calls[0].0.data == original, "original bytes unchanged");
     }
 
     #[tokio::test]
