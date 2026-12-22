@@ -40,6 +40,9 @@ hermes-gateway = { path = "../hermes-gateway" }
 # google_chat adapters constructed in serve.rs when configured).
 # Acyclic: platforms -> gateway only.
 hermes-platforms = { path = "../hermes-platforms" }
+# Plan-01 task 13: the Telegram factory (platforms/telegram.rs).
+# Acyclic: telegram -> gateway only.
+hermes-telegram = { version = "0.1.0", path = "../hermes-telegram" }
 hermes-home = { path = "../hermes-home" }
 # Managed-release custody + published-release offer for the dashboard
 # update check (I13b). Daemon -> installer; installer has no daemon edge.
