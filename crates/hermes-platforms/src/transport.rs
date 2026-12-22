@@ -7,6 +7,8 @@
 //! (itself seeded from environment variables by the caller) — this crate
 //! never hardcodes a port number.
 
+pub mod lines;
+
 use hermes_gateway::AdapterError;
 use serde_json::Value;
 use std::collections::VecDeque;
