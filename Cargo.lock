@@ -3268,6 +3268,7 @@ dependencies = [
  "hermes-installer",
  "hermes-kanban",
  "hermes-llm",
+ "hermes-matrix",
  "hermes-observe",
  "hermes-platforms",
  "hermes-providers",
