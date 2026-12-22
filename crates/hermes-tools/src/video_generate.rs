@@ -10,9 +10,10 @@
 //! download at the configured origin; see `openrouter`), and `xai`
 //! (submit-once with idempotency key -> poll -> validated result
 //! URL at the configured origin; see `xai`). Video edit/extend
-//! operations and the Nous managed gateway
-//! (`nous`, which upstream forbids silently falling back from) are
-//! named `unsupported_provider` / rejection errors at call time —
+//! live on the dedicated `xai_video_edit` / `xai_video_extend`
+//! tools (same xAI endpoint; see `xai`); the Nous managed gateway
+//! (`nous`, which upstream forbids silently falling back from) is
+//! a named `unsupported_provider` refusal at call time —
 //! never fake success. Selection mirrors upstream `video_gen.provider`: the
 //! registering layer resolves keys/bases/models into
 //! [`VideoGenToolConfig`]; this crate never reads env or config, and keys
@@ -68,11 +69,17 @@ use openrouter::{
 };
 use xai::{
     XAI_DEFAULT_BASE_URL, XAI_POLL_DEADLINE, XAI_POLL_INTERVAL, XaiError, XaiVideoClient,
-    XaiVideoRequest,
+    XaiVideoEditRequest, XaiVideoRequest,
 };
+
+use crate::image_generate::xai::{XaiStorageConfig, ensure_xai_storage_first_use_notice};
 
 /// Canonical (upstream) tool name.
 pub const VIDEO_GENERATE_NAME: &str = "video_generate";
+/// Canonical (upstream) xAI video-edit tool name.
+pub const XAI_VIDEO_EDIT_NAME: &str = "xai_video_edit";
+/// Canonical (upstream) xAI video-extend tool name.
+pub const XAI_VIDEO_EXTEND_NAME: &str = "xai_video_extend";
 /// Providers this build actually implements for video.
 pub const IMPLEMENTED_VIDEO_PROVIDERS: [&str; 4] = ["fal", "deepinfra", "openrouter", "xai"];
 /// Upstream video providers deliberately not ported here.
@@ -115,6 +122,9 @@ pub struct VideoGenToolConfig {
     /// DNS resolver for provider-returned result URLs; `None` uses the
     /// system resolver ([`crate::url_guard::validate_public_https_url`]).
     pub dns_resolver: Option<Arc<crate::url_guard::DnsResolver>>,
+    /// Resolved xAI Imagine public-storage opt-in
+    /// (`video_gen.xai.storage`); default disabled (privacy).
+    pub xai_storage: XaiStorageConfig,
 }
 
 impl VideoGenToolConfig {
@@ -141,6 +151,7 @@ impl VideoGenToolConfig {
             xai_poll_deadline: XAI_POLL_DEADLINE,
             openrouter_catalog_cache: Arc::new(OpenRouterCatalogCache::new()),
             dns_resolver: None,
+            xai_storage: XaiStorageConfig::default(),
         }
     }
 }
@@ -252,6 +263,71 @@ pub fn video_generate_spec() -> ToolSpec {
     spec
 }
 
+/// Tool schema for `xai_video_edit` (upstream `_xai_video_schema`):
+/// `prompt` and `video_url` required; no duration argument (edit
+/// always sends its 8s default).
+pub fn xai_video_edit_spec() -> ToolSpec {
+    xai_video_edit_extend_spec("edit")
+}
+
+/// Tool schema for `xai_video_extend` (upstream `_xai_video_schema`):
+/// `prompt` and `video_url` required, `duration` optional on
+/// extend only (default 6, clamped 1..10).
+pub fn xai_video_extend_spec() -> ToolSpec {
+    xai_video_edit_extend_spec("extend")
+}
+
+fn xai_video_edit_extend_spec(operation: &str) -> ToolSpec {
+    let is_extend = operation == "extend";
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "prompt".into(),
+        json!({
+            "type": "string",
+            "description": if is_extend {
+                "Text instruction describing how the clip should continue beyond its current end."
+            } else {
+                "Text instruction describing the desired edit (restyle, subject/scene/camera change, etc.)."
+            }
+        }),
+    );
+    properties.insert(
+        "video_url".into(),
+        json!({
+            "type": "string",
+            "description": "Public HTTPS MP4 URL of the source video (e.g. the `video`/`public_url` from a prior Imagine result). Local file paths are not accepted."
+        }),
+    );
+    if is_extend {
+        properties.insert(
+            "duration".into(),
+            json!({
+                "type": "integer",
+                "description": "Seconds to add. Omit for the 6s default; clamped to 1-10.",
+                "minimum": 1,
+                "maximum": 10
+            }),
+        );
+    }
+    ToolSpec {
+        name: if is_extend {
+            XAI_VIDEO_EXTEND_NAME.to_string()
+        } else {
+            XAI_VIDEO_EDIT_NAME.to_string()
+        },
+        description: if is_extend {
+            "Extend an existing video with xAI Imagine: pass a public HTTPS MP4 `video_url` and a `prompt` describing the continuation, plus optional `duration` seconds to add (default 6, clamped 1-10). Long-running extensions may take 30 seconds to several minutes — the call blocks until the extended video is ready.".to_string()
+        } else {
+            "Edit an existing video with xAI Imagine: pass a public HTTPS MP4 `video_url` and a `prompt` describing the edit. Long-running edits may take 30 seconds to several minutes — the call blocks until the edited video is ready.".to_string()
+        },
+        parameters: json!({
+            "type": "object",
+            "properties": Value::Object(properties),
+            "required": ["prompt", "video_url"]
+        }),
+    }
+}
+
 impl HermesToolRegistry {
     /// Register `video_generate` over resolved `config`.
     pub fn register_video_generate(
@@ -291,6 +367,37 @@ impl HermesToolRegistry {
             },
         )
     }
+
+    /// Register `xai_video_edit` over resolved `config` (same
+    /// unkeyed-refusal contract as `video_generate`: the handler
+    /// answers `auth_required` until an xAI key is configured).
+    pub fn register_xai_video_edit(
+        &self,
+        config: VideoGenToolConfig,
+    ) -> hermes_contracts::ContractsResult<()> {
+        self.register_with_handler_opts(
+            xai_video_edit_spec(),
+            xai_video_edit_handler(config),
+            RegistrationOptions {
+                parallel_safe: true,
+            },
+        )
+    }
+
+    /// Register `xai_video_extend` over resolved `config` (same
+    /// unkeyed-refusal contract as `video_generate`).
+    pub fn register_xai_video_extend(
+        &self,
+        config: VideoGenToolConfig,
+    ) -> hermes_contracts::ContractsResult<()> {
+        self.register_with_handler_opts(
+            xai_video_extend_spec(),
+            xai_video_extend_handler(config),
+            RegistrationOptions {
+                parallel_safe: true,
+            },
+        )
+    }
 }
 
 /// Build the `video_generate` handler.
@@ -298,6 +405,22 @@ pub fn video_generate_handler(config: VideoGenToolConfig) -> ToolHandler {
     handler_fn(move |args: Value| {
         let config = config.clone();
         async move { Ok(video_generate_payload(&config, &args).await) }
+    })
+}
+
+/// Build the `xai_video_edit` handler.
+pub fn xai_video_edit_handler(config: VideoGenToolConfig) -> ToolHandler {
+    handler_fn(move |args: Value| {
+        let config = config.clone();
+        async move { Ok(xai_video_edit_extend_payload(&config, &args, "edit").await) }
+    })
+}
+
+/// Build the `xai_video_extend` handler.
+pub fn xai_video_extend_handler(config: VideoGenToolConfig) -> ToolHandler {
+    handler_fn(move |args: Value| {
+        let config = config.clone();
+        async move { Ok(xai_video_edit_extend_payload(&config, &args, "extend").await) }
     })
 }
 
@@ -992,6 +1115,155 @@ async fn openrouter_video_payload(
     payload
 }
 
+/// xAI edit/extend dispatch (upstream `_run_xai_video_tool`):
+/// the xAI endpoint/key checks mirror generation; the input URL
+/// is validated inside the client before any vendor call. The
+/// validated result URL rides the success envelope like
+/// generation; allowlisted `file_output` metadata is preserved
+/// and raw provider store fields never surface.
+async fn xai_video_edit_extend_payload(
+    config: &VideoGenToolConfig,
+    args: &Value,
+    operation: &'static str,
+) -> Value {
+    let prompt = arg_string(args, "prompt")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let video_url = arg_string(args, "video_url").unwrap_or_default();
+    let duration = if operation == "extend" {
+        coerce_opt_int(args.get("duration"))
+    } else {
+        None
+    };
+    let Some(endpoint) = config.providers.get("xai") else {
+        return video_error(
+            "XAI_API_KEY is not configured for provider 'xai'. Sign in via `hermes auth add xai-oauth` (SuperGrok / Premium+) or set XAI_API_KEY. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: none. Configure the key via `hermes tools` -> Video Generation -> xAI or `hermes setup`.",
+            "auth_required",
+            "xai",
+            "",
+            &prompt,
+            "",
+        );
+    };
+    let key_ready = endpoint
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    if !key_ready {
+        return video_error(
+            &format!(
+                "XAI_API_KEY is not set for provider 'xai'. Sign in via `hermes auth add xai-oauth` (SuperGrok / Premium+) or set XAI_API_KEY. Implemented providers: fal, deepinfra, openrouter, xai. Configured providers: {}. Configure the key via `hermes tools` -> Video Generation or `hermes setup`.",
+                configured_list(config)
+            ),
+            "auth_required",
+            "xai",
+            "",
+            &prompt,
+            "",
+        );
+    }
+    if config.xai_storage.enabled
+        && let Err(message) =
+            ensure_xai_storage_first_use_notice(&config.profile_home, "video_gen").await
+    {
+        return video_error(&message, "io_error", "xai", "", &prompt, "");
+    }
+    let base = if endpoint.base_url.trim().is_empty() {
+        XAI_DEFAULT_BASE_URL.to_string()
+    } else {
+        endpoint.base_url.trim().to_string()
+    };
+    let client = match XaiVideoClient::new(
+        &base,
+        endpoint.api_key.clone(),
+        endpoint.model.clone(),
+        config.transport.clone(),
+    ) {
+        Ok(c) => c.with_poll(config.xai_poll_interval, config.xai_poll_deadline),
+        Err(e) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "xai", "", &prompt, "");
+        }
+    };
+    let request = XaiVideoEditRequest {
+        prompt: prompt.clone(),
+        video_url,
+        duration,
+        storage: config.xai_storage,
+    };
+    let outcome = if operation == "edit" {
+        client.edit(&request, config.dns_resolver.as_deref()).await
+    } else {
+        client
+            .extend(&request, config.dns_resolver.as_deref())
+            .await
+    };
+    let result = match outcome {
+        Ok(r) => r,
+        Err(XaiError::Rejected {
+            message,
+            error_type,
+            model,
+        }) => {
+            return video_error(&message, &error_type, "xai", &model, &prompt, "");
+        }
+        Err(XaiError::Media(e)) => {
+            let (et, msg) = map_media_error(&e);
+            return video_error(&msg, et, "xai", "", &prompt, "");
+        }
+    };
+    if let Err(class) =
+        xai::validate_result_url(&result.video_url, config.dns_resolver.as_deref()).await
+    {
+        return video_error(
+            &format!(
+                "generated video delivery URL refused by SSRF guard ({class}); refusing to return the unvalidated URL"
+            ),
+            "guard_refused",
+            "xai",
+            &result.model,
+            &prompt,
+            "",
+        );
+    }
+    let mut payload = json!({
+        "success": true,
+        "video": result.video_url,
+        "model": result.model,
+        "prompt": prompt,
+        "modality": result.modality,
+        "aspect_ratio": result.aspect_ratio,
+        "duration": result.duration,
+        "provider": "xai",
+        "endpoint": "",
+        "upscaled": false,
+        "request_id": result.request_id,
+        "operation": result.operation,
+        "resolution": result.resolution,
+        "storage_enabled": config.xai_storage.enabled,
+    });
+    if let Some(usage) = result.usage {
+        payload["usage"] = usage;
+    }
+    if let Some(public_url) = &result.stored_public_url {
+        payload["public_url"] = json!(public_url);
+    }
+    if let Some(temporary) = &result.temporary_url
+        && xai::validate_result_url(temporary, config.dns_resolver.as_deref())
+            .await
+            .is_ok()
+    {
+        payload["temporary_url"] = json!(temporary);
+    }
+    if let Some(map) = payload.as_object_mut() {
+        for (key, value) in result.file_output_meta {
+            map.insert(key, value);
+        }
+    }
+    payload
+}
+
 /// xAI dispatch (upstream `XAIVideoGenProvider.generate`):
 /// submit once with an idempotency key, poll to `done`, then
 /// guard-validate the result URL and return it (upstream
@@ -1039,6 +1311,12 @@ async fn xai_video_payload(
             aspect_raw,
         );
     }
+    if config.xai_storage.enabled
+        && let Err(message) =
+            ensure_xai_storage_first_use_notice(&config.profile_home, "video_gen").await
+    {
+        return video_error(&message, "io_error", "xai", "", prompt, aspect_raw);
+    }
     let base = if endpoint.base_url.trim().is_empty() {
         XAI_DEFAULT_BASE_URL.to_string()
     } else {
@@ -1063,6 +1341,7 @@ async fn xai_video_payload(
         duration,
         aspect_ratio: aspect_raw.to_string(),
         resolution: resolution_raw.to_string(),
+        storage: config.xai_storage,
     };
     let result = match client.generate(&request).await {
         Ok(r) => r,
@@ -1246,6 +1525,7 @@ mod tests {
             dns_resolver: Some(Arc::new(|_host: String| {
                 Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
             })),
+            xai_storage: XaiStorageConfig::default(),
         }
     }
 

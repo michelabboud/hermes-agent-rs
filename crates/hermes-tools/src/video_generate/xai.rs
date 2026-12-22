@@ -19,8 +19,11 @@
 //! The result URL is guard-validated by the payload layer before
 //! it is returned (the signed URL itself is the deliverable the
 //! agent needs for chaining; it is never logged or echoed into
-//! error text). Public storage opt-in (`storage_options`) is
-//! F7b scope and is not sent here.
+//! error text). Edit/extend (F7b) reuse the same submit/poll seam
+//! against `/videos/edits` and `/videos/extensions` with a nested
+//! `video:{url}` input that must pass the public-HTTPS-MP4 shape
+//! plus the common URL guard before any vendor call. Public
+//! storage (`storage_options`) is sent only on explicit opt-in.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -33,6 +36,8 @@ use hermes_media::transport::{
 };
 use hermes_media::video_gen::FalVideoFamily;
 use serde_json::{Value, json};
+
+use crate::image_generate::xai::{XaiStorageConfig, build_xai_storage_options};
 
 /// Provider name used in wire/error labelling.
 pub(crate) const XAI_PROVIDER: &str = "xai";
@@ -90,6 +95,14 @@ const FILE_OUTPUT_META_KEYS: [&str; 5] = [
 const USER_AGENT: &str = "Hermes-Agent/1.0 (xai-video-gen)";
 /// Upstream public-URL hint appended to input-validation errors.
 const PUBLIC_URL_HINT: &str = "(e.g. the `image`/`public_url` from a prior Imagine result)";
+/// Extend duration default in seconds (upstream `run_xai_video_extend`).
+const EXTEND_DEFAULT_DURATION: i64 = 6;
+/// Extend duration ceiling in seconds (upstream clamp 1..10).
+const EXTEND_MAX_DURATION: i64 = 10;
+/// Exact invalid-`video_url` error for edit/extend inputs (upstream
+/// `_video_input_from_public_url` user-facing message). Never
+/// carries the input URL, so signed parameters cannot leak here.
+const INVALID_VIDEO_URL_MESSAGE: &str = "video_url must be a public HTTPS MP4 URL (e.g. the `video`/`public_url` from a prior Imagine result)";
 
 /// Capability row for the dynamic `video_generate` schema,
 /// mirroring upstream `capabilities()`: text + image modalities,
@@ -129,6 +142,56 @@ fn clamp_duration(duration: Option<i64>, has_reference_images: bool) -> i64 {
     } else {
         clamped
     }
+}
+
+/// Extend duration: absent defaults to 6, clamped to `[1, 10]`
+/// (upstream `run_xai_video_extend`).
+fn clamp_extend_duration(duration: Option<i64>) -> i64 {
+    duration
+        .unwrap_or(EXTEND_DEFAULT_DURATION)
+        .clamp(1, EXTEND_MAX_DURATION)
+}
+
+/// Public-HTTPS-MP4 shape probe for edit/extend inputs (upstream
+/// `_video_input_from_public_url`): https scheme (case-insensitive
+/// here; the guard re-checks strictly) and a path — query and
+/// fragment stripped, so signed result URLs qualify — ending in
+/// `.mp4`. Local paths, `data:` URIs, and non-MP4 URLs fail here
+/// without any network or filesystem access.
+fn video_input_shape_ok(url: &str) -> bool {
+    let lowered = url.trim().to_ascii_lowercase();
+    if !lowered.starts_with("https://") {
+        return false;
+    }
+    let path = lowered.split(['?', '#']).next().unwrap_or_default();
+    path.ends_with(".mp4")
+}
+
+/// Validate one edit/extend `video_url` (upstream
+/// `_video_input_from_public_url` plus the common URL guard):
+/// shape first, then the SSRF guard (named public host, every
+/// DNS answer public). Failures carry the exact upstream message
+/// plus the static guard class — never the URL itself, so a
+/// signed vendor result cannot leak its parameters into errors.
+async fn validate_video_input(
+    url: &str,
+    resolver: Option<&crate::url_guard::DnsResolver>,
+) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !video_input_shape_ok(trimmed) {
+        return Err(INVALID_VIDEO_URL_MESSAGE.to_string());
+    }
+    let guard = match resolver {
+        Some(resolver) => crate::url_guard::validate_public_https_url_with(trimmed, resolver).await,
+        None => crate::url_guard::validate_public_https_url(trimmed).await,
+    };
+    guard.map_err(|message| {
+        format!(
+            "{INVALID_VIDEO_URL_MESSAGE} (refused by SSRF guard: {})",
+            guard_refusal_class(&message)
+        )
+    })?;
+    Ok(trimmed.to_string())
 }
 
 /// Select the model for a modality (upstream
@@ -320,6 +383,19 @@ pub(crate) struct XaiVideoRequest {
     pub(crate) duration: Option<i64>,
     pub(crate) aspect_ratio: String,
     pub(crate) resolution: String,
+    /// Resolved public-storage opt-in; options ride the wire only
+    /// when enabled (default off).
+    pub(crate) storage: XaiStorageConfig,
+}
+
+/// One xAI edit/extend request (upstream `run_xai_video_edit` /
+/// `run_xai_video_extend`): `duration` is honoured on extend only;
+/// edit always sends its 8s default.
+pub(crate) struct XaiVideoEditRequest {
+    pub(crate) prompt: String,
+    pub(crate) video_url: String,
+    pub(crate) duration: Option<i64>,
+    pub(crate) storage: XaiStorageConfig,
 }
 
 /// Successful xAI generation: effective envelope fields plus
@@ -540,6 +616,9 @@ impl XaiVideoClient {
         if !references.is_empty() {
             payload["reference_images"] = Value::Array(references);
         }
+        if let Some(options) = build_xai_storage_options(&req.storage, "hermes-xai-video", "mp4") {
+            payload["storage_options"] = options;
+        }
         self.submit_poll(
             "generations",
             payload,
@@ -550,6 +629,75 @@ impl XaiVideoClient {
             Some(&resolution),
         )
         .await
+    }
+
+    /// Edit one video (upstream `run_xai_video_edit`):
+    /// `POST /videos/edits` with the nested `video:{url}` input;
+    /// duration defaults to 8. The input URL is shape- and
+    /// guard-validated before any vendor call.
+    pub(crate) async fn edit(
+        &self,
+        req: &XaiVideoEditRequest,
+        resolver: Option<&crate::url_guard::DnsResolver>,
+    ) -> XaiResultOf<XaiVideoResult> {
+        self.edit_extend("edit", req, resolver).await
+    }
+
+    /// Extend one video (upstream `run_xai_video_extend`):
+    /// `POST /videos/extensions` with the nested `video:{url}`
+    /// input; duration defaults to 6 and clamps to 1..10. The
+    /// input URL is shape- and guard-validated before any vendor
+    /// call.
+    pub(crate) async fn extend(
+        &self,
+        req: &XaiVideoEditRequest,
+        resolver: Option<&crate::url_guard::DnsResolver>,
+    ) -> XaiResultOf<XaiVideoResult> {
+        self.edit_extend("extend", req, resolver).await
+    }
+
+    /// Shared edit/extend seam (upstream `_run_xai_video_tool`):
+    /// validate the public input first, then submit + poll via
+    /// the F7a seam. Model resolution mirrors generation's text
+    /// branch (image-only pins correct to the text model).
+    async fn edit_extend(
+        &self,
+        operation: &'static str,
+        req: &XaiVideoEditRequest,
+        resolver: Option<&crate::url_guard::DnsResolver>,
+    ) -> XaiResultOf<XaiVideoResult> {
+        let video_url = match validate_video_input(&req.video_url, resolver).await {
+            Ok(url) => url,
+            Err(message) => {
+                return Err(XaiError::rejected(message, "invalid_video_url", ""));
+            }
+        };
+        let prompt = req.prompt.trim();
+        if prompt.is_empty() {
+            return Err(XaiError::rejected(
+                format!("prompt is required for xAI video {operation}"),
+                "missing_prompt",
+                "",
+            ));
+        }
+        let resolved_model =
+            resolve_model_for_modality(self.configured_model.as_deref(), "text", false);
+        let (endpoint, duration) = if operation == "edit" {
+            ("edits", clamp_duration(req.duration, false))
+        } else {
+            ("extensions", clamp_extend_duration(req.duration))
+        };
+        let mut payload = json!({
+            "model": resolved_model,
+            "prompt": prompt,
+            "duration": duration,
+            "video": {"url": video_url},
+        });
+        if let Some(options) = build_xai_storage_options(&req.storage, "hermes-xai-video", "mp4") {
+            payload["storage_options"] = options;
+        }
+        self.submit_poll(endpoint, payload, operation, operation, "", duration, None)
+            .await
     }
 
     /// POST `payload` to `/videos/{endpoint}` once (60s,
@@ -755,6 +903,19 @@ impl XaiVideoClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, VecDeque};
+    use std::path::Path;
+    use std::sync::Mutex as StdMutex;
+
+    use hermes_media::transport::HttpResponse;
+
+    use crate::image_generate::xai::{
+        XaiStorageConfig, build_xai_storage_options, read_xai_imagine_storage_config,
+    };
+    use crate::video_generate::{
+        VideoGenToolConfig, xai_video_edit_handler, xai_video_edit_spec, xai_video_extend_handler,
+        xai_video_extend_spec,
+    };
 
     #[test]
     fn xai_video_clamp_duration_defaults_and_reference_cap() {
@@ -824,5 +985,525 @@ mod tests {
         assert_eq!(reported_duration(&video, 8), 6);
         assert_eq!(reported_duration(&json!({"duration": 0}), 8), 8);
         assert_eq!(reported_duration(&json!({}), 8), 8);
+    }
+
+    struct ScriptedTransport {
+        responses: StdMutex<VecDeque<HttpResponse>>,
+        requests: Arc<StdMutex<Vec<HttpRequest>>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: StdMutex::new(responses.into()),
+                requests: Arc::new(StdMutex::new(Vec::new())),
+            })
+        }
+
+        fn captured(&self) -> Vec<HttpRequest> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for ScriptedTransport {
+        async fn execute_pinned(
+            &self,
+            req: &HttpRequest,
+            _resolutions: hermes_media::transport::PinnedResolutions,
+        ) -> hermes_media::Result<HttpResponse> {
+            self.execute(req).await
+        }
+
+        async fn execute(&self, req: &HttpRequest) -> hermes_media::Result<HttpResponse> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(req.clone());
+            self.responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .ok_or_else(|| MediaError::Transport {
+                    provider: "scripted".into(),
+                    detail: "no queued response".into(),
+                })
+        }
+    }
+
+    fn json_resp(status: u16, value: Value) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: serde_json::to_vec(&value).unwrap_or_default(),
+        }
+    }
+
+    fn public_dns() -> Arc<crate::url_guard::DnsResolver> {
+        Arc::new(|_host: String| {
+            Box::pin(async move { Ok(vec!["93.184.216.34".parse().unwrap()]) })
+        })
+    }
+
+    fn private_dns() -> Arc<crate::url_guard::DnsResolver> {
+        Arc::new(|_host: String| Box::pin(async move { Ok(vec!["10.0.0.5".parse().unwrap()]) }))
+    }
+
+    fn xai_edit_config(
+        fake: Arc<ScriptedTransport>,
+        profile: &Path,
+        dns: Arc<crate::url_guard::DnsResolver>,
+    ) -> VideoGenToolConfig {
+        let mut providers = HashMap::new();
+        providers.insert(
+            "xai".to_string(),
+            crate::image_generate::ProviderEndpoint {
+                api_key: Some("xai-test-secret".into()),
+                base_url: "https://api.xai.test/v1".into(),
+                model: None,
+            },
+        );
+        let mut cfg = VideoGenToolConfig::new(
+            providers,
+            fake,
+            profile.join("cache"),
+            profile.to_path_buf(),
+        );
+        cfg.xai_poll_interval = Duration::ZERO;
+        cfg.xai_poll_deadline = Duration::from_secs(30);
+        cfg.dns_resolver = Some(dns);
+        cfg
+    }
+
+    fn header_of(req: &HttpRequest, name: &str) -> Option<String> {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+
+    fn xai_done_video() -> HttpResponse {
+        json_resp(
+            200,
+            json!({
+                "status": "done",
+                "model": "grok-imagine-video",
+                "video": {"url": "https://cdn.example.test/out.mp4", "duration": 8},
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn xai_video_edit_extend_wire_and_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let edit_spec = xai_video_edit_spec();
+        assert_eq!(edit_spec.name, "xai_video_edit");
+        let ext_spec = xai_video_extend_spec();
+        assert_eq!(ext_spec.name, "xai_video_extend");
+        for spec in [&edit_spec, &ext_spec] {
+            assert_eq!(spec.parameters["required"], json!(["prompt", "video_url"]));
+            let props = spec.parameters["properties"].as_object().expect("props");
+            assert!(props.contains_key("prompt"), "{props:?}");
+            assert!(props.contains_key("video_url"), "{props:?}");
+        }
+        let eprops = edit_spec.parameters["properties"]
+            .as_object()
+            .expect("props");
+        assert!(
+            !eprops.contains_key("duration"),
+            "edit schema carries no duration: {eprops:?}"
+        );
+        let xprops = ext_spec.parameters["properties"]
+            .as_object()
+            .expect("props");
+        assert_eq!(xprops["duration"]["minimum"], 1, "{xprops:?}");
+        assert_eq!(xprops["duration"]["maximum"], 10, "{xprops:?}");
+
+        // Edit: POST /videos/edits, nested video field, duration
+        // defaults to 8 on the wire (a supplied duration is not
+        // part of the edit schema and is ignored).
+        let fake = ScriptedTransport::new(vec![
+            json_resp(200, json!({"request_id": "req-edit"})),
+            xai_done_video(),
+        ]);
+        let out = xai_video_edit_handler(xai_edit_config(fake.clone(), dir.path(), public_dns()))(
+            json!({
+                "prompt": "make it night",
+                "video_url": "https://cdn.example.test/in.mp4",
+                "duration": 3
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["operation"], "edit", "{out}");
+        assert_eq!(out["modality"], "edit", "{out}");
+        assert_eq!(out["provider"], "xai", "{out}");
+        let captured = fake.captured();
+        assert_eq!(captured.len(), 2, "{captured:?}");
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].url, "https://api.xai.test/v1/videos/edits");
+        assert_eq!(
+            header_of(&captured[0], "authorization").as_deref(),
+            Some(["Bearer", "xai-test-secret"].join(" ").as_str())
+        );
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                assert_eq!(v["model"], "grok-imagine-video", "{v}");
+                assert_eq!(v["prompt"], "make it night", "{v}");
+                assert_eq!(
+                    v["video"],
+                    json!({"url": "https://cdn.example.test/in.mp4"}),
+                    "{v}"
+                );
+                assert_eq!(v["duration"], 8, "{v}");
+                assert!(v.get("aspect_ratio").is_none(), "{v}");
+                assert!(v.get("resolution").is_none(), "{v}");
+                assert!(v.get("image").is_none(), "{v}");
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+        assert_eq!(captured[1].method, "GET");
+        assert_eq!(captured[1].url, "https://api.xai.test/v1/videos/req-edit");
+
+        // Extend: POST /videos/extensions, duration defaults to 6
+        // and clamps to 1..10.
+        for (duration_arg, expected) in [(None, 6), (Some(99), 10), (Some(0), 1), (Some(4), 4)] {
+            let fake = ScriptedTransport::new(vec![
+                json_resp(200, json!({"request_id": "req-ext"})),
+                xai_done_video(),
+            ]);
+            let mut args = json!({
+                "prompt": "continue the wave",
+                "video_url": "https://cdn.example.test/in.mp4",
+            });
+            if let Some(d) = duration_arg {
+                args["duration"] = json!(d);
+            }
+            let out =
+                xai_video_extend_handler(xai_edit_config(fake.clone(), dir.path(), public_dns()))(
+                    args,
+                )
+                .await
+                .unwrap();
+            assert_eq!(out["success"], true, "{out}");
+            assert_eq!(out["operation"], "extend", "{out}");
+            let captured = fake.captured();
+            assert_eq!(
+                captured[0].url, "https://api.xai.test/v1/videos/extensions",
+                "{captured:?}"
+            );
+            match &captured[0].body {
+                HttpBody::Json(v) => {
+                    assert_eq!(
+                        v["video"],
+                        json!({"url": "https://cdn.example.test/in.mp4"}),
+                        "{v}"
+                    );
+                    assert_eq!(v["duration"], expected, "{v}");
+                }
+                other => panic!("expected JSON, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn xai_video_rejects_private_or_local_input_before_submit() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A publicly named host resolving to a private address is
+        // refused by the common URL guard before any vendor call.
+        let fake = ScriptedTransport::new(vec![]);
+        let out = xai_video_edit_handler(xai_edit_config(fake.clone(), dir.path(), private_dns()))(
+            json!({
+                "prompt": "make it night",
+                "video_url": "https://cdn.example.test/in.mp4"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "invalid_video_url", "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("public HTTPS"),
+            "{out}"
+        );
+        assert!(
+            !out.to_string().contains("cdn.example.test"),
+            "rejection must not echo the input URL: {out}"
+        );
+        assert!(
+            fake.captured().is_empty(),
+            "no auth-target call may be sent: {:?}",
+            fake.captured()
+        );
+
+        // Local paths are never inlined or submitted for extend.
+        let fake = ScriptedTransport::new(vec![]);
+        let out =
+            xai_video_extend_handler(xai_edit_config(fake.clone(), dir.path(), public_dns()))(
+                json!({
+                    "prompt": "continue",
+                    "video_url": "/tmp/clip.mp4"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "invalid_video_url", "{out}");
+        assert!(
+            !out.to_string().contains("/tmp/clip.mp4"),
+            "rejection must not echo the input path: {out}"
+        );
+        assert!(fake.captured().is_empty(), "{:?}", fake.captured());
+
+        // A signed vendor-result URL that fails validation never
+        // reflects its sensitive parameters into the error.
+        let fake = ScriptedTransport::new(vec![]);
+        let out = xai_video_edit_handler(xai_edit_config(fake.clone(), dir.path(), private_dns()))(
+            json!({
+                "prompt": "make it night",
+                "video_url": "https://cdn.example.test/in.mp4?sig=SENTINELSECRET"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "invalid_video_url", "{out}");
+        assert!(
+            !out.to_string().contains("SENTINELSECRET"),
+            "signed params must never surface: {out}"
+        );
+        assert!(
+            !out.to_string().contains("cdn.example.test"),
+            "signed host must never surface: {out}"
+        );
+        assert!(fake.captured().is_empty(), "{:?}", fake.captured());
+
+        // Non-HTTPS and non-MP4 public-shape inputs are refused
+        // before submit as well.
+        for video_url in [
+            "http://cdn.example.test/in.mp4",
+            "https://cdn.example.test/in.mov",
+            "clip.mp4",
+        ] {
+            let fake = ScriptedTransport::new(vec![]);
+            let out =
+                xai_video_extend_handler(xai_edit_config(fake.clone(), dir.path(), public_dns()))(
+                    json!({"prompt": "continue", "video_url": video_url}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out["success"], false, "{out} ({video_url})");
+            assert_eq!(out["error_type"], "invalid_video_url", "{out}");
+            assert!(fake.captured().is_empty(), "{:?}", fake.captured());
+        }
+    }
+
+    #[test]
+    fn xai_video_storage_resolver_defaults_ttl_and_opt_in() {
+        // Privacy defaults: storage off, public URL on, no expiry.
+        let default = read_xai_imagine_storage_config(None, "video_gen");
+        assert_eq!(default, XaiStorageConfig::default());
+        assert!(!default.enabled);
+        assert!(default.public_url);
+        assert_eq!(default.expires_after, None);
+
+        let enabled = read_xai_imagine_storage_config(
+            Some(&json!({
+                "video_gen": {"xai": {"storage": {
+                    "enabled": true, "public_url": false, "expires_after": 3600
+                }}}
+            })),
+            "video_gen",
+        );
+        assert_eq!(
+            enabled,
+            XaiStorageConfig {
+                enabled: true,
+                public_url: false,
+                expires_after: Some(3600),
+            }
+        );
+
+        // The image section resolves through the same shared fn.
+        let image = read_xai_imagine_storage_config(
+            Some(&json!({
+                "image_gen": {"xai": {"storage": {"enabled": true}}}
+            })),
+            "image_gen",
+        );
+        assert!(image.enabled && image.public_url && image.expires_after.is_none());
+
+        // TTL: capped at 30 days; invalid positive input falls
+        // back to two days; explicit null stays unset.
+        let ttl_of = |value: Value| {
+            read_xai_imagine_storage_config(
+                Some(&json!({
+                    "video_gen": {"xai": {"storage": {
+                        "enabled": true, "expires_after": value
+                    }}}
+                })),
+                "video_gen",
+            )
+            .expires_after
+        };
+        assert_eq!(ttl_of(json!(99_999_999)), Some(2_592_000));
+        assert_eq!(ttl_of(json!("soon")), Some(172_800));
+        assert_eq!(ttl_of(json!(0)), Some(172_800));
+        assert_eq!(ttl_of(json!(-5)), Some(172_800));
+        assert_eq!(ttl_of(Value::Null), None);
+
+        // storage_options are sent only after opt-in, with the
+        // upstream filename shape and optional TTL.
+        assert!(
+            build_xai_storage_options(&XaiStorageConfig::default(), "hermes-xai-video", "mp4")
+                .is_none()
+        );
+        let opts = build_xai_storage_options(
+            &XaiStorageConfig {
+                enabled: true,
+                public_url: true,
+                expires_after: None,
+            },
+            "hermes-xai-video",
+            "mp4",
+        )
+        .expect("enabled storage builds options");
+        let filename = opts["filename"].as_str().expect("filename");
+        assert!(filename.starts_with("hermes-xai-video-"), "{filename}");
+        assert!(filename.ends_with(".mp4"), "{filename}");
+        assert_eq!(opts["public_url"], true, "{opts}");
+        assert!(opts.get("expires_after").is_none(), "{opts}");
+        let opts = build_xai_storage_options(
+            &XaiStorageConfig {
+                enabled: true,
+                public_url: false,
+                expires_after: Some(3600),
+            },
+            "hermes-xai-video",
+            "mp4",
+        )
+        .expect("enabled storage builds options");
+        assert_eq!(opts["expires_after"], 3600, "{opts}");
+        assert_eq!(opts["public_url"], false, "{opts}");
+    }
+
+    #[tokio::test]
+    async fn xai_storage_enabled_flags_and_safe_result_fields() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Opted-in extend: storage_options ride the wire, only
+        // allowlisted file-output fields surface, provider store
+        // secrets never appear, and the first-use notice lands.
+        let fake = ScriptedTransport::new(vec![
+            json_resp(200, json!({"request_id": "req-store"})),
+            json_resp(
+                200,
+                json!({
+                    "status": "done",
+                    "model": "grok-imagine-video",
+                    "video": {
+                        "url": "https://cdn.example.test/tmp.mp4?sig=tmpsecret",
+                        "duration": 6,
+                        "file_output": {
+                            "public_url": "https://storage.example.test/pub/out.mp4",
+                            "filename": "hermes-xai-video-out.mp4",
+                            "expires_at": "2030-01-01T00:00:00Z",
+                            "public_url_expires_at": "2031-01-01T00:00:00Z",
+                            "public_url_error": "no-error",
+                            "storage_error": "soft-note",
+                            "api_key": "STORESECRETKEY",
+                            "store_token": "STORESECRETTOKEN"
+                        }
+                    }
+                }),
+            ),
+        ]);
+        let mut cfg = xai_edit_config(fake.clone(), dir.path(), public_dns());
+        cfg.xai_storage = XaiStorageConfig {
+            enabled: true,
+            public_url: true,
+            expires_after: Some(3600),
+        };
+        let out = xai_video_extend_handler(cfg)(json!({
+            "prompt": "continue the wave",
+            "video_url": "https://cdn.example.test/in.mp4"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["storage_enabled"], true, "{out}");
+        assert_eq!(out["operation"], "extend", "{out}");
+        assert_eq!(
+            out["public_url"], "https://storage.example.test/pub/out.mp4",
+            "{out}"
+        );
+        assert_eq!(out["expires_at"], "2030-01-01T00:00:00Z", "{out}");
+        assert_eq!(out["storage_error"], "soft-note", "{out}");
+        assert!(out.get("api_key").is_none(), "store key filtered: {out}");
+        assert!(
+            out.get("store_token").is_none(),
+            "store token filtered: {out}"
+        );
+        let rendered = out.to_string();
+        assert!(!rendered.contains("STORESECRETKEY"), "{out}");
+        assert!(!rendered.contains("STORESECRETTOKEN"), "{out}");
+        assert!(!rendered.contains("xai-test-secret"), "{out}");
+        assert_eq!(
+            out["temporary_url"], "https://cdn.example.test/tmp.mp4?sig=tmpsecret",
+            "distinct validated temporary URL is reported: {out}"
+        );
+        let captured = fake.captured();
+        match &captured[0].body {
+            HttpBody::Json(v) => {
+                let opts = &v["storage_options"];
+                assert_eq!(opts["public_url"], true, "{v}");
+                assert_eq!(opts["expires_after"], 3600, "{v}");
+                let filename = opts["filename"].as_str().expect("filename");
+                assert!(filename.starts_with("hermes-xai-video-"), "{filename}");
+                assert!(filename.ends_with(".mp4"), "{filename}");
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
+        let notice_text = std::fs::read_to_string(dir.path().join(".xai-storage-notice"))
+            .expect("first-use notice written");
+        assert!(notice_text.contains("public URL"), "{notice_text}");
+        assert!(notice_text.contains("billed"), "{notice_text}");
+        assert!(
+            notice_text.contains("video_gen.xai.storage.enabled"),
+            "{notice_text}"
+        );
+
+        // Default (opt-out) config sends no storage_options.
+        let fake = ScriptedTransport::new(vec![
+            json_resp(200, json!({"request_id": "req-plain"})),
+            xai_done_video(),
+        ]);
+        let out = xai_video_edit_handler(xai_edit_config(fake.clone(), dir.path(), public_dns()))(
+            json!({
+                "prompt": "make it night",
+                "video_url": "https://cdn.example.test/in.mp4"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["storage_enabled"], false, "{out}");
+        match &fake.captured()[0].body {
+            HttpBody::Json(v) => {
+                assert!(
+                    v.get("storage_options").is_none(),
+                    "opt-out sends nothing: {v}"
+                )
+            }
+            other => panic!("expected JSON, got {other:?}"),
+        }
     }
 }

@@ -5885,7 +5885,10 @@ fn image_gen_config(
 /// `XAI_BASE_URL` > `video_gen.xai.base_url` > provider default
 /// pinned to the xAI inference origin, model pin from
 /// `video_gen.xai.model` or the shared `video_gen.model`, else
-/// the handler's modality defaults); other
+/// the handler's modality defaults; `xai_storage` resolves
+/// `video_gen.xai.storage` (opt-in public storage, default off)
+/// for `video_generate` plus the dedicated `xai_video_edit` /
+/// `xai_video_extend` tools); other
 /// `video_gen.provider` selections (`nous`) reach the handler's
 /// named `unsupported_provider` refusal.
 fn video_gen_config(
@@ -5951,6 +5954,9 @@ fn video_gen_config(
     let mut tool_config =
         hermes_tools::VideoGenToolConfig::new(providers, transport, cache_dir, home);
     tool_config.default_provider = media_provider_selection(config, "video_gen");
+    // xAI public storage (F7b): opt-in only (`video_gen.xai.storage`),
+    // privacy default off inside the resolver.
+    tool_config.xai_storage = hermes_tools::read_xai_imagine_storage_config(config, "video_gen");
     tool_config
 }
 
@@ -6757,13 +6763,20 @@ fn build_core_tool_registry_with_grant(
             http_transport.clone(),
         ))
         .map_err(|e| e.to_string())?;
+    let video_config = video_gen_config(
+        profile_home,
+        stage2_config.as_ref(),
+        secrets,
+        http_transport.clone(),
+    );
     registry
-        .register_video_generate(video_gen_config(
-            profile_home,
-            stage2_config.as_ref(),
-            secrets,
-            http_transport.clone(),
-        ))
+        .register_video_generate(video_config.clone())
+        .map_err(|e| e.to_string())?;
+    registry
+        .register_xai_video_edit(video_config.clone())
+        .map_err(|e| e.to_string())?;
+    registry
+        .register_xai_video_extend(video_config)
         .map_err(|e| e.to_string())?;
     let browser_config = browser_exec_config(stage2_config.as_ref(), secrets);
     registry
@@ -10547,6 +10560,8 @@ mod tests {
             "web_extract",
             "image_generate",
             "video_generate",
+            "xai_video_edit",
+            "xai_video_extend",
             "browser_exec",
             "browser_cdp",
             "browser_dialog",

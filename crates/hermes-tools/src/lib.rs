@@ -124,6 +124,7 @@ pub use file_write::{
     PATCH_NAME, WRITE_FILE_NAME, file_patch_handler, file_patch_spec, file_write_handler,
     file_write_spec, unified_diff,
 };
+pub use image_generate::xai::{XaiStorageConfig, read_xai_imagine_storage_config};
 pub use image_generate::{
     IMAGE_DOWNLOAD_TIMEOUT, IMAGE_GENERATE_NAME, IMPLEMENTED_IMAGE_PROVIDERS, ImageGenToolConfig,
     ProviderEndpoint, image_generate_handler, image_generate_spec, image_generate_spec_for,
@@ -175,7 +176,9 @@ pub use video_analyze::{
 };
 pub use video_generate::{
     IMPLEMENTED_VIDEO_PROVIDERS, VIDEO_DOWNLOAD_TIMEOUT, VIDEO_GENERATE_NAME, VideoGenToolConfig,
-    video_generate_handler, video_generate_spec, video_generate_spec_for,
+    XAI_VIDEO_EDIT_NAME, XAI_VIDEO_EXTEND_NAME, video_generate_handler, video_generate_spec,
+    video_generate_spec_for, xai_video_edit_handler, xai_video_edit_spec, xai_video_extend_handler,
+    xai_video_extend_spec,
 };
 pub use vision_analyze::{
     AUXILIARY_VISION_MODEL_ENV, VISION_ANALYZE_NAME, VISION_DOWNLOAD_TIMEOUT,

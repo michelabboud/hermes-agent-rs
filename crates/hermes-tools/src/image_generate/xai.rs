@@ -66,10 +66,10 @@ const FILE_OUTPUT_EXTRA_KEYS: [&str; 5] = [
 /// storage is never requested unless the registering layer resolves
 /// an explicit enable, mirroring plan decision F.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct XaiStorageConfig {
-    pub(crate) enabled: bool,
-    pub(crate) public_url: bool,
-    pub(crate) expires_after: Option<i64>,
+pub struct XaiStorageConfig {
+    pub enabled: bool,
+    pub public_url: bool,
+    pub expires_after: Option<i64>,
 }
 
 impl Default for XaiStorageConfig {
@@ -82,11 +82,111 @@ impl Default for XaiStorageConfig {
     }
 }
 
+/// Maximum storage TTL in seconds (upstream storage.py cap: 30 days).
+pub(crate) const XAI_STORAGE_MAX_TTL_SECS: i64 = 2_592_000;
+/// TTL fallback for invalid positive `expires_after` input (upstream
+/// storage.py: two days).
+pub(crate) const XAI_STORAGE_FALLBACK_TTL_SECS: i64 = 172_800;
+
+/// Python-flavoured bool coercion for one storage flag: bools pass
+/// through, known words and non-zero numbers parse, anything else
+/// (incl. absent) keeps the default.
+fn storage_bool(value: Option<&Value>, default: bool) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => true,
+            "false" | "0" | "no" | "off" => false,
+            _ => default,
+        },
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0 && n.is_finite()),
+        _ => default,
+    }
+}
+
+/// Storage TTL: absent/null stays unset (no expiry sent); a positive
+/// value caps at 30 days; any other supplied value (zero, negative,
+/// unparseable) falls back to two days (upstream storage.py).
+fn storage_ttl(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    if value.is_null() {
+        return None;
+    }
+    let parsed = match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|f| f.trunc() as i64)),
+        Value::String(text) => text
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .or_else(|| text.trim().parse::<f64>().ok().map(|f| f.trunc() as i64)),
+        _ => None,
+    };
+    match parsed {
+        Some(ttl) if ttl > 0 => Some(ttl.min(XAI_STORAGE_MAX_TTL_SECS)),
+        _ => Some(XAI_STORAGE_FALLBACK_TTL_SECS),
+    }
+}
+
+/// Resolve the shared xAI Imagine storage settings from profile
+/// config (`<section>.xai.storage`, upstream
+/// `read_xai_imagine_storage_config`): `enabled` defaults off (the
+/// Rust privacy default), `public_url` defaults on, `expires_after`
+/// defaults unset. The registering layer calls this per section
+/// (`image_gen` / `video_gen`) and hands the result to the tools.
+pub fn read_xai_imagine_storage_config(config: Option<&Value>, section: &str) -> XaiStorageConfig {
+    let storage = config
+        .and_then(|root| root.get(section))
+        .and_then(|scoped| scoped.get("xai"))
+        .and_then(|xai| xai.get("storage"));
+    XaiStorageConfig {
+        enabled: storage_bool(storage.and_then(|s| s.get("enabled")), false),
+        public_url: storage_bool(storage.and_then(|s| s.get("public_url")), true),
+        expires_after: storage_ttl(storage.and_then(|s| s.get("expires_after"))),
+    }
+}
+
+/// Write the one-time-per-profile public-storage notice (public
+/// access, billing, and the config disable path) when storage is
+/// first opted into. An existing marker is left untouched; a write
+/// failure is returned to the caller, never swallowed.
+pub(crate) async fn ensure_xai_storage_first_use_notice(
+    profile_home: &Path,
+    section: &str,
+) -> Result<(), String> {
+    let path = profile_home.join(".xai-storage-notice");
+    let text = format!(
+        "xAI Imagine public storage is enabled for this profile \
+         ({section}.xai.storage.enabled=true). Generated media will be stored by xAI \
+         and given a public URL; anyone with the link can access it. Stored media \
+         may be billed by xAI under your plan. To disable, set \
+         {section}.xai.storage.enabled to false in your Hermes config. \
+         This notice is written once per profile.\n"
+    );
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await
+    {
+        Ok(mut file) => {
+            use tokio::io::AsyncWriteExt;
+            file.write_all(text.as_bytes())
+                .await
+                .map_err(|error| format!("could not write xAI storage notice: {error}"))?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(format!("could not write xAI storage notice: {error}")),
+    }
+}
+
 /// Build the wire `storage_options` object (upstream
 /// `build_xai_storage_options`), or `None` when storage is disabled.
-/// Shared seam for F7b video storage: the registering layer resolves
-/// `XaiStorageConfig` from profile config and passes it in; this
-/// build runs with the opt-in default, so no options are sent yet.
+/// Shared by the image and video xAI backends: the registering layer
+/// resolves `XaiStorageConfig` from profile config
+/// ([`read_xai_imagine_storage_config`]) and passes it in.
 pub(crate) fn build_xai_storage_options(
     config: &XaiStorageConfig,
     filename_prefix: &str,
@@ -415,9 +515,16 @@ pub(super) async fn generate_xai(
             "resolution": resolution,
         })
     };
-    // Public storage is opt-in (plan decision F; resolver wired by
-    // F7b): with the default config this sends nothing.
+    // Public storage is opt-in (plan decision F): with the default
+    // config this sends nothing. The first opted-in send leaves
+    // the one-time public-storage notice in the profile.
     let storage_config = XaiStorageConfig::default();
+    if storage_config.enabled
+        && let Err(message) =
+            ensure_xai_storage_first_use_notice(&config.profile_home, "image_gen").await
+    {
+        return Err(XaiFailure::new(message, "io_error", model_id));
+    }
     if let Some(options) = build_xai_storage_options(&storage_config, "hermes-xai-image", "png") {
         payload["storage_options"] = options;
     }
