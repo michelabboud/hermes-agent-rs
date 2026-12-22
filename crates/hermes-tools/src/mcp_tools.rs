@@ -59,10 +59,17 @@
 //! connection respawns on the next call.
 //!
 //! Named unsupported surface: OAuth (a config selecting it is
-//! handled by the integration stage, never by this crate),
-//! server-initiated requests such as elicitation/sampling
-//! (answered with a JSON-RPC method-not-found error; capabilities
-//! declare none — server `ping` is answered success instead),
+//! handled by the integration stage, never by this crate), and
+//! server `sampling` requests (answered with a JSON-RPC
+//! method-not-found error; capabilities declare none — server
+//! `ping` is answered success instead). Server `elicitation`
+//! is implemented in [`server_requests`]: the `elicitation`
+//! capability is advertised only when the server's injection
+//! settings enable it and a host is bound, form answers are
+//! collected through the snapshotted host and validated
+//! before the reply goes back on the same connection, URL
+//! mode and headless turns decline, and a late answer after
+//! the deadline cancels,
 //! resources/prompts utility tools, OSV preflight
 //! and managed-launcher PATH rewriting from upstream
 //! `transport.py`. HTTP/SSE configs register the same lazy
@@ -89,6 +96,17 @@ use crate::spill::{sha256_hex, truncate_head_tail};
 
 #[path = "mcp_tools/http.rs"]
 mod http;
+mod server_requests;
+
+/// Server-initiated request host and per-server elicitation
+/// injection for [`HermesToolRegistry::
+/// register_mcp_tools_with_requests`] (D7a; see
+/// [`server_requests`] for the host return contract).
+// `McpElicitationSettings` is named by callers building an
+// injection (and by tests here); the lib build itself only
+// reaches it through `settings_for`'s return type.
+#[allow(unused_imports)]
+pub use server_requests::{McpElicitationSettings, McpServerRequestInjection, McpServerRequests};
 
 /// MCP protocol version offered in `initialize` (upstream
 /// `LATEST_PROTOCOL_VERSION`, `tools/mcp/connection.py:1412`).
@@ -782,12 +800,30 @@ impl Conn {
     }
 
     /// Send one request and await its matching response before
+    /// `deadline`, with no server-request host bound (the
+    /// handshake path): server `elicitation/create` keeps the
+    /// -32601 refusal there.
+    fn exchange(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        saw_list_changed: &mut bool,
+    ) -> Result<Value, RpcFailure> {
+        self.exchange_inner(method, params, deadline, saw_list_changed, None)
+    }
+
+    /// Send one request and await its matching response before
     /// `deadline`. Inbound messages are routed by shape before
     /// the response match: a message carrying both `method` and
     /// `id` is a server-initiated request — `ping` is answered
     /// `{"jsonrpc":"2.0","id":id,"result":{}}` with the numeric
-    /// or string id preserved exactly, and any other method
-    /// keeps a -32601 method-not-found whose text names only the
+    /// or string id preserved exactly; `elicitation/create` is
+    /// answered through the per-call host snapshot in
+    /// `elicitation` when one is bound (see
+    /// [`server_requests::handle_elicitation`]) and keeps the
+    /// -32601 refusal when none is; any other method keeps a
+    /// -32601 method-not-found whose text names only the
     /// flattened method (never an echoed parameter blob); a
     /// message carrying only `method` is a notification —
     /// `notifications/tools/list_changed` sets
@@ -797,13 +833,17 @@ impl Conn {
     /// exposes no prompt/resource caches to refresh, and raw
     /// server logs never reach model-visible results. Stale
     /// responses (ids not matching the outstanding request) are
-    /// skipped.
-    fn exchange(
+    /// skipped. The host callback runs on this call's blocking
+    /// thread under the per-client state lock only — never
+    /// under the global registry lock, which is taken solely
+    /// for the atomic catalogue writes after I/O completes.
+    fn exchange_inner(
         &mut self,
         method: &str,
         params: Value,
         deadline: Instant,
         saw_list_changed: &mut bool,
+        elicitation: Option<&server_requests::ElicitationAccess>,
     ) -> Result<Value, RpcFailure> {
         let id = self.alloc_id();
         self.write_message(
@@ -831,22 +871,41 @@ impl Conn {
                             // and parameters are never echoed, so
                             // a hostile request cannot smuggle
                             // uncontrolled text into the reply.
+                            let refusal = |request_id: &Value| {
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!(
+                                            "client does not support server-initiated request '{}'",
+                                            mcp_notice_text(server_method)
+                                        ),
+                                    },
+                                })
+                            };
                             let reply = if server_method == "ping" {
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": request_id,
                                     "result": {},
                                 })
+                            } else if server_method == "elicitation/create" {
+                                match elicitation {
+                                    Some(access) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": request_id,
+                                        "result": server_requests::handle_elicitation(
+                                            &self.server_name,
+                                            message.get("params").unwrap_or(&Value::Null),
+                                            access,
+                                            deadline,
+                                        ),
+                                    }),
+                                    None => refusal(&request_id),
+                                }
                             } else {
-                                let refusal = format!(
-                                    "client does not support server-initiated request '{}'",
-                                    mcp_notice_text(server_method)
-                                );
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": request_id,
-                                    "error": {"code": -32601, "message": refusal},
-                                })
+                                refusal(&request_id)
                             };
                             let _ = self.write_message(&reply, deadline);
                         } else if server_method == "notifications/tools/list_changed" {
@@ -966,8 +1025,8 @@ fn shutdown_conn(conn: Conn) {
 }
 
 /// Run the `initialize` handshake shared by both transports: an
-/// `initialize` request at protocol [`MCP_PROTOCOL_VERSION`] with
-/// empty capabilities, then a `notifications/initialized`
+/// `initialize` request at protocol [`MCP_PROTOCOL_VERSION`]
+/// with empty capabilities, then a `notifications/initialized`
 /// notification, all under the caller's `deadline` (writes
 /// included). Returns the initialize result; any failure carries
 /// the fully named error and the caller drops the half-open
@@ -978,6 +1037,21 @@ fn initialize_handshake(
     timeout: Duration,
     deadline: Instant,
 ) -> Result<Value, String> {
+    initialize_handshake_caps(conn, server_name, timeout, deadline, json!({}))
+}
+
+/// [`initialize_handshake`] with explicit client capabilities:
+/// the stdio connect passes `{"elicitation": {}}` only when
+/// elicitation is enabled for the server and a host is bound
+/// (D7a); the HTTP connect keeps the shared empty-capabilities
+/// handshake in this stage.
+fn initialize_handshake_caps(
+    conn: &mut Conn,
+    server_name: &str,
+    timeout: Duration,
+    deadline: Instant,
+    capabilities: Value,
+) -> Result<Value, String> {
     // A list_changed during the handshake needs no bit: the
     // tools/list discovery that follows it reads current state.
     let mut saw_list_changed = false;
@@ -986,7 +1060,7 @@ fn initialize_handshake(
             "initialize",
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": {
                     "name": "hermes-agent",
                     "version": env!("CARGO_PKG_VERSION"),
@@ -1054,6 +1128,18 @@ struct SpawnSpec {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     timeout: Duration,
+    /// D7a elicitation gate for this server (upstream
+    /// `mcp_servers.<name>.elicitation.enabled`): caps are
+    /// advertised and elicitation answered only when set.
+    elicitation_enabled: bool,
+    /// D7a elicitation timeout (upstream `elicitation.timeout`,
+    /// default 300s), capped by the eliciting call's RPC
+    /// deadline at handle time.
+    elicitation_timeout: Duration,
+    /// Shared host slot snapshotted per call: a later turn
+    /// swaps the current host in without re-registering, and
+    /// an in-flight call keeps the snapshot it started with.
+    server_requests: Arc<Mutex<Option<Arc<dyn McpServerRequests>>>>,
     http: Option<HttpSettings>,
     /// Tokio handle of the runtime serving the current call,
     /// captured by the async handlers before they hop to
@@ -1112,14 +1198,39 @@ impl McpClient {
         }
     }
 
+    /// Snapshot the elicitation surface for one call: `None`
+    /// when elicitation is disabled for this server (handshake
+    /// advertises nothing and elicitation keeps -32601);
+    /// otherwise the currently bound host (possibly `None`
+    /// for a headless turn, which declines) plus the
+    /// configured timeout.
+    fn elicitation_access(&self) -> Option<server_requests::ElicitationAccess> {
+        if !self.spec.elicitation_enabled {
+            return None;
+        }
+        let host = self
+            .spec
+            .server_requests
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        Some(server_requests::ElicitationAccess {
+            host,
+            timeout: self.spec.elicitation_timeout,
+        })
+    }
+
     /// Spawn the server and run the `initialize` handshake:
     /// `initialize` request at protocol [`MCP_PROTOCOL_VERSION`]
-    /// with empty capabilities, then `notifications/initialized`.
+    /// with the elicitation capability only when enabled and a
+    /// host is bound, then `notifications/initialized`.
     /// The handshake shares the caller's `deadline` (set at call
     /// start), writes included. Any failure kills the
     /// half-started child and returns a named error. HTTP
     /// configs delegate to [`http::connect_http`], which runs the
-    /// same handshake over the HTTP worker.
+    /// shared empty-capabilities handshake over the HTTP worker
+    /// in this stage (unsolicited HTTP elicitation is still
+    /// answered through the call snapshot).
     fn connect(&self, deadline: Instant) -> Result<Conn, String> {
         let name = &self.spec.name;
         if self.spec.http.is_some() {
@@ -1188,7 +1299,12 @@ impl McpClient {
             rx,
             next_id: 0,
         };
-        match initialize_handshake(&mut conn, name, self.spec.timeout, deadline) {
+        let capabilities = match self.elicitation_access() {
+            Some(access) if access.host.is_some() => json!({"elicitation": {}}),
+            _ => json!({}),
+        };
+        match initialize_handshake_caps(&mut conn, name, self.spec.timeout, deadline, capabilities)
+        {
             Ok(_) => Ok(conn),
             Err(detail) => {
                 shutdown_conn(conn);
@@ -1256,6 +1372,7 @@ impl McpClient {
         saw_list_changed: &mut bool,
     ) -> Result<Vec<ListedTool>, String> {
         let conn = self.ensure_conn(state, deadline)?;
+        let elicitation = self.elicitation_access();
         let mut tools = Vec::new();
         let mut accounted_bytes: usize = 0;
         let mut cursor: Option<String> = None;
@@ -1264,7 +1381,13 @@ impl McpClient {
                 Some(next) => json!({"cursor": next}),
                 None => json!({}),
             };
-            let result = match conn.exchange("tools/list", params, deadline, saw_list_changed) {
+            let result = match conn.exchange_inner(
+                "tools/list",
+                params,
+                deadline,
+                saw_list_changed,
+                elicitation.as_ref(),
+            ) {
                 Ok(result) => result,
                 Err(RpcFailure::Message(detail)) => return Err(detail),
                 Err(RpcFailure::Died(detail)) => {
@@ -1400,12 +1523,14 @@ impl McpClient {
             self.refresh_if_list_changed_locked(&mut state, deadline, &map);
         }
         let conn = self.ensure_conn(&mut state, deadline)?;
+        let elicitation = self.elicitation_access();
         let mut saw_list_changed = false;
-        let outcome = conn.exchange(
+        let outcome = conn.exchange_inner(
             "tools/call",
             json!({"name": raw_tool, "arguments": arguments}),
             deadline,
             &mut saw_list_changed,
+            elicitation.as_ref(),
         );
         if saw_list_changed {
             state.list_changed = true;
@@ -1894,6 +2019,34 @@ impl HermesToolRegistry {
     /// first call (a named error payload, retried on the next
     /// call); dropping this registry kills every spawned server.
     pub fn register_mcp_tools(&self, servers: Vec<McpServerConfig>) -> ContractsResult<()> {
+        self.register_mcp_tools_inner(servers, &McpServerRequestInjection::default())
+    }
+
+    /// Like [`Self::register_mcp_tools`], with the D7a
+    /// server-request host injected outside the model argument
+    /// surface: `requests.host` is the active turn's elicitation
+    /// surface (snapshotted per call from a shared slot), and
+    /// `requests.elicitation` carries per-server settings
+    /// (`mcp_servers.<name>.elicitation.enabled/timeout`).
+    /// A server advertises the `elicitation` capability only
+    /// when its settings enable it and a host is bound;
+    /// enabled-without-host declines elicitation (headless).
+    /// Registration stays lazy exactly as documented on
+    /// [`Self::register_mcp_tools`].
+    pub fn register_mcp_tools_with_requests(
+        &self,
+        servers: Vec<McpServerConfig>,
+        requests: McpServerRequestInjection,
+    ) -> ContractsResult<()> {
+        self.register_mcp_tools_inner(servers, &requests)
+    }
+
+    fn register_mcp_tools_inner(
+        &self,
+        servers: Vec<McpServerConfig>,
+        requests: &McpServerRequestInjection,
+    ) -> ContractsResult<()> {
+        let host_slot = requests.host_slot();
         let mut seen: HashSet<&str> = HashSet::new();
         for server in &servers {
             if server.name.trim().is_empty() {
@@ -2044,12 +2197,16 @@ impl HermesToolRegistry {
                 ));
                 continue;
             }
+            let elicitation = requests.settings_for(&config.name);
             let client = Arc::new(McpClient::new(SpawnSpec {
                 name: config.name.clone(),
                 command: config.command.clone(),
                 args: config.args.clone(),
                 env: config.env.clone(),
                 timeout: config.timeout,
+                elicitation_enabled: elicitation.enabled,
+                elicitation_timeout: elicitation.timeout,
+                server_requests: Arc::clone(&host_slot),
                 http,
                 call_handle: Arc::new(Mutex::new(None)),
             }));
@@ -2163,6 +2320,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "secretfail", "description": "Fail with credential-shaped text",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "elicitprobe", "description": "Elicitprobe: server-initiated elicitation probe",
+     "inputSchema": {"type": "object", "properties": {"kind": {"type": "string"}}}},
 ]
 if len(sys.argv) > 3 and sys.argv[3] == "collide":
     TOOLS = [
@@ -2307,6 +2466,36 @@ while True:
         elif name == "listcalls":
             send({"jsonrpc": "2.0", "id": mid, "result": text_result(
                 "listcalls:%d" % LIST_CALLS[0])})
+        elif name == "elicitprobe":
+            kind = args.get("kind", "form")
+            if kind == "url":
+                eparams = {"message": "Authorize access", "mode": "url",
+                           "url": "https://example.invalid/auth",
+                           "elicitationId": "elicit-url"}
+            elif kind == "consent":
+                eparams = {"message": "Allow access?", "mode": "form",
+                           "requestedSchema": {"type": "object",
+                               "properties": {"allow": {"type": "boolean", "title": "Allow"}},
+                               "required": ["allow"]}}
+            else:
+                eparams = {"message": "Who are you?", "mode": "form",
+                           "requestedSchema": {"type": "object",
+                               "properties": {
+                                   "name": {"type": "string", "title": "Name"},
+                                   "age": {"type": "integer", "title": "Age", "minimum": 0, "maximum": 150},
+                                   "agree": {"type": "boolean", "title": "Agree"},
+                                   "color": {"type": "string", "title": "Color",
+                                             "enum": ["red", "blue"], "enumNames": ["Red", "Blue"]},
+                                   "note": {"type": "string", "title": "Note", "default": "none"}},
+                               "required": ["name", "age", "agree", "color"]}}
+            send({"jsonrpc": "2.0", "id": "elicit-1", "method": "elicitation/create",
+                  "params": eparams})
+            reply = read_reply()
+            shown = (reply or {}).get("result")
+            if shown is None:
+                shown = {"error": (reply or {}).get("error")}
+            send({"jsonrpc": "2.0", "id": mid, "result": text_result(
+                "elicit:" + json.dumps(shown, sort_keys=True))})
         elif name == "echo":
             text = args.get("text")
             shown = text if isinstance(text, str) else json.dumps(args, sort_keys=True)
@@ -3342,5 +3531,260 @@ while True:
                 .description,
             "Alpha v2"
         );
+    }
+
+    /// Recording fake elicitation host for the D7a tests: keeps
+    /// every request it was shown, optionally delays (to outlive
+    /// a deadline), then returns its canned result.
+    struct RecordingHost {
+        calls: Arc<Mutex<Vec<Value>>>,
+        reply: Value,
+        delay: Duration,
+    }
+
+    impl RecordingHost {
+        fn new(reply: Value) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                reply,
+                delay: Duration::ZERO,
+            })
+        }
+
+        fn delayed(reply: Value, delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                reply,
+                delay,
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.lock().expect("calls lock").len()
+        }
+    }
+
+    impl McpServerRequests for RecordingHost {
+        fn elicit(&self, request: Value, _deadline: Instant) -> Result<Value, String> {
+            self.calls.lock().expect("calls lock").push(request);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            Ok(self.reply.clone())
+        }
+    }
+
+    /// The fake server's echoed elicitation reply text out of a
+    /// dispatch envelope (`content.result`), unescaped for
+    /// needle assertions.
+    fn elicited_text(envelope: &Value) -> String {
+        envelope
+            .pointer("/content/result")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| envelope.to_string())
+    }
+
+    fn elicit_injection(
+        host: Option<Arc<dyn McpServerRequests>>,
+        server: &str,
+        timeout: Duration,
+    ) -> McpServerRequestInjection {
+        McpServerRequestInjection {
+            host,
+            elicitation: [(
+                server.to_string(),
+                McpElicitationSettings {
+                    enabled: true,
+                    timeout,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    /// D7a: a form-mode elicitation mid-call is collected through
+    /// the host snapshot bound to the current call/turn only:
+    /// first-turn host values win on the first call, then the
+    /// swapped-in current host answers the next call and the
+    /// stale host is never consulted again. Values arrive typed
+    /// (string age coerced to an integer, yes/no to a boolean,
+    /// enum label to its value), the schema default fills the
+    /// blank optional field, and unknown content keys are dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_elicitation_form_uses_only_current_turn() {
+        let env = fake_env();
+        let first_host = RecordingHost::new(json!({
+            "action": "accept",
+            "content": {
+                "name": " Ada ", "age": "37", "agree": "yes",
+                "color": "Blue", "evil": "drop-me",
+            },
+        }));
+        let second_host = RecordingHost::new(json!({
+            "action": "accept",
+            "content": {
+                "name": "Grace", "age": "41", "agree": "no",
+                "color": "red", "note": "hi",
+            },
+        }));
+        let slot: Arc<Mutex<Option<Arc<dyn McpServerRequests>>>> =
+            Arc::new(Mutex::new(Some(first_host.clone())));
+        let client = Arc::new(McpClient::new(SpawnSpec {
+            name: "fake".to_string(),
+            command: "python3".to_string(),
+            args: vec![
+                env.script.to_string_lossy().into_owned(),
+                env.pidfile.to_string_lossy().into_owned(),
+                env.flagfile.to_string_lossy().into_owned(),
+            ],
+            env: BTreeMap::new(),
+            timeout: Duration::from_secs(15),
+            http: None,
+            call_handle: Arc::new(Mutex::new(None)),
+            elicitation_enabled: true,
+            elicitation_timeout: Duration::from_secs(300),
+            server_requests: Arc::clone(&slot),
+        }));
+        let tools_map: Arc<RwLock<HashMap<String, RegisteredTool>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let weak = Arc::downgrade(&tools_map);
+
+        let first = client
+            .call_blocking("elicitprobe", &json!({"kind": "form"}), &weak)
+            .expect("first elicitation call succeeds");
+        let text = first["result"]
+            .as_str()
+            .expect("rendered result text")
+            .to_string();
+        assert!(
+            text.contains(r#""action": "accept""#),
+            "first reply accepts: {text}"
+        );
+        assert!(
+            text.contains(r#""name": "Ada""#),
+            "string answer trimmed and typed: {text}"
+        );
+        assert!(text.contains(r#""age": 37"#), "integer coerced: {text}");
+        assert!(text.contains(r#""agree": true"#), "boolean coerced: {text}");
+        assert!(
+            text.contains(r#""color": "blue""#),
+            "enum label maps to value: {text}"
+        );
+        assert!(
+            text.contains(r#""note": "none""#),
+            "schema default fills blank: {text}"
+        );
+        assert!(
+            !text.contains("drop-me"),
+            "unknown content key dropped, never sent: {text}"
+        );
+        assert_eq!(first_host.call_count(), 1);
+
+        // Next turn swaps the host snapshot: only the current host
+        // answers now; the stale first host is never consulted.
+        *slot.lock().expect("slot lock") = Some(second_host.clone());
+        let second = client
+            .call_blocking("elicitprobe", &json!({"kind": "form"}), &weak)
+            .expect("second elicitation call succeeds");
+        let text = second["result"]
+            .as_str()
+            .expect("rendered result text")
+            .to_string();
+        assert!(
+            text.contains(r#""name": "Grace""#),
+            "current-turn host answered: {text}"
+        );
+        assert!(
+            text.contains(r#""agree": false"#),
+            "current-turn boolean coerced: {text}"
+        );
+        assert_eq!(first_host.call_count(), 1, "stale host never reused");
+        assert_eq!(second_host.call_count(), 1);
+    }
+
+    /// D7a: URL-mode elicitation is always declined, without
+    /// consulting the host (no browser opening, no model or user
+    /// consumption of the URL).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_elicitation_url_declined() {
+        let env = fake_env();
+        let host = RecordingHost::new(json!({"action": "accept", "content": {}}));
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_requests(
+                vec![fake_config(&env, "fake", 15)],
+                elicit_injection(Some(host.clone()), "fake", Duration::from_secs(300)),
+            )
+            .expect("register with elicitation host");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__elicitprobe", json!({"kind": "url"})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        let text = elicited_text(&envelope);
+        assert!(
+            text.contains(r#""action": "decline""#),
+            "url mode declines: {text}"
+        );
+        assert_eq!(host.call_count(), 0, "host never consulted for url mode");
+    }
+
+    /// D7a: with elicitation enabled but no host surface at all
+    /// (headless turn), a form elicitation declines instead of
+    /// blocking or fabricating an answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_elicitation_headless_declined() {
+        let env = fake_env();
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_requests(
+                vec![fake_config(&env, "fake", 15)],
+                elicit_injection(None, "fake", Duration::from_secs(300)),
+            )
+            .expect("register headless");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__elicitprobe", json!({"kind": "form"})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        let text = elicited_text(&envelope);
+        assert!(
+            text.contains(r#""action": "decline""#),
+            "headless elicitation declines: {text}"
+        );
+    }
+
+    /// D7a: a host answer that lands after the elicitation
+    /// deadline is discarded late input — the server gets
+    /// `{"action":"cancel"}`, never the tardy accept content,
+    /// and no browser/model consumption happens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mcp_elicitation_deadline_cancels() {
+        let env = fake_env();
+        let host = RecordingHost::delayed(
+            json!({
+                "action": "accept",
+                "content": {"name": "Late", "age": "1", "agree": "yes", "color": "red"},
+            }),
+            Duration::from_millis(500),
+        );
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_mcp_tools_with_requests(
+                vec![fake_config(&env, "fake", 15)],
+                elicit_injection(Some(host.clone()), "fake", Duration::from_millis(120)),
+            )
+            .expect("register with short elicitation timeout");
+        discover(&registry, "fake").await;
+        let envelope = call(&registry, "mcp__fake__elicitprobe", json!({"kind": "form"})).await;
+        assert_eq!(envelope.get("is_error"), Some(&Value::Bool(false)));
+        let text = elicited_text(&envelope);
+        assert!(
+            text.contains(r#""action": "cancel""#),
+            "late answer cancels: {text}"
+        );
+        assert!(
+            !text.contains("Late"),
+            "late answer content discarded, never sent: {text}"
+        );
+        assert_eq!(host.call_count(), 1, "host was asked, then discarded");
     }
 }
