@@ -284,7 +284,8 @@ pub struct GoalJudgeTransport {
 }
 
 impl GoalJudgeTransport {
-    async fn complete_text(&self, system: &str, user: &str) -> Result<String, String> {
+    /// One bounded completion on the judge's model.
+    pub(crate) async fn complete_text(&self, system: &str, user: &str) -> Result<String, String> {
         let mut request = hermes_llm::NormalizedRequest::new(
             self.model.clone(),
             vec![
@@ -582,13 +583,22 @@ pub fn production_gate_factory_with_env_snapshot(
     )
 }
 
+/// Open the goal and loop rows of the profile at `home`, for
+/// the watcher and for the chat commands that change them.
+///
+/// This is the profile's one writer: it waits for a turn that
+/// holds the store and fails when that outlasts the store's
+/// patience. It is file work, so call it off the reactor.
+pub fn open_goal_store(home: &Path) -> hermes_store::StoreResult<StateMetaHolder> {
+    let holder = hermes_store::StoreHolder::open_own_db(&home.join("state.db"))?;
+    Ok(StateMetaHolder::new(Arc::new(holder)))
+}
+
 /// Production store factory: the profile's own `state.db`
 /// through the goals `state_meta` adapter.
 pub fn production_store_factory() -> Arc<GoalsStoreFactory<StateMetaHolder>> {
     Arc::new(|info: &ProfileInfo| -> Result<StateMetaHolder, String> {
-        hermes_store::StoreHolder::open_own_db(&info.home.join("state.db"))
-            .map(|holder| StateMetaHolder::new(Arc::new(holder)))
-            .map_err(|e| e.to_string())
+        open_goal_store(&info.home).map_err(|e| e.to_string())
     })
 }
 

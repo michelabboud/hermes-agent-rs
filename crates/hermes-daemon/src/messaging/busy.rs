@@ -31,6 +31,12 @@
 //! taken without a receipt may or may not be in the session: it is marked
 //! uncertain for the operator and never replayed. After a process crash
 //! the mailbox marks every steered row uncertain ([`Mailbox::recover`]).
+//!
+//! A K can also own children: work that runs beside its turns in sessions
+//! of its own ([`Live::adopt`]). They are kept apart from the slot, which
+//! every turn renews, and end with the [`Child`] their worker holds. They
+//! are added and stopped under the same key lock, so a stop reaches every
+//! child it can see and none that comes after it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -50,6 +56,8 @@ pub const DEFAULT_FOLLOWUP_GRACE_SECONDS: f64 = 3.0;
 /// How far before the turn's start a send time may lie and still count as
 /// a follow-up: Telegram reports whole seconds.
 const GRACE_CLOCK_SKEW_SECONDS: f64 = 1.0;
+/// Most children one chat may own at a time. Each is an agent of its own.
+pub const CHILD_CAPACITY: usize = 8;
 /// The one platform with a follow-up grace window.
 const GRACE_PLATFORM: &str = "telegram";
 
@@ -271,7 +279,9 @@ pub enum Stop {
     Duplicate,
     /// Nothing was running.
     Idle,
-    /// The turn was cancelled.
+    /// No turn was running; this many children were cancelled.
+    Children(usize),
+    /// The turn was cancelled, and with it every child of the chat.
     Stopped {
         /// The cancelled generation.
         generation: u64,
@@ -297,6 +307,88 @@ pub struct View {
     pub phase: Phase,
     /// Approval requests the turn is waiting on.
     pub approvals: Vec<String>,
+}
+
+/// A child to be owned by a chat.
+#[derive(Clone)]
+pub struct NewChild {
+    /// The child's own, fresh session.
+    pub sid: String,
+    /// What it was asked, for lists.
+    pub label: String,
+    /// The generation of the parent it was asked under; zero when idle.
+    pub generation: u64,
+    /// When it was asked for, UTC seconds.
+    pub started: f64,
+}
+
+/// What a child was asked is message text, which no log shows.
+impl std::fmt::Debug for NewChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewChild")
+            .field("sid", &self.sid)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The result of [`Live::adopt`].
+#[derive(Debug)]
+pub enum Adopted {
+    /// The chat owns the child for as long as this exists.
+    Owned(Child),
+    /// The chat already owns [`CHILD_CAPACITY`] children.
+    Full,
+    /// The turn it was asked under has been stopped.
+    Stopped,
+}
+
+/// The hold a worker has on its child. Dropping it ends the child and
+/// frees its place, whatever state the worker was in.
+#[must_use = "dropping the child cancels it"]
+#[derive(Debug)]
+pub struct Child {
+    /// The child's session.
+    pub sid: String,
+    /// The generation of the parent it was asked under; zero when idle.
+    pub generation: u64,
+    /// Fires when the chat is stopped.
+    pub cancel: CancellationToken,
+    k: String,
+    children: Children,
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut children = owned(&self.children);
+        if let Some(own) = children.get_mut(&self.k) {
+            own.retain(|(child, _)| child.sid != self.sid);
+            if own.is_empty() {
+                children.remove(&self.k);
+            }
+        }
+    }
+}
+
+/// Every live child with its token, by the K that owns it.
+type Children = Arc<Mutex<HashMap<String, Vec<(NewChild, CancellationToken)>>>>;
+
+/// The children. Every edit is complete before the lock is released, so a
+/// poisoned lock is recovered.
+fn owned(
+    children: &Children,
+) -> MutexGuard<'_, HashMap<String, Vec<(NewChild, CancellationToken)>>> {
+    children.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Cancel K's children and count those that were not cancelled before.
+fn cancel_children(children: &Children, k: &str) -> usize {
+    let children = owned(children);
+    let live = children.get(k).into_iter().flatten();
+    live.filter(|(_, cancel)| !cancel.is_cancelled())
+        .map(|(_, cancel)| cancel.cancel())
+        .count()
 }
 
 /// Marks a turn as protected while any [`Protection`] is held. It needs no
@@ -599,6 +691,7 @@ pub struct Live {
     grace: f64,
     generations: Arc<AtomicU64>,
     slots: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Slot>>>>,
+    children: Children,
 }
 
 impl Live {
@@ -608,6 +701,7 @@ impl Live {
             grace,
             generations: Arc::default(),
             slots: Mutex::default(),
+            children: Children::default(),
         }
     }
 
@@ -778,7 +872,8 @@ impl Live {
     ///
     /// A stop cancels the turn in every phase, also a protected one, and
     /// from then on nothing can be steered into it. What was steered but
-    /// not read is cancelled with it. Waiting rows are left alone.
+    /// not read is cancelled with it. The chat's children are cancelled
+    /// too, also when no turn is running. Waiting rows are left alone.
     pub async fn stop(
         &self,
         mailbox: &Mailbox,
@@ -788,13 +883,18 @@ impl Live {
     ) -> Result<Stop, String> {
         let seconds = whole_seconds(now)?;
         let (key, id) = (k.to_owned(), id.to_owned());
+        let children = Arc::clone(&self.children);
         self.locked(k, mailbox, move |slot, mailbox| {
             slot.idle(mailbox)?;
             if !mailbox.claim_control(&key, &id, seconds)? {
                 return Ok(Stop::Duplicate);
             }
+            let cancelled = cancel_children(&children, &key);
             let Some(phase) = slot.current_phase() else {
-                return Ok(Stop::Idle);
+                return Ok(match cancelled {
+                    0 => Stop::Idle,
+                    cancelled => Stop::Children(cancelled),
+                });
             };
             slot.stopped = true;
             slot.cancel.cancel();
@@ -805,6 +905,57 @@ impl Live {
             })
         })
         .await
+    }
+
+    /// Make `child` a child of K, so that a stop of K reaches it. Adopt it
+    /// before it does anything.
+    pub async fn adopt(
+        &self,
+        mailbox: &Mailbox,
+        k: &str,
+        child: NewChild,
+    ) -> Result<Adopted, String> {
+        let (key, children) = (k.to_owned(), Arc::clone(&self.children));
+        self.locked(k, mailbox, move |slot, _| {
+            if slot.stopped && slot.generation == child.generation {
+                return Ok(Adopted::Stopped);
+            }
+            let mut all = owned(&children);
+            let own = all.entry(key.clone()).or_default();
+            if own.len() >= CHILD_CAPACITY {
+                return Ok(Adopted::Full);
+            }
+            let cancel = CancellationToken::new();
+            own.push((child.clone(), cancel.clone()));
+            drop(all);
+            Ok(Adopted::Owned(Child {
+                sid: child.sid,
+                generation: child.generation,
+                cancel,
+                k: key,
+                children,
+            }))
+        })
+        .await
+    }
+
+    /// The children K owns, oldest first.
+    pub fn children(&self, k: &str) -> Vec<NewChild> {
+        let children = owned(&self.children);
+        let own = children.get(k).into_iter().flatten();
+        own.map(|(child, _)| child.clone()).collect()
+    }
+
+    /// Whether K is in work that rewrites its transcript, or may be: it is
+    /// reserved without a turn, as a compression command does, or its turn
+    /// is protected. What is stored may then be about to be replaced.
+    pub async fn guarded(&self, k: &str) -> bool {
+        let Some(slot) = self.existing(k) else {
+            return false;
+        };
+        let slot = slot.lock_owned().await;
+        let reserved = slot.phase == Some(Phase::Starting) && slot.row.is_none();
+        slot.busy() && (slot.shield.held() || reserved)
     }
 
     /// Remember approval request `request` on the turn that asked. `false`
@@ -1560,6 +1711,117 @@ mod tests {
             panic!("the next message runs");
         };
         assert!(!next.cancel.is_cancelled(), "a stop covers one generation");
+    }
+
+    fn child(sid: &str, generation: u64) -> NewChild {
+        NewChild {
+            sid: sid.to_owned(),
+            label: "work".to_owned(),
+            generation,
+            started: T,
+        }
+    }
+
+    impl Rig {
+        async fn adopt(&self, chat: &str, child: NewChild) -> Adopted {
+            let adopted = self.live.adopt(&self.mailbox, &key(chat), child).await;
+            adopted.unwrap()
+        }
+
+        async fn child(&self, chat: &str, sid: &str) -> Child {
+            match self.adopt(chat, child(sid, 0)).await {
+                Adopted::Owned(child) => child,
+                other => panic!("expected a child, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_stop_cancels_the_chats_children_once() {
+        let rig = rig();
+        let (first, second) = (rig.child("A", "c1").await, rig.child("A", "c2").await);
+        let sibling = rig.child("B", "c3").await;
+        drop(first);
+        let left = rig.live.children(&key("A"));
+        assert_eq!(left.iter().map(|c| &*c.sid).collect::<Vec<_>>(), ["c2"]);
+
+        let stop = async |chat: &str, event: &str| {
+            let stop = rig.live.stop(&rig.mailbox, &key(chat), &id(event), T).await;
+            stop.unwrap()
+        };
+        assert_eq!(stop("A", "stop").await, Stop::Children(1));
+        assert!(second.cancel.is_cancelled());
+        // It is being wound down already, and what comes later is not hit
+        // by a stop that is delivered again.
+        assert_eq!(stop("A", "stop again").await, Stop::Idle);
+        let later = rig.child("A", "c4").await;
+        assert_eq!(stop("A", "stop").await, Stop::Duplicate);
+        assert!(!later.cancel.is_cancelled() && !sibling.cancel.is_cancelled());
+
+        drop((second, later));
+        assert!(rig.live.children(&key("A")).is_empty());
+        assert_eq!(owned(&rig.live.children).len(), 1, "no empty list is kept");
+    }
+
+    #[tokio::test]
+    async fn busy_children_outlive_turns_but_not_their_stop() {
+        let rig = rig();
+        let reserve = async || {
+            let lease = rig.live.reserve(&rig.mailbox, &key("A"), T).await;
+            lease.unwrap().expect("an idle chat")
+        };
+        let lease = reserve().await;
+        let generation = rig.live.view(&key("A")).await.unwrap().generation;
+        let Adopted::Owned(running) = rig.adopt("A", child("c1", generation)).await else {
+            panic!("expected a child");
+        };
+        drop(lease);
+        let lease = reserve().await;
+        assert!(
+            !running.cancel.is_cancelled(),
+            "the next turn renews the slot"
+        );
+
+        let generation = rig.live.view(&key("A")).await.unwrap().generation;
+        let stop = rig.live.stop(&rig.mailbox, &key("A"), &id("stop"), T).await;
+        assert!(matches!(stop, Ok(Stop::Stopped { .. })), "{stop:?}");
+        assert!(running.cancel.is_cancelled());
+        // Asked for before the stop, but slower than it.
+        let late = rig.adopt("A", child("c2", generation)).await;
+        assert!(matches!(late, Adopted::Stopped), "{late:?}");
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn busy_children_are_limited_per_chat() {
+        let rig = rig();
+        let mut own = Vec::new();
+        for n in 0..CHILD_CAPACITY {
+            own.push(rig.child("A", &n.to_string()).await);
+        }
+        let more = rig.adopt("A", child("more", 0)).await;
+        assert!(matches!(more, Adopted::Full), "{more:?}");
+        let _other = rig.child("B", "other").await;
+        own.pop();
+        let _more = rig.child("A", "more").await;
+    }
+
+    #[tokio::test]
+    async fn busy_guarded_while_the_transcript_may_change() {
+        let rig = rig();
+        let k = key("A");
+        assert!(!rig.live.guarded(&k).await);
+        let lease = rig.live.reserve(&rig.mailbox, &k, T).await.unwrap();
+        assert!(rig.live.guarded(&k).await, "reserved without a turn");
+        drop(lease);
+        assert!(!rig.live.guarded(&k).await);
+
+        let (_lease, turn) = rig.started().await;
+        assert!(!rig.live.guarded(&k).await);
+        let protection = turn.shield.protect();
+        assert!(rig.live.guarded(&k).await);
+        drop(protection);
+        assert!(!rig.live.guarded(&k).await);
     }
 
     #[tokio::test]
