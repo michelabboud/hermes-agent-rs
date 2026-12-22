@@ -37,6 +37,14 @@
 //! afterwards, so a button is refused until it is known and refused
 //! when it arrives on any other message.
 //!
+//! The same [`Requests`] also remembers which slash command a user was
+//! asked to confirm before it discards something ([`Requests::ask_slash`]).
+//! That is a separate kind with a separate list: it has no waiting call
+//! and no fingerprint, [`Requests::resolve`] and [`Requests::press`] never
+//! see it, and answering one never answers the other. A user's lasting
+//! "do not ask me again" for a command is kept under its own scope, which
+//! no tool approval reads or writes ([`remember_slash`]).
+//!
 //! The prompt shows the tool name, the action with secrets redacted, the
 //! classifier's reason and the reply choices. An action that cannot be
 //! shown in full and as it is (unknown tool, invisible or control
@@ -57,10 +65,17 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
+use crate::commands;
 use crate::delivery::Outbox;
 
 /// Grant scope of `/approve always`; a session grant uses the session id.
 pub const ALWAYS_SCOPE: &str = "always";
+/// Scope of a remembered slash confirmation. It is neither
+/// [`ALWAYS_SCOPE`] nor a session id, so no tool call is ever covered by it.
+const SLASH_SCOPE: &str = "slash_confirm";
+/// How long a slash command waits for its confirmation, in seconds (the
+/// default of `approvals.timeout`).
+pub const SLASH_CONFIRM_SECONDS: i64 = 300;
 /// The reply choices every prompt ends with.
 pub const PROMPT_CHOICES: &str = "/approve · /approve session · /approve always · /deny [reason]";
 /// Longest action, in characters, a prompt shows. A longer one cannot
@@ -326,7 +341,46 @@ pub struct Pressed {
     pub acknowledged: Result<(), String>,
 }
 
-/// The pending approval requests of one profile, oldest first.
+/// A slash command waiting for its sender to confirm it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashConfirmation {
+    /// Where and by whom it was sent.
+    pub at: Snapshot,
+    /// The command, with its arguments.
+    pub command: commands::Command,
+    /// When it was sent, UTC seconds.
+    pub asked: i64,
+}
+
+impl SlashConfirmation {
+    /// Whether it waits for this actor on this K, whatever the session.
+    fn same_asker(&self, at: &Snapshot) -> bool {
+        ct_eq(&self.at.actor, &at.actor) & (self.at.k == at.k)
+    }
+
+    /// Whether an answer from `at` may still act on it.
+    fn fresh(&self, at: &Snapshot, now: i64) -> bool {
+        self.at.matches(at) && now.saturating_sub(self.asked) <= SLASH_CONFIRM_SECONDS
+    }
+}
+
+/// What [`Requests::take_slash`] found for an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slash {
+    /// Nothing of this kind is waiting for this user here.
+    Absent,
+    /// The user also has a tool approval waiting, and the answer does not
+    /// say which one it is for. Both still wait.
+    Ambiguous,
+    /// The session, the generation or the time has moved on. The
+    /// confirmation is gone and must not be acted on.
+    Stale(commands::Command),
+    /// Confirmed, and gone from the list: it can be acted on once.
+    Taken(SlashConfirmation),
+}
+
+/// The pending approval requests of one profile, oldest first, and the
+/// slash commands waiting for a confirmation.
 ///
 /// Ids are random ([`SessionId::fresh`]). The lock is never held across
 /// an await, and a binding is removed by id when its ask ends for any
@@ -336,6 +390,8 @@ pub struct Pressed {
 #[derive(Default)]
 pub struct Requests {
     bindings: Mutex<Vec<(String, Binding)>>,
+    /// At most one per route key and actor.
+    slash: Mutex<Vec<SlashConfirmation>>,
 }
 
 impl Requests {
@@ -344,7 +400,7 @@ impl Requests {
         Self::default()
     }
 
-    /// Number of pending requests.
+    /// Number of pending tool approvals.
     pub fn pending(&self) -> usize {
         self.lock().len()
     }
@@ -354,15 +410,80 @@ impl Requests {
         self.remove_route(k)
     }
 
-    /// Deny every pending request of K because its session was reset.
+    /// Deny every pending request of K because its session was reset, and
+    /// forget its slash confirmations, whoever was asked.
     pub fn reset(&self, k: &str) -> usize {
+        self.slash().retain(|waiting| waiting.at.k != k);
         self.remove_route(k)
     }
 
-    /// Deny every pending request (shutdown).
+    /// Deny every pending request and forget every slash confirmation
+    /// (shutdown).
     pub fn drain(&self) -> usize {
+        self.slash().clear();
         let drained = std::mem::take(&mut *self.lock());
         drained.len()
+    }
+
+    /// Remember that the user at `confirmation.at` was asked to confirm a
+    /// slash command. It replaces an earlier one of theirs on this K.
+    /// Those nobody answered in time are dropped here, which bounds the
+    /// list.
+    pub fn ask_slash(&self, confirmation: SlashConfirmation) {
+        let now = confirmation.asked;
+        let mut slash = self.slash();
+        slash.retain(|waiting| {
+            !waiting.same_asker(&confirmation.at)
+                && now.saturating_sub(waiting.asked) <= SLASH_CONFIRM_SECONDS
+        });
+        slash.push(confirmation);
+    }
+
+    /// Put back a confirmation whose command could not be carried out, so
+    /// the user can answer again. One they were asked since wins.
+    pub fn retry_slash(&self, confirmation: SlashConfirmation) {
+        let mut slash = self.slash();
+        if !slash
+            .iter()
+            .any(|waiting| waiting.same_asker(&confirmation.at))
+        {
+            slash.push(confirmation);
+        }
+    }
+
+    /// Take the slash confirmation the user at `at` is answering.
+    ///
+    /// Only a command `owned` by the caller is considered; another module's
+    /// is [`Slash::Absent`]. K, session, generation and actor must all equal
+    /// `at` and the answer must be in time. `shared` marks an answer that
+    /// could equally be for a tool approval, such as a plain `/approve`:
+    /// while one of those waits too it is [`Slash::Ambiguous`], or, when
+    /// this confirmation is stale anyway, left to the tool approval.
+    pub fn take_slash(
+        &self,
+        at: &Snapshot,
+        now: i64,
+        shared: bool,
+        owned: impl Fn(&commands::Command) -> bool,
+    ) -> Slash {
+        let mut slash = self.slash();
+        let Some(index) = slash
+            .iter()
+            .position(|waiting| waiting.same_asker(at) && owned(&waiting.command))
+        else {
+            return Slash::Absent;
+        };
+        let fresh = slash[index].fresh(at, now);
+        let contested = shared && self.lock().iter().any(|(_, b)| b.at.matches(at));
+        match (fresh, contested) {
+            (true, true) => Slash::Ambiguous,
+            (true, false) => Slash::Taken(slash.remove(index)),
+            (false, true) => {
+                slash.remove(index);
+                Slash::Absent
+            }
+            (false, false) => Slash::Stale(slash.remove(index).command),
+        }
     }
 
     /// Answer the requests `command` selects for the user at `at`.
@@ -592,6 +713,30 @@ impl Requests {
     fn lock(&self) -> MutexGuard<'_, Vec<(String, Binding)>> {
         self.bindings.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The slash confirmations; a poisoned lock is recovered as above.
+    /// Where both locks are held, this one is taken first.
+    fn slash(&self) -> MutexGuard<'_, Vec<SlashConfirmation>> {
+        self.slash.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The key a remembered confirmation of slash command `name` is stored
+/// under. A tool call's material starts with a length, this one does not,
+/// so the two kinds cannot share a digest.
+fn slash_fingerprint(name: &str) -> String {
+    sha256_hex(&format!("slash_confirm:{name}"))
+}
+
+/// Remember that `actor` runs slash command `name` in K without being
+/// asked. It covers no other actor, chat or command.
+pub fn remember_slash(mailbox: &Mailbox, k: &str, actor: &str, name: &str) -> StoreResult<()> {
+    mailbox.grant(k, actor, &slash_fingerprint(name), SLASH_SCOPE)
+}
+
+/// Whether [`remember_slash`] recorded exactly this K, actor and command.
+pub fn slash_remembered(mailbox: &Mailbox, k: &str, actor: &str, name: &str) -> StoreResult<bool> {
+    mailbox.granted(k, actor, &slash_fingerprint(name), SLASH_SCOPE)
 }
 
 /// Persist one grant per accepted call; `false` when any failed (each
@@ -793,6 +938,11 @@ impl ChatGate for PromptGate {
 pub fn fingerprint(call: &ToolCall) -> String {
     let mut material = format!("{}:{}\n", call.name.len(), call.name);
     canonical(&call.arguments, &mut material);
+    sha256_hex(&material)
+}
+
+/// Lowercase hex SHA-256 of `material`.
+fn sha256_hex(material: &str) -> String {
     Sha256::digest(material.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -1264,6 +1414,117 @@ mod tests {
             assert!(!granted(&rig, &u1, call, &sid));
             assert!(!granted(&rig, &u2, call, ALWAYS_SCOPE));
         }
+    }
+
+    fn confirmation(at: &Snapshot, asked: i64) -> SlashConfirmation {
+        SlashConfirmation {
+            at: at.clone(),
+            command: commands::parse("/new name").unwrap(),
+            asked,
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_and_slash_confirmation_are_separate() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).unwrap().to_string();
+        let u1 = at(&k, &sid, 1, "u1");
+        let call = terminal("rm -rf build");
+        rig.requests.ask_slash(confirmation(&u1, 10));
+
+        // A tool answer does not see the slash confirmation.
+        assert_eq!(say(&rig, &u1, "/approve always").await.count, 0);
+        assert_eq!(rig.requests.pending(), 0, "it is not a tool approval");
+
+        // With both waiting, a shared answer resolves neither; one that
+        // can only mean the slash command leaves the tool call waiting.
+        let asked = ask(&gate(&rig, "7", &u1), call.clone());
+        pending(&rig, 1).await;
+        let take = |shared| rig.requests.take_slash(&u1, 10, shared, |_| true);
+        assert_eq!(take(true), Slash::Ambiguous);
+        assert_eq!(take(false), Slash::Taken(confirmation(&u1, 10)));
+        assert_eq!(take(false), Slash::Absent, "it is taken once");
+        assert_eq!(rig.requests.pending(), 1);
+
+        // A stale slash confirmation does not stand in the tool's way.
+        rig.requests
+            .ask_slash(confirmation(&at(&k, &sid, 0, "u1"), 10));
+        assert_eq!(take(true), Slash::Absent);
+        assert_eq!(take(true), Slash::Absent);
+        assert_eq!(say(&rig, &u1, "/approve").await.count, 1);
+        assert!(outcome(asked).await);
+
+        // What is remembered for the command covers no tool call, and a
+        // tool grant covers no command.
+        remember_slash(&rig.mailbox, &k, "u1", "new").unwrap();
+        for scope in [ALWAYS_SCOPE, sid.as_str(), SLASH_SCOPE] {
+            assert!(!granted(&rig, &u1, &call, scope), "{scope}");
+        }
+        let remembered = |k: &str, actor: &str, name: &str| {
+            slash_remembered(&rig.mailbox, k, actor, name).unwrap()
+        };
+        assert!(remembered(&k, "u1", "new"));
+        assert!(!remembered(&k, "u2", "new"));
+        assert!(!remembered(&k, "u1", "undo"));
+        assert!(!remembered(&key("8"), "u1", "new"));
+    }
+
+    #[test]
+    fn approval_slash_confirmation_is_bound() {
+        let requests = Requests::new();
+        let (k, other) = (key("7"), key("8"));
+        let asked = at(&k, "s1", 4, "u1");
+        let take = |at: &Snapshot, now| requests.take_slash(at, now, true, |c| c.name == "new");
+        let last = 10 + SLASH_CONFIRM_SECONDS;
+
+        // Someone else, somewhere else, or another module's command: it
+        // keeps waiting.
+        requests.ask_slash(confirmation(&asked, 10));
+        assert_eq!(take(&at(&k, "s1", 4, "u2"), 10), Slash::Absent);
+        assert_eq!(take(&at(&other, "s1", 4, "u1"), 10), Slash::Absent);
+        assert_eq!(
+            requests.take_slash(&asked, 10, true, |c| c.name == "undo"),
+            Slash::Absent
+        );
+        assert_eq!(take(&asked, last), Slash::Taken(confirmation(&asked, 10)));
+
+        // Another session or generation, or too late: gone, and not acted on.
+        for (answer, now) in [
+            (at(&k, "s2", 4, "u1"), 10),
+            (at(&k, "s1", 5, "u1"), 10),
+            (asked.clone(), last + 1),
+        ] {
+            requests.ask_slash(confirmation(&asked, 10));
+            let command = confirmation(&asked, 10).command;
+            assert_eq!(take(&answer, now), Slash::Stale(command));
+            assert_eq!(take(&asked, 10), Slash::Absent);
+        }
+
+        // One per actor and chat; a newer question survives a put-back.
+        requests.ask_slash(confirmation(&asked, 10));
+        requests.ask_slash(confirmation(&asked, 20));
+        requests.retry_slash(confirmation(&asked, 10));
+        assert_eq!(take(&asked, 20), Slash::Taken(confirmation(&asked, 20)));
+        requests.retry_slash(confirmation(&asked, 10));
+        // A reset forgets this chat's, whoever was asked, and no other's.
+        let elsewhere = at(&other, "s9", 1, "u1");
+        requests.ask_slash(confirmation(&at(&k, "s1", 4, "u2"), 20));
+        requests.ask_slash(confirmation(&elsewhere, 20));
+        requests.reset(&k);
+        assert_eq!(take(&asked, 20), Slash::Absent);
+        assert_eq!(take(&at(&k, "s1", 4, "u2"), 20), Slash::Absent);
+        assert_eq!(
+            take(&elsewhere, 20),
+            Slash::Taken(confirmation(&elsewhere, 20))
+        );
+        requests.ask_slash(confirmation(&asked, 20));
+        requests.drain();
+        assert_eq!(take(&asked, 20), Slash::Absent);
+        // Unanswered ones do not pile up.
+        requests.ask_slash(confirmation(&asked, 20));
+        requests.ask_slash(confirmation(&elsewhere, 20 + SLASH_CONFIRM_SECONDS + 1));
+        assert_eq!(requests.slash().len(), 1);
     }
 
     #[tokio::test]

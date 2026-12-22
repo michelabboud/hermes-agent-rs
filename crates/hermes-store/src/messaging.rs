@@ -6,9 +6,9 @@
 //! `grants`); this module carries the inbox and route verbs, the
 //! steering verbs (`mark_steering`, `defer`), the once-only control
 //! claim (`claim_control`), the delivery-claim verbs (`reserve`, `settle`, `send_state`), startup
-//! `recover`, the route-scoped model and settings, the per-platform
-//! homes, the compare-and-set `adopt`, and the exact-call approval
-//! grants (`grant`, `granted`), keyed by a call fingerprint, never the
+//! `recover`, the route-scoped model, settings and queued title, the
+//! per-platform homes, the compare-and-set `adopt` and `rotate`, and the
+//! exact-call approval grants (`grant`, `granted`), keyed by a call fingerprint, never the
 //! call's arguments.
 //!
 //! Every verb opens one short connection, runs one `BEGIN IMMEDIATE`
@@ -104,6 +104,9 @@ const FINGERPRINT_HEX_LEN: usize = 64;
 
 /// Settings a route carries after creation or reset.
 const DEFAULT_SETTINGS: &str = "{}";
+
+/// Settings key of a title waiting for its session's first row.
+const PENDING_TITLE_KEY: &str = "pending_title";
 
 /// SQLite sidecars that must never be symlinks.
 const DB_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -360,11 +363,12 @@ impl Mailbox {
 
     /// The session id K routes to, created on first use.
     ///
-    /// `reset` rotates K to a fresh session, clears its model and
-    /// settings, and keeps the previous id in `history`. A reset on a
-    /// route created by this same call returns the new id without
-    /// rotating twice. Transcripts are never touched: `state.db` is not
-    /// opened here.
+    /// `reset` rotates K to a fresh session, clears its model, its settings
+    /// and the grants given for the previous session, and keeps the
+    /// previous id in `history`. A reset on a route created by this same
+    /// call returns the new id without rotating twice. Transcripts are
+    /// never touched: `state.db` is not opened here. A caller acting for
+    /// someone who saw a particular session uses [`Mailbox::rotate`].
     pub fn route(&self, key: &str, reset: bool) -> StoreResult<SessionId> {
         validate_composite("key", key, KEY_ARITY)?;
         self.write(|tx| {
@@ -383,21 +387,76 @@ impl Mailbox {
             if !reset || inserted {
                 return Ok(SessionId::new(current));
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO history(k, sid) VALUES (?1, ?2)",
-                params![key, current],
-            )?;
-            let next = SessionId::fresh();
-            let rotated = tx.execute(
-                "UPDATE routes SET sid = ?1, model = NULL, settings = ?2 WHERE k = ?3",
-                params![next.as_str(), DEFAULT_SETTINGS, key],
-            )?;
-            if rotated != 1 {
-                return Err(backend(format!(
-                    "route {key} vanished during reset ({rotated} rows updated)"
-                )));
+            rotate_route(tx, key, &current, DEFAULT_SETTINGS)
+        })
+    }
+
+    /// Reset route `key` as [`Mailbox::route`] does, but only while its
+    /// session is still `from`.
+    ///
+    /// `None`, with nothing changed, when K has moved to another session or
+    /// has no route. The check and the rotation are one transaction, so of
+    /// any number of concurrent resets of the same session exactly one
+    /// wins. `title` is queued for the new session, see
+    /// [`Mailbox::pending_title`].
+    pub fn rotate(
+        &self,
+        key: &str,
+        from: &str,
+        title: Option<&str>,
+    ) -> StoreResult<Option<SessionId>> {
+        validate_composite("key", key, KEY_ARITY)?;
+        validate_token("session id", from, MAX_TOKEN_BYTES)?;
+        let settings = match title {
+            Some(title) => {
+                validate_token("session title", title, MAX_TOKEN_BYTES)?;
+                serde_json::json!({ PENDING_TITLE_KEY: title }).to_string()
             }
-            Ok(next)
+            None => DEFAULT_SETTINGS.to_owned(),
+        };
+        self.write(|tx| {
+            let current: Option<String> = tx
+                .query_row("SELECT sid FROM routes WHERE k = ?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if current.as_deref() != Some(from) {
+                return Ok(None);
+            }
+            rotate_route(tx, key, from, &settings).map(Some)
+        })
+    }
+
+    /// The title queued by [`Mailbox::rotate`] for session `sid` of K.
+    ///
+    /// A session has no row to carry a title until its first turn creates
+    /// one. The turn's owner applies this title after that and then calls
+    /// [`Mailbox::clear_pending_title`]. `None` when nothing is queued or K
+    /// has moved to another session.
+    pub fn pending_title(&self, key: &str, sid: &str) -> StoreResult<Option<String>> {
+        validate_composite("key", key, KEY_ARITY)?;
+        self.write(|tx| {
+            let settings = session_settings(tx, key, sid)?;
+            Ok(settings
+                .and_then(|settings| Some(settings.get(PENDING_TITLE_KEY)?.as_str()?.to_owned())))
+        })
+    }
+
+    /// Forget the title queued for session `sid` of K. The other settings
+    /// are kept, and a route that moved to another session is left alone.
+    pub fn clear_pending_title(&self, key: &str, sid: &str) -> StoreResult<()> {
+        validate_composite("key", key, KEY_ARITY)?;
+        self.write(|tx| {
+            let Some(mut settings) = session_settings(tx, key, sid)? else {
+                return Ok(());
+            };
+            if settings.remove(PENDING_TITLE_KEY).is_some() {
+                tx.execute(
+                    "UPDATE routes SET settings = ?1 WHERE k = ?2 AND sid = ?3",
+                    params![serde_json::Value::Object(settings).to_string(), key, sid],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -671,6 +730,56 @@ impl Mailbox {
         tx.commit().map_err(|err| busy_or(err, started))?;
         Ok(out)
     }
+}
+
+/// Move route `key` from session `current` to a fresh one with `settings`
+/// and no model, keep `current` in the route's history and drop the grants
+/// that were given for it alone.
+fn rotate_route(
+    tx: &Transaction<'_>,
+    key: &str,
+    current: &str,
+    settings: &str,
+) -> StoreResult<SessionId> {
+    tx.execute(
+        "INSERT OR IGNORE INTO history(k, sid) VALUES (?1, ?2)",
+        params![key, current],
+    )?;
+    tx.execute(
+        "DELETE FROM grants WHERE k = ?1 AND scope = ?2",
+        params![key, current],
+    )?;
+    let next = SessionId::fresh();
+    let rotated = tx.execute(
+        "UPDATE routes SET sid = ?1, model = NULL, settings = ?2 WHERE k = ?3",
+        params![next.as_str(), settings, key],
+    )?;
+    if rotated != 1 {
+        return Err(backend(format!(
+            "route {key} vanished during reset ({rotated} rows updated)"
+        )));
+    }
+    Ok(next)
+}
+
+/// The settings of route `key` while its session is `sid`.
+fn session_settings(
+    tx: &Transaction<'_>,
+    key: &str,
+    sid: &str,
+) -> StoreResult<Option<serde_json::Map<String, serde_json::Value>>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT settings FROM routes WHERE k = ?1 AND sid = ?2",
+            params![key, sid],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|raw| {
+        serde_json::from_str(&raw)
+            .map_err(|err| backend(format!("the settings of route {key} are unreadable: {err}")))
+    })
+    .transpose()
 }
 
 fn invalid(message: String) -> StoreError {
@@ -1226,6 +1335,135 @@ mod tests {
         // Never touches state.db.
         assert!(!home_a.path().join("state.db").exists());
         assert!(!home_b.path().join("state.db").exists());
+    }
+
+    fn history(mailbox: &Mailbox, key: &str) -> Vec<String> {
+        inspect(mailbox.path())
+            .prepare("SELECT sid FROM history WHERE k = ?1 ORDER BY rowid")
+            .unwrap()
+            .query_map([key], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn rotate_only_from_the_expected_session() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let (a, b) = (k("42"), k("7"));
+        let fp = "a".repeat(64);
+        let old = mailbox.route(&a, false).unwrap();
+        let other = mailbox.route(&b, false).unwrap();
+        mailbox.set_model(&a, Some("openai/gpt-4o")).unwrap();
+        mailbox.grant(&a, "u1", &fp, old.as_str()).unwrap();
+        mailbox.grant(&a, "u1", &fp, "always").unwrap();
+        mailbox.grant(&b, "u1", &fp, other.as_str()).unwrap();
+
+        // Another session, an unknown route and bad input change nothing.
+        assert_eq!(mailbox.rotate(&a, "someone-else", None).unwrap(), None);
+        assert_eq!(
+            mailbox.rotate(&k("none"), old.as_str(), None).unwrap(),
+            None
+        );
+        assert!(mailbox.rotate(&a, "", None).is_err());
+        assert!(mailbox.rotate(&a, old.as_str(), Some(" ")).is_err());
+        assert_eq!(mailbox.route(&a, false).unwrap(), old);
+        assert_eq!(mailbox.model(&a).unwrap().as_deref(), Some("openai/gpt-4o"));
+        assert!(mailbox.granted(&a, "u1", &fp, old.as_str()).unwrap());
+        assert!(history(&mailbox, &a).is_empty());
+
+        let new = mailbox.rotate(&a, old.as_str(), None).unwrap().unwrap();
+        assert_ne!(new, old);
+        assert_eq!(mailbox.route(&a, false).unwrap(), new);
+        assert_eq!(mailbox.model(&a).unwrap(), None);
+        assert_eq!(mailbox.settings(&a).unwrap(), "{}");
+        assert_eq!(history(&mailbox, &a), [old.as_str()]);
+        // Only the grants of the session that ended are gone.
+        assert!(!mailbox.granted(&a, "u1", &fp, old.as_str()).unwrap());
+        assert!(mailbox.granted(&a, "u1", &fp, "always").unwrap());
+        assert!(mailbox.granted(&b, "u1", &fp, other.as_str()).unwrap());
+
+        // The same answer arriving twice rotates once.
+        assert_eq!(mailbox.rotate(&a, old.as_str(), None).unwrap(), None);
+        assert_eq!(mailbox.route(&a, false).unwrap(), new);
+
+        // An unconditional reset ends session grants as well.
+        mailbox.grant(&a, "u1", &fp, new.as_str()).unwrap();
+        mailbox.route(&a, true).unwrap();
+        assert!(!mailbox.granted(&a, "u1", &fp, new.as_str()).unwrap());
+    }
+
+    #[test]
+    fn rotate_has_one_winner() {
+        const RACERS: usize = 8;
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let old = mailbox.route(&key, false).unwrap();
+        let barrier = Barrier::new(RACERS);
+        let won: Vec<SessionId> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        mailbox.rotate(&key, old.as_str(), None).unwrap()
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .filter_map(|racer| racer.join().unwrap())
+                .collect()
+        });
+        assert_eq!(won, [mailbox.route(&key, false).unwrap()]);
+    }
+
+    #[test]
+    fn rotate_reports_a_busy_store_and_changes_nothing() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let old = mailbox.route(&key, false).unwrap();
+        let blocker = Connection::open(mailbox.path()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(matches!(
+            mailbox.rotate(&key, old.as_str(), None),
+            Err(StoreError::WriteBusy { .. })
+        ));
+        blocker.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(mailbox.route(&key, false).unwrap(), old);
+    }
+
+    #[test]
+    fn rotate_queues_a_title_for_the_new_session() {
+        let home = TempDir::new().unwrap();
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let key = k("42");
+        let old = mailbox.route(&key, false).unwrap();
+        assert_eq!(mailbox.pending_title(&key, old.as_str()).unwrap(), None);
+        let title = "Trip \"Rome\"";
+        let new = mailbox.rotate(&key, old.as_str(), Some(title)).unwrap();
+        let new = new.unwrap();
+
+        // It survives a restart and belongs to the new session alone.
+        let mailbox = Mailbox::open(home.path()).unwrap();
+        let queued = |sid: &SessionId| mailbox.pending_title(&key, sid.as_str()).unwrap();
+        assert_eq!(queued(&new).as_deref(), Some(title));
+        assert_eq!(queued(&old), None);
+        mailbox.clear_pending_title(&key, old.as_str()).unwrap();
+        assert_eq!(queued(&new).as_deref(), Some(title));
+
+        // Clearing keeps the other settings, and may be repeated.
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&mailbox.settings(&key).unwrap()).unwrap();
+        settings["footer"] = true.into();
+        mailbox.set_settings(&key, &settings.to_string()).unwrap();
+        for _ in 0..2 {
+            mailbox.clear_pending_title(&key, new.as_str()).unwrap();
+            assert_eq!(queued(&new), None);
+            assert_eq!(mailbox.settings(&key).unwrap(), r#"{"footer":true}"#);
+        }
     }
 
     fn o(n: &str) -> String {
