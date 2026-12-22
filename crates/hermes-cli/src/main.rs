@@ -60,6 +60,7 @@ mod cli_tails_a;
 mod cli_tails_b;
 #[allow(dead_code)]
 mod cli_tails_c;
+mod gateway_setup;
 #[allow(dead_code)]
 mod gateway_status;
 #[allow(dead_code)]
@@ -4024,8 +4025,8 @@ enum GatewayCommand {
         #[arg(long)]
         deep: bool,
     },
-    /// Configure messaging platforms (not available in this build)
-    Setup,
+    /// Configure a chat bot for this profile (asks for each setting)
+    Setup(gateway_setup::SetupArgs),
     /// Local proxy (not available in this build)
     Proxy,
 }
@@ -4056,10 +4057,6 @@ fn gateway_refusal_reason(verb: &GatewayCommand) -> Option<(&'static str, &'stat
         GatewayCommand::Ensure => (
             "ensure",
             "the machine-readable ensure contract is not wired in this build (use `gateway status`)",
-        ),
-        GatewayCommand::Setup => (
-            "setup",
-            "messaging-platform setup is not wired in this build",
         ),
         GatewayCommand::Proxy => (
             "proxy",
@@ -14475,6 +14472,7 @@ async fn run_gateway_cmd(profile: &str, args: GatewayArgs) -> ExitCode {
                         }
                     }
                 }
+                GatewayCommand::Setup(args) => gateway_setup::run(profile, paths, args).await,
                 _ => unreachable!("refusal verbs handled above; run handled above"),
             }
         }
@@ -21960,7 +21958,9 @@ async fn main() -> ExitCode {
     // 3. Clap parse. clap exits the process itself on --help/errors.
     let mut cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
-        Err(e) => match pairing::usage_error(scan_arg_roles(raw).head.as_deref(), &e) {
+        Err(e) => match pairing::usage_error(scan_arg_roles(raw).head.as_deref(), &e)
+            .or_else(|| gateway_setup::usage_error(raw, &e))
+        {
             Some(text) => {
                 eprintln!("{text}");
                 return ExitCode::from(pairing::USAGE_EXIT);
@@ -31771,7 +31771,6 @@ mod tests {
             GatewayCommand::Migrate,
             GatewayCommand::MigrateLegacy,
             GatewayCommand::Ensure,
-            GatewayCommand::Setup,
             GatewayCommand::Proxy,
         ] {
             let (name, reason) = gateway_refusal_reason(&verb).expect("refused verb");
@@ -31798,6 +31797,7 @@ mod tests {
             GatewayCommand::Uninstall,
             GatewayCommand::ServiceStatus { deep: false },
             GatewayCommand::ServiceStatus { deep: true },
+            GatewayCommand::Setup(gateway_setup::SetupArgs::default()),
         ] {
             assert!(gateway_refusal_reason(&verb).is_none(), "{verb:?}");
         }
