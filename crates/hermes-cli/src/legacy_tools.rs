@@ -111,7 +111,11 @@ pub struct ToolsetDef {
 /// Descriptions and tool lists are verbatim from `tools/toolsets.py`
 /// (`web` :93, `search` :94, `vision` :103, `image_gen` :105,
 /// `cronjob` :134, `terminal` :119, `file` :139-143,
-/// `debugging` :188, `safe` :189).
+/// `debugging` :188, `safe` :189, `discord`/`discord_admin`
+/// :184-185). The Discord entries exist for validation and
+/// explicit selection only: they are default-off (see
+/// [`DEFAULT_OFF_TOOLSETS`]) and no `--list-tools` probe
+/// registry in this binary registers their tools.
 pub const TOOLSET_DEFS: &[ToolsetDef] = &[
     ToolsetDef {
         name: "web",
@@ -167,7 +171,26 @@ pub const TOOLSET_DEFS: &[ToolsetDef] = &[
         tools: &[],
         includes: &["web", "vision", "image_gen"],
     },
+    ToolsetDef {
+        name: "discord",
+        description: "Discord read and participate tools (fetch messages, search members, create threads)",
+        tools: &["discord"],
+        includes: &[],
+    },
+    ToolsetDef {
+        name: "discord_admin",
+        description: "Discord server management (list channels/roles, pin messages, assign roles)",
+        tools: &["discord_admin"],
+        includes: &[],
+    },
 ];
+
+/// Toolsets excluded from implicit selection (Python
+/// `tools/toolsets.py::_DEFAULT_OFF_TOOLSETS` parity): they
+/// select nothing unless the enabled list names them
+/// explicitly. Descriptions above are verbatim from the Python
+/// `TOOLSETS` entries.
+pub const DEFAULT_OFF_TOOLSETS: &[&str] = &["discord", "discord_admin"];
 
 /// Legacy `*_tools` aliases (`tools/toolsets.py:603-613`,
 /// `_LEGACY_TOOLSET_MAP`), accepted by `_apply_toolset_selection` even
@@ -374,9 +397,14 @@ fn validate_filters(enabled: Option<&[String]>, disabled: Option<&[String]>) -> 
 /// Tool names selected by a filter pair, sorted — the Rust counterpart
 /// of `_select_tool_names` (`tools/toolsets.py:648-669`):
 /// - `enabled = Some(list)`: union of each toolset's resolved tools.
-///   `Some(vec![])` selects nothing.
-/// - `enabled = None`: every registered tool (Python: every toolset
-///   except session-platform-gated ones; no such gating exists here).
+///   `Some(vec![])` selects nothing. `all`/`*` expand like `None`
+///   (implicit: default-off toolsets stay out); naming a
+///   default-off toolset explicitly opts it back in.
+/// - `enabled = None`: every registered tool except the tools of
+///   [`DEFAULT_OFF_TOOLSETS`] (Python default-off parity:
+///   `discord`/`discord_admin` select only on explicit
+///   enablement). Python also gates session platforms here; no
+///   such gating exists in this port.
 /// - `disabled` is always subtracted last, so a tool in a disabled
 ///   toolset is stripped even when a composite re-enables it
 ///   (`tools/toolsets.py:663-668`). Python's bundle-non-core special
@@ -392,16 +420,37 @@ pub fn selected_tool_names(
     validate_filters(enabled, disabled)?;
     let specs = registry.list();
     let available: BTreeSet<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+    // Tools owned by a default-off toolset (resolved against the
+    // real registry, so the intersection stays exact): implicit
+    // selection (`None`, `all`, `*`) skips them; only an
+    // explicit toolset name opts them in.
+    let default_off: BTreeSet<String> = DEFAULT_OFF_TOOLSETS
+        .iter()
+        .filter_map(|name| resolve_toolset(name, &available))
+        .flatten()
+        .collect();
     let mut selected: BTreeSet<String> = BTreeSet::new();
     match enabled {
         Some(names) => {
             for name in names {
-                if let Some(resolved) = resolve_toolset(name, &available) {
+                if name == "all" || name == "*" {
+                    selected.extend(
+                        available
+                            .iter()
+                            .map(|tool| (*tool).to_owned())
+                            .filter(|tool| !default_off.contains(tool)),
+                    );
+                } else if let Some(resolved) = resolve_toolset(name, &available) {
                     selected.extend(resolved);
                 }
             }
         }
-        None => selected.extend(available.iter().map(|tool| (*tool).to_owned())),
+        None => selected.extend(
+            available
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .filter(|tool| !default_off.contains(tool)),
+        ),
     }
     if let Some(names) = disabled {
         for name in names {
@@ -978,6 +1027,65 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "⚠️  Unknown toolset: bogus");
+    }
+
+    #[test]
+    fn discord_toolsets_intersect_registered_actions() {
+        // T4: `discord` + `discord_admin` are known toolsets with
+        // the Python descriptions (`tools/toolsets.py:184-185`),
+        // but default-off (`_DEFAULT_OFF_TOOLSETS` parity): an
+        // absent enablement selects neither, even when the real
+        // registry carries both tools.
+        assert!(is_known_toolset("discord"));
+        assert!(is_known_toolset("discord_admin"));
+        assert_eq!(
+            toolset_def("discord").expect("discord def").description,
+            "Discord read and participate tools (fetch messages, search members, create threads)"
+        );
+        assert_eq!(
+            toolset_def("discord_admin")
+                .expect("discord_admin def")
+                .description,
+            "Discord server management (list channels/roles, pin messages, assign roles)"
+        );
+        let registry = HermesToolRegistry::new();
+        for name in ["discord", "discord_admin", "read_file"] {
+            registry
+                .register_with_handler(
+                    ToolSpec {
+                        name: name.to_owned(),
+                        description: format!("{name} stand-in"),
+                        parameters: serde_json::json!({"type": "object", "properties": {}}),
+                    },
+                    hermes_tools::handler_fn(|_| async { Ok(serde_json::Value::Null) }),
+                )
+                .expect("register stand-in");
+        }
+        // Default-off absent: neither Discord name is selected.
+        let selected = selected_tool_names(&registry, None, None).expect("no filters validate");
+        assert_eq!(selected, vec!["read_file".to_owned()]);
+        // Explicitly enabled: registered names resolve; the
+        // intersection with the real registry stays exact.
+        let selected = selected_tool_names(&registry, Some(&["discord".to_owned()]), None)
+            .expect("enabled=discord validates");
+        assert_eq!(selected, vec!["discord".to_owned()]);
+        let selected = selected_tool_names(&registry, Some(&["discord_admin".to_owned()]), None)
+            .expect("enabled=discord_admin validates");
+        assert_eq!(selected, vec!["discord_admin".to_owned()]);
+        let selected = selected_tool_names(
+            &registry,
+            Some(&["discord".to_owned(), "discord_admin".to_owned()]),
+            Some(&["discord".to_owned()]),
+        )
+        .expect("disabled subtracts last");
+        assert_eq!(selected, vec!["discord_admin".to_owned()]);
+        // Intersection: enabling a Discord toolset the registry
+        // does not carry selects nothing (no phantom tools).
+        let bare = HermesToolRegistry::new();
+        bare.register_file_read().unwrap();
+        let selected = selected_tool_names(&bare, Some(&["discord".to_owned()]), None)
+            .expect("enabled=discord validates");
+        assert!(selected.is_empty());
     }
 
     #[tokio::test]
