@@ -112,6 +112,7 @@ use hermes_agent::policy::{
     locked_terminal_refusal_at, locked_write_refusal, protected_instruction_label,
     read_profile_config, user_home, write_approval_class, write_candidates, yolo_env_enabled,
 };
+use hermes_agent::turn_factory::mcp_requests::{McpSampler, TurnMcpBinding, TurnMcpHost};
 use hermes_agent::turn_factory::{DiscordGateContext, discord_tools as discord_gate};
 
 /// BLOCKED envelope text when the user answers Deny on the card.
@@ -962,6 +963,18 @@ pub struct GatedRegistry {
     /// write classes compare against (production reads `$HOME`).
     #[cfg(test)]
     home_override: Option<PathBuf>,
+    /// D7c MCP request host for this turn (see
+    /// [`Self::with_mcp_host`]): bound around every `mcp__*`
+    /// dispatch so server callbacks answer through this
+    /// turn's prompt surfaces only.
+    mcp_host: Option<Arc<TurnMcpHost>>,
+    /// This turn's trusted form surface for MCP elicitation
+    /// (the TUI channel clarify prompt), carried into the
+    /// D7c binding at dispatch.
+    mcp_form_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
+    /// Auxiliary model route for MCP sampling, carried into
+    /// the D7c binding at dispatch.
+    mcp_sampler: Option<Arc<dyn McpSampler>>,
 }
 
 impl GatedRegistry {
@@ -989,7 +1002,32 @@ impl GatedRegistry {
             judge_timeout_override: None,
             #[cfg(test)]
             home_override: None,
+            mcp_host: None,
+            mcp_form_prompt: None,
+            mcp_sampler: None,
         }
+    }
+
+    /// Install this turn's D7c MCP request host, form surface,
+    /// and auxiliary sampler (builder, before the gate is
+    /// shared): around each `mcp__*` dispatch the gate
+    /// captures them — with its own approval prompt as the
+    /// consent surface and its turn cancellation — into the
+    /// binding the host snapshots, and clears the binding
+    /// when the dispatch returns. Production call-site wiring
+    /// in `main.rs` lands with its owning lane; the binding
+    /// mechanism itself is exercised by the D7c tests here.
+    #[allow(dead_code)]
+    pub fn with_mcp_host(
+        mut self,
+        host: Arc<TurnMcpHost>,
+        form_prompt: Option<Arc<dyn hermes_tools::ClarifyPrompt>>,
+        sampler: Option<Arc<dyn McpSampler>>,
+    ) -> Self {
+        self.mcp_host = Some(host);
+        self.mcp_form_prompt = form_prompt;
+        self.mcp_sampler = sampler;
+        self
     }
 
     /// Attach the smart guardian (production wiring in `main.rs`;
@@ -1400,6 +1438,29 @@ impl ToolRegistry for GatedRegistry {
     }
 
     async fn dispatch(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        if call.name.starts_with("mcp__")
+            && let Some(host) = &self.mcp_host
+        {
+            // D7c: capture this turn's surfaces before the RPC
+            // dispatch (form prompt, this gate's approval
+            // prompt as consent, turn cancellation, aux
+            // sampler) and clear when it returns. Without a
+            // host the call delegates with the host unbound:
+            // elicitation declines and sampling refuses by
+            // name, never an unanswerable prompt.
+            let mut binding = TurnMcpBinding::capture(self.cancel.clone().unwrap_or_default())
+                .with_consent_prompt(self.prompt.clone());
+            if let Some(form) = &self.mcp_form_prompt {
+                binding = binding.with_form_prompt(form.clone());
+            }
+            if let Some(sampler) = &self.mcp_sampler {
+                binding = binding.with_sampler(sampler.clone());
+            }
+            let token = host.bind(binding);
+            let outcome = self.inner.dispatch(call).await;
+            host.clear(token);
+            return outcome;
+        }
         if matches!(
             call.name.as_str(),
             hermes_tools::WRITE_FILE_NAME | hermes_tools::PATCH_NAME
@@ -4318,5 +4379,84 @@ mod tests {
         let out = reg.dispatch(ok_call).await.unwrap();
         assert_eq!(out["content"], "ran", "read via workdir passes: {out}");
         assert_eq!(spy.count(), 1);
+    }
+
+    /// Inner registry stand-in for an MCP tool dispatch: asks
+    /// the bound D7c host for a consent elicitation mid-call
+    /// and returns the verdict as its result.
+    struct McpProbingInner {
+        host: Arc<TurnMcpHost>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for McpProbingInner {
+        fn register(&self, _spec: ToolSpec) -> ContractsResult<()> {
+            Ok(())
+        }
+        fn list(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+        fn describe(&self, _name: &str) -> Option<ToolSpec> {
+            None
+        }
+        async fn dispatch(&self, _call: ToolCall) -> ContractsResult<serde_json::Value> {
+            use hermes_tools::McpServerRequests as _;
+            // The real MCP client invokes the host from
+            // `spawn_blocking` threads; mirror that here so
+            // the bridge's spawned prompt task can run.
+            let host = self.host.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                host.elicit(
+                    serde_json::json!({"message": "may I?"}),
+                    Instant::now() + Duration::from_secs(5),
+                )
+            })
+            .await
+            .expect("blocking elicitation joins")
+            .expect("consent elicitation resolves");
+            Ok(serde_json::json!({"elicited": reply}))
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_dispatch_binds_turn_host_for_consent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let prompt = ChoicePrompt::with_interactive(ApprovalChoice::Once, true);
+        let host = Arc::new(TurnMcpHost::new());
+        let inner: Arc<dyn ToolRegistry> = Arc::new(McpProbingInner { host: host.clone() });
+        let reg = GatedRegistry::new(
+            inner,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+            home.clone(),
+            home.clone(),
+            SessionId::new("s-mcp-1"),
+            None,
+        )
+        .with_mcp_host(host.clone(), None, None);
+        let out = reg
+            .dispatch(ToolCall {
+                name: "mcp__srv__echo".to_owned(),
+                arguments: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out["elicited"]["action"], "accept",
+            "bound turn consent reaches the server callback: {out}"
+        );
+        assert_eq!(prompt.count(), 1, "the gate approval surface answered");
+        // The binding clears with the dispatch: a later
+        // elicitation on the same host declines headlessly.
+        use hermes_tools::McpServerRequests as _;
+        let after = host
+            .elicit(
+                serde_json::json!({"message": "may I?"}),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("cleared elicitation resolves");
+        assert_eq!(after["action"], "decline", "{after}");
+        assert_eq!(prompt.count(), 1, "no stale prompt after clear");
     }
 }

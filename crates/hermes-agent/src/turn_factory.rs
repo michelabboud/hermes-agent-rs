@@ -42,6 +42,11 @@ mod mcp_connections;
 /// (protected-resource + authorization-server metadata, issuer
 /// binding, dynamic-registration request shape, PKCE config).
 mod mcp_oauth;
+/// Plan 08 D7c turn-bound MCP server-request hosts: the active
+/// turn's prompt surfaces, cancellation, and auxiliary model
+/// route captured before RPC dispatch and injected as the
+/// D7a/D7b [`hermes_tools::McpServerRequests`] host.
+pub mod mcp_requests;
 pub mod speech;
 pub use discord_tools::{
     DiscordGateContext, DiscordPlan, DiscordToolConfig, admit_and_register_chat_tools,
@@ -5015,6 +5020,118 @@ fn aux_vision_slot(config: Option<&serde_json::Value>) -> AuxVisionSlot {
     }
 }
 
+/// The upstream auxiliary MCP sampling slot fields
+/// (`auxiliary.mcp.provider` / `.base_url` / `.api_key` /
+/// `.model`), mirroring [`AuxVisionSlot`]: when any of them
+/// is set, sampling routes through the aux transport
+/// independent of the main chat route; otherwise it uses
+/// the main-route transport for the resolved model.
+struct AuxMcpSlot {
+    provider: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    model: Option<String>,
+}
+
+fn aux_mcp_slot(config: Option<&serde_json::Value>) -> AuxMcpSlot {
+    let mcp = config
+        .and_then(|c| c.get("auxiliary"))
+        .and_then(|a| a.get("mcp"));
+    let field = |key: &str| {
+        mcp.and_then(|v| v.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    AuxMcpSlot {
+        provider: field("provider"),
+        base_url: field("base_url"),
+        api_key: field("api_key"),
+        model: field("model"),
+    }
+}
+
+/// Missing-key reason for an aux MCP sampling wire, naming
+/// only env-var/file names (never values), mirroring
+/// [`aux_vision_missing_key_reason`].
+fn aux_mcp_missing_key_reason(wire: JudgeWire, model: &str, profile_home: &Path) -> String {
+    match wire {
+        JudgeWire::OpenAi => format!(
+            "no API key for auxiliary MCP sampling provider openai (model {model}): set \
+             OPENAI_API_KEY (or HERMES_LLM_API_KEY) or auxiliary.mcp.api_key in {}",
+            profile_home.join(".env").display()
+        ),
+        JudgeWire::Anthropic => format!(
+            "no API key for auxiliary MCP sampling provider anthropic (model {model}): set \
+             ANTHROPIC_API_KEY (or ANTHROPIC_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) or \
+             auxiliary.mcp.api_key in {}",
+            profile_home.join(".env").display()
+        ),
+        JudgeWire::Codex => format!(
+            "no Codex OAuth token for auxiliary MCP sampling provider openai-codex \
+             (model {model}): sign in so {} holds providers.openai-codex tokens",
+            profile_home.join("auth.json").display()
+        ),
+    }
+}
+
+/// Production [`mcp_requests::McpSampler`] (D7c): resolves
+/// the selected aux transport per sampling request from
+/// this profile's `auxiliary.mcp` slot against the captured
+/// secret snapshot, falling back to the main-route transport
+/// for the resolved model (the vision fallback shape). The
+/// resolved model prefers the request's resolved model,
+/// then the slot model, then the turn model.
+struct AuxMcpSampler {
+    profile_home: PathBuf,
+    secrets: ProfileSecrets,
+    fallback_model: Option<String>,
+    config: Option<serde_json::Value>,
+}
+
+impl mcp_requests::McpSampler for AuxMcpSampler {
+    fn transport_for(&self, model: Option<&str>) -> Result<(Arc<dyn Transport>, String), String> {
+        let slot = aux_mcp_slot(self.config.as_ref());
+        let effective = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .or_else(|| slot.model.clone())
+            .or_else(|| self.fallback_model.clone())
+            .unwrap_or_else(|| resolve_chat_model(&self.profile_home, None, &self.secrets));
+        let routed = slot.model.is_some()
+            || slot.provider.is_some()
+            || slot.base_url.is_some()
+            || slot.api_key.is_some();
+        if routed {
+            let wire = vision_wire_for(slot.provider.as_deref(), &effective).map_err(|error| {
+                format!("auxiliary MCP sampling route unavailable (model {effective}): {error}")
+            })?;
+            let aux_base = slot.base_url.clone().unwrap_or_else(|| match wire {
+                JudgeWire::Anthropic => config_base_url_at(&self.profile_home).unwrap_or_default(),
+                _ => String::new(),
+            });
+            let base_url = resolve_judge_base(wire, &aux_base, &self.profile_home, &self.secrets);
+            let transport = make_aux_judge_transport(
+                wire,
+                base_url,
+                slot.api_key.as_deref().unwrap_or(""),
+                &effective,
+                &self.profile_home,
+                &self.secrets,
+            )
+            .ok_or_else(|| aux_mcp_missing_key_reason(wire, &effective, &self.profile_home))?;
+            return Ok((transport, effective));
+        }
+        let transport =
+            make_transport(&effective, &self.profile_home, &self.secrets).map_err(|error| {
+                format!("MCP sampling model route unavailable (model {effective}): {error}")
+            })?;
+        Ok((transport, effective))
+    }
+}
+
 /// Wire for the auxiliary vision model: the slot's explicit
 /// `provider` wins (tier 1 of [`chat_wire_for_at`]); with no
 /// explicit provider the model's prefix decides
@@ -6213,14 +6330,20 @@ pub fn build_core_tool_registry_with_kanban_identity_and_model_and_base_dir(
         Some(identity) => KanbanToolGrant::Worker(identity),
         None => KanbanToolGrant::Orchestrator,
     };
-    build_core_tool_registry_with_grant(
+    // The D7c MCP host handle is dropped on this public path:
+    // the registered delegator starts unbound and declines
+    // fail-closed until a turn runner that owns prompt
+    // surfaces binds it (the shared turn runner returns the
+    // handle internally; see `run_common_turn`).
+    let (registry, _mcp_host) = build_core_tool_registry_with_grant(
         skills_roots,
         profile_home,
         secrets,
         grant,
         turn_model,
         base_dir,
-    )
+    )?;
+    Ok(registry)
 }
 
 /// How a turn's `kanban_*` tools are registered.
@@ -6250,7 +6373,13 @@ fn build_core_tool_registry_with_grant(
     kanban_grant: KanbanToolGrant<'_>,
     turn_model: Option<&str>,
     base_dir: Option<&Path>,
-) -> Result<Arc<HermesToolRegistry>, String> {
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
     let registry = Arc::new(match base_dir {
         Some(dir) if dir.is_dir() => HermesToolRegistry::with_base_dir(dir),
         _ => HermesToolRegistry::new(),
@@ -6384,6 +6513,21 @@ fn build_core_tool_registry_with_grant(
     if connectors_enabled_at(profile_home) {
         let gateway =
             secrets.and_then(|secs| connector_gateway_grant(secs, http_transport.clone()));
+        if let Some(gateway) = &gateway {
+            // C4b staging activates in production: file inputs
+            // resolve confined under the turn workspace (the
+            // registry base dir) and returned files download
+            // into the profile's connector downloads folder
+            // (upstream `CONNECTOR_DOWNLOADS_SUBDIR`). No
+            // custom resolver exists at this site: `None`
+            // keeps the outbound guard's system resolution,
+            // the same default every other builder config uses.
+            gateway.set_file_staging(
+                registry.base_dir().to_path_buf(),
+                profile_home.join("downloads").join("connectors"),
+                None,
+            );
+        }
         let backend = Arc::new(mcp_connections::ProfileMcpBackend::new(
             profile_home.to_path_buf(),
             secrets.cloned(),
@@ -6434,13 +6578,26 @@ fn build_core_tool_registry_with_grant(
         ))
         .map_err(|e| e.to_string())?;
     let mcp_servers = mcp_server_configs(stage2_config.as_ref());
+    // D7c: one delegating request host for every registered
+    // server, bound per turn by the turn runner before RPC
+    // dispatch (see `mcp_requests`). Per-server elicitation
+    // and sampling settings ride the injection from profile
+    // config; servers without entries keep both off.
+    let mut mcp_host: Option<Arc<mcp_requests::TurnMcpHost>> = None;
     if !mcp_servers.is_empty() {
+        let host = Arc::new(mcp_requests::TurnMcpHost::new());
+        let injection = hermes_tools::McpServerRequestInjection {
+            host: Some(host.clone() as Arc<dyn hermes_tools::McpServerRequests>),
+            elicitation: mcp_requests::elicitation_settings(stage2_config.as_ref()),
+            sampling: mcp_requests::sampling_settings(stage2_config.as_ref()),
+        };
+        mcp_host = Some(host);
         // Registration connects eagerly per server: healthy
         // servers register even when another fails, and the
         // returned error names every failed server. Surface it
         // as a notice (per-server names in the message) instead
         // of failing the whole registry build.
-        if let Err(error) = registry.register_mcp_tools(mcp_servers) {
+        if let Err(error) = registry.register_mcp_tools_with_requests(mcp_servers, injection) {
             eprintln!(
                 "notice: some MCP servers failed to start for {}: {error}; tools from healthy servers are registered.",
                 profile_home.display()
@@ -6461,7 +6618,7 @@ fn build_core_tool_registry_with_grant(
     registry
         .register_execute_code(execute_code_config)
         .map_err(|e| e.to_string())?;
-    Ok(registry)
+    Ok((registry, mcp_host))
 }
 
 /// BLOCKED envelope returned for a gated-out tool call (same
@@ -6581,6 +6738,13 @@ pub struct DenyPromptRegistry {
     /// calls, unknown-tool/argument-error envelopes, dispatch
     /// errors, and cancelled calls all record `success: false`.
     evidence: std::sync::Mutex<Vec<ToolEvidence>>,
+    /// D7c MCP request host plus this turn's captured binding
+    /// (see [`Self::with_mcp_host`]): bound around every
+    /// `mcp__*` dispatch and cleared when it returns, so a
+    /// server callback during the call answers through this
+    /// turn's surfaces only.
+    mcp_host: Option<Arc<mcp_requests::TurnMcpHost>>,
+    mcp_binding: Option<mcp_requests::TurnMcpBinding>,
 }
 
 impl DenyPromptRegistry {
@@ -6596,6 +6760,8 @@ impl DenyPromptRegistry {
             chat_gate: None,
             discord: None,
             evidence: std::sync::Mutex::new(Vec::new()),
+            mcp_host: None,
+            mcp_binding: None,
         }
     }
 
@@ -6629,6 +6795,8 @@ impl DenyPromptRegistry {
             chat_gate: None,
             discord: None,
             evidence: std::sync::Mutex::new(Vec::new()),
+            mcp_host: None,
+            mcp_binding: None,
         }
     }
 
@@ -6645,6 +6813,22 @@ impl DenyPromptRegistry {
     /// the deny-by-default posture with no human to ask.
     pub fn with_chat_gate(mut self, gate: Arc<dyn ChatGate>) -> Self {
         self.chat_gate = Some(gate);
+        self
+    }
+
+    /// Install this turn's D7c MCP request host and captured
+    /// binding (D7c builder, before the gate is shared): the
+    /// binding is captured before each `mcp__*` RPC dispatch
+    /// and cleared when it returns, so server callbacks only
+    /// ever reach this turn's prompt surfaces, cancellation,
+    /// and auxiliary model route.
+    pub fn with_mcp_host(
+        mut self,
+        host: Arc<mcp_requests::TurnMcpHost>,
+        binding: mcp_requests::TurnMcpBinding,
+    ) -> Self {
+        self.mcp_host = Some(host);
+        self.mcp_binding = Some(binding);
         self
     }
 
@@ -7339,6 +7523,29 @@ impl ToolRegistry for DenyPromptRegistry {
     }
 
     async fn dispatch(
+        &self,
+        call: ToolCall,
+    ) -> hermes_contracts::ContractsResult<serde_json::Value> {
+        // D7c: capture this turn's MCP binding before the RPC
+        // dispatch and clear it when the dispatch returns, so
+        // a server callback during the call snapshots this
+        // turn's surfaces only (never a stale earlier turn).
+        let bound = match (&self.mcp_host, &self.mcp_binding) {
+            (Some(host), Some(binding)) if call.name.starts_with("mcp__") => {
+                Some((host.clone(), host.bind(binding.clone())))
+            }
+            _ => None,
+        };
+        let outcome = self.dispatch_gated(call).await;
+        if let Some((host, token)) = bound {
+            host.clear(token);
+        }
+        outcome
+    }
+}
+
+impl DenyPromptRegistry {
+    async fn dispatch_gated(
         &self,
         call: ToolCall,
     ) -> hermes_contracts::ContractsResult<serde_json::Value> {
@@ -9178,7 +9385,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // same model `make_transport` just built the turn transport
     // with; thread it into the registry so the vision tool's
     // main-model fallback cannot diverge from it.
-    let core = build_core_tool_registry_with_grant(
+    let (core, mcp_host) = build_core_tool_registry_with_grant(
         skills_roots,
         profile_home,
         Some(secrets),
@@ -9212,6 +9419,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     .with_cancel_token(cancel.clone());
     // The chat gate is installed only when the caller supplied
     // one (chat turns); unattended turns keep `None`.
+    let chat_gate_for_mcp = chat_gate.clone();
     let gate_registry = match chat_gate {
         Some(chat_gate) => gate_registry.with_chat_gate(chat_gate),
         None => gate_registry,
@@ -9222,6 +9430,28 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     let gate_registry = match discord_context {
         Some(context) => gate_registry.with_discord_context(context),
         None => gate_registry,
+    };
+    // D7c: capture this turn's MCP surfaces before any RPC
+    // dispatch — cancellation, the runtime, the chat gate as
+    // the consent surface (agent-crate turns carry no clarify
+    // form surface, so elicitation takes upstream's consent
+    // fallback), and the aux sampling route for this profile.
+    let gate_registry = if let Some(host) = &mcp_host {
+        let mut binding = mcp_requests::TurnMcpBinding::capture(cancel.clone());
+        if let Some(gate) = &chat_gate_for_mcp {
+            binding = binding.with_consent_prompt(Arc::new(
+                mcp_requests::ChatGateConsentPrompt::new(gate.clone()),
+            ));
+        }
+        binding = binding.with_sampler(Arc::new(AuxMcpSampler {
+            profile_home: profile_home.to_path_buf(),
+            secrets: secrets.clone(),
+            fallback_model: Some(model.clone()),
+            config: profile_config_value_with_secrets_at(profile_home, secrets),
+        }));
+        gate_registry.with_mcp_host(host.clone(), binding)
+    } else {
+        gate_registry
     };
     let gate = Arc::new(gate_registry);
     let registry: Arc<dyn ToolRegistry> = gate.clone();
@@ -9263,6 +9493,17 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         let http: Arc<dyn hermes_media::HttpTransport> =
             Arc::new(hermes_media::ReqwestTransport::new());
         if let Some(gateway) = connector_gateway_grant(secrets, http) {
+            // C4b staging (see the builder site): turn
+            // workspace confinement plus the profile connector
+            // downloads folder; system DNS resolution (`None`)
+            // is this site's existing outbound default.
+            gateway.set_file_staging(
+                base_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| core.base_dir().to_path_buf()),
+                profile_home.join("downloads").join("connectors"),
+                None,
+            );
             let policy: crate::agent::ConnectorDataUsePolicyFn = Arc::new(|_| false);
             agent = agent.with_connectors(
                 gateway,
@@ -9895,7 +10136,7 @@ mod tests {
         let resolver: KanbanWorkerIdentityResolver = Arc::new(move || Some(identity.clone()));
 
         // Registry level: the bound registry reads the named board.
-        let registry = build_core_tool_registry_with_grant(
+        let (registry, _mcp_host) = build_core_tool_registry_with_grant(
             &[],
             &home,
             None,
