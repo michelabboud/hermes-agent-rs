@@ -5664,6 +5664,15 @@ fn browser_exec_config(
         .dialog_timeout(dialog_timeout)
 }
 
+/// `vault.key_storage` (`file` default, else `keychain`) for the
+/// local credential vault (Plan 08 G2b/G2c). Read at registry
+/// build; the vault itself opens lazily per vault call, and
+/// keychain mode without an injected OS store refuses by name
+/// at dispatch — never a plaintext fallback.
+fn vault_key_storage_at(config: Option<&serde_json::Value>) -> String {
+    config_string_at(config, "vault", "key_storage").unwrap_or_else(|| "file".to_owned())
+}
+
 /// Boolean-ish MCP config value (upstream `_parse_boolish`,
 /// `tools/mcp/models.py`): bools pass through, numbers are true
 /// when non-zero, and the words `true`/`1`/`yes`/`on` /
@@ -6384,10 +6393,16 @@ fn build_core_tool_registry_with_grant(
         .register_browser_cdp(browser_config.clone())
         .map_err(|e| e.to_string())?;
     registry
-        .register_browser_dialog(browser_config)
+        .register_browser_dialog(browser_config.clone())
         .map_err(|e| e.to_string())?;
+    // Vault prompt/fill/preview seams stay unbound here (the
+    // headless defaults answer by name); G2g binds interactive
+    // surfaces and plan 10 the desktop preview callback.
     registry
-        .register_browser_vault()
+        .register_browser_vault(browser_config.vault_profile(
+            profile_home.to_path_buf(),
+            vault_key_storage_at(stage2_config.as_ref()),
+        ))
         .map_err(|e| e.to_string())?;
     let mcp_servers = mcp_server_configs(stage2_config.as_ref());
     if !mcp_servers.is_empty() {
@@ -10314,6 +10329,19 @@ mod tests {
             hermes_tools::DialogPolicy::MustRespond
         );
         assert_eq!(loaded.dialog_timeout, std::time::Duration::from_secs(300));
+    }
+
+    #[test]
+    fn vault_key_storage_config_is_loaded() {
+        // `vault.key_storage` feeds the local credential vault;
+        // absent/blank falls back to `file`, never fails build.
+        let keychain = serde_json::json!({ "vault": { "key_storage": "keychain" } });
+        assert_eq!(vault_key_storage_at(Some(&keychain)), "keychain".to_owned());
+        let file = serde_json::json!({ "vault": { "key_storage": " file " } });
+        assert_eq!(vault_key_storage_at(Some(&file)), "file".to_owned());
+        assert_eq!(vault_key_storage_at(None), "file".to_owned());
+        let blank = serde_json::json!({ "vault": { "key_storage": "  " } });
+        assert_eq!(vault_key_storage_at(Some(&blank)), "file".to_owned());
     }
 
     #[tokio::test]

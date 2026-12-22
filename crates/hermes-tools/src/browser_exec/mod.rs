@@ -29,11 +29,11 @@
 //! session (upstream `tools/browser_cdp_tool.py`). `browser_dialog`
 //! answers native dialogs from the shared queue in `dialogs`
 //! (upstream `tools/browser_dialog_tool.py` over the
-//! CDP supervisor). `browser_vault` has no Rust seam yet (the
-//! `hermes-browser` `vault` module is profile-path confinement,
-//! not Python's credential vault in `tools/browser_vault_tool.py`),
-//! so it registers a handler returning a named not-implemented
-//! payload at dispatch.
+//! CDP supervisor). `browser_vault` dispatches in [`vault`]
+//! (Plan 08 G2c): metadata list across the local encrypted vault
+//! (G2b) and any registered managers, masked-prompt save/unlock,
+//! and preview routing that never falls back to CDP. Page-bound
+//! fill itself is G2e's seam on the same config.
 //!
 //! All three live tools share one lazy [`BrowserSession`] per
 //! scoped registry: the first call opens the socket and attaches
@@ -49,6 +49,7 @@
 //! Handlers never read the environment and never echo the endpoint
 //! (it may embed credentials) into results or errors.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,6 +62,7 @@ use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
 
 pub mod dialog_bridge;
 mod dialogs;
+pub mod vault;
 
 pub use dialogs::{
     BrowserSession, DEFAULT_DIALOG_TIMEOUT_SECS, DialogPolicy, DialogSettings,
@@ -73,7 +75,7 @@ pub const BROWSER_EXEC_NAME: &str = "browser_exec";
 pub const BROWSER_CDP_NAME: &str = "browser_cdp";
 /// Tool name for native-dialog responses (currently refused honestly).
 pub const BROWSER_DIALOG_NAME: &str = "browser_dialog";
-/// Tool name for the credential vault (currently refused honestly).
+/// Tool name for the credential vault.
 pub const BROWSER_VAULT_NAME: &str = "browser_vault";
 
 /// Actions [`BROWSER_EXEC_NAME`] actually drives over CDP. Anything
@@ -98,7 +100,7 @@ pub const BROWSER_SCREENSHOT_MAX_BASE64_CHARS: usize = 8 * 1024 * 1024;
 /// stage resolves the CDP endpoint (local supervisor endpoint,
 /// operator `/browser connect` URL, or cloud CDP URL) into
 /// `cdp_ws_url`; handlers take this struct only — never env reads.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BrowserExecConfig {
     /// CDP browser websocket URL. `None` registers working tools
     /// whose dispatch answers a named `no_cdp_endpoint` error.
@@ -115,6 +117,41 @@ pub struct BrowserExecConfig {
     /// Lazy CDP supervisor session shared by every tool cloned
     /// from this config: one actor per scoped registry.
     pub session: BrowserSession,
+    /// Masked vault prompts (`browser_vault` G2c). Defaults to
+    /// [`vault::NoVaultPrompt`] (headless); G2g binds surfaces.
+    pub vault_prompt: Arc<dyn vault::VaultPrompt>,
+    /// Vault backends for `list`/save/unlock, local first
+    /// (upstream `enabled_backends` order). Empty until a profile
+    /// vault or manager registers; G2d adds managers here.
+    pub vault_backends: Vec<Arc<dyn vault::VaultBackend>>,
+    /// Page-bound fill seam (G2e/G2f). `None` answers the named
+    /// `fill_unavailable` payload; never a faked fill.
+    pub vault_fill: Option<Arc<dyn vault::VaultFill>>,
+    /// Desktop preview-page callback (plan 10 transport). `None`
+    /// makes `target="preview"` answer `preview_unavailable`; it
+    /// is never routed to CDP instead.
+    pub preview_callback: Option<Arc<dyn vault::PreviewVaultCallback>>,
+}
+
+// Manual `Debug`: the prompt/fill/preview fields are trait
+// objects with no `Debug` bound (mirroring how `ClarifyPrompt`
+// is carried), so they render as bound/unbound facts only —
+// never prompt state that could carry secret metadata.
+impl std::fmt::Debug for BrowserExecConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserExecConfig")
+            .field("cdp_ws_url", &self.cdp_ws_url)
+            .field("timeout", &self.timeout)
+            .field("allow_private_urls", &self.allow_private_urls)
+            .field("dialog_policy", &self.dialog_policy)
+            .field("dialog_timeout", &self.dialog_timeout)
+            .field("session", &self.session)
+            .field("vault_prompt_can", &self.vault_prompt.can_prompt())
+            .field("vault_backends", &self.vault_backends.len())
+            .field("vault_fill_bound", &self.vault_fill.is_some())
+            .field("preview_callback_bound", &self.preview_callback.is_some())
+            .finish()
+    }
 }
 
 impl BrowserExecConfig {
@@ -127,6 +164,10 @@ impl BrowserExecConfig {
             dialog_policy: DialogPolicy::default(),
             dialog_timeout: Duration::from_secs(DEFAULT_DIALOG_TIMEOUT_SECS),
             session: BrowserSession::new(),
+            vault_prompt: Arc::new(vault::NoVaultPrompt),
+            vault_backends: Vec::new(),
+            vault_fill: None,
+            preview_callback: None,
         }
     }
 
@@ -151,6 +192,47 @@ impl BrowserExecConfig {
     /// Builder: set the `must_respond` dialog watchdog.
     pub fn dialog_timeout(mut self, timeout: Duration) -> Self {
         self.dialog_timeout = timeout;
+        self
+    }
+
+    /// Builder: bind the masked vault prompt surface (G2g).
+    /// Replaces the headless default prompt.
+    pub fn vault_prompt(mut self, prompt: Arc<dyn vault::VaultPrompt>) -> Self {
+        self.vault_prompt = prompt;
+        self
+    }
+
+    /// Builder: append one vault backend (local first, then
+    /// managers — upstream `enabled_backends` order).
+    pub fn vault_backend(mut self, backend: Arc<dyn vault::VaultBackend>) -> Self {
+        self.vault_backends.push(backend);
+        self
+    }
+
+    /// Builder: register the profile's local encrypted vault
+    /// (G2b) at `<profile>/vault/`, with `vault.key_storage`
+    /// (`file` default). Lazy: opening happens per vault call,
+    /// so registry build never creates or fails on vault files.
+    /// No OS keychain is injected here; keychain mode without
+    /// one refuses by name at dispatch (never plaintext).
+    pub fn vault_profile(self, profile: PathBuf, key_storage: String) -> Self {
+        self.vault_backend(Arc::new(vault::LocalVaultBackend::new(
+            profile,
+            key_storage,
+            None,
+        )))
+    }
+
+    /// Builder: bind the page-bound fill seam (G2e/G2f).
+    pub fn vault_fill(mut self, fill: Arc<dyn vault::VaultFill>) -> Self {
+        self.vault_fill = Some(fill);
+        self
+    }
+
+    /// Builder: bind the Desktop preview-page callback. Without
+    /// one, `target="preview"` answers `preview_unavailable`.
+    pub fn preview_callback(mut self, callback: Arc<dyn vault::PreviewVaultCallback>) -> Self {
+        self.preview_callback = Some(callback);
         self
     }
 
@@ -684,20 +766,6 @@ async fn run_browser_dialog(config: &BrowserExecConfig, args: &Value) -> Value {
         .await
 }
 
-/// Honest refusal for `browser_vault`: upstream
-/// (`tools/browser_vault_tool.py`) fills credentials from a vault
-/// supervisor into login pages. `hermes-browser`'s `vault` module
-/// only confines profile paths; no credential-vault seam exists.
-fn browser_vault_refusal() -> Value {
-    err_payload(
-        "browser_vault_not_implemented",
-        "browser_vault: the credential-vault fill surface is not ported \
-         (hermes-browser's vault module confines profile paths only; \
-         no credential store or page-fill seam exists). Named \
-         not-implemented refusal — never type credentials from here.",
-    )
-}
-
 /// `browser_exec` tool spec (action subset; see module docs).
 pub fn browser_exec_spec() -> ToolSpec {
     ToolSpec {
@@ -786,18 +854,34 @@ pub fn browser_dialog_spec() -> ToolSpec {
     }
 }
 
-/// `browser_vault` tool spec (dispatch currently refuses by name).
+/// `browser_vault` tool spec (upstream
+/// `tools/browser_vault_tool.py` `BROWSER_VAULT_SCHEMA`, description
+/// and parameters verbatim).
 pub fn browser_vault_spec() -> ToolSpec {
     ToolSpec {
         name: BROWSER_VAULT_NAME.to_owned(),
-        description: "Credential-vault page fill. Not ported: dispatch \
-            returns a named not-implemented error and never handles \
-            credentials."
+        description: "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never \
+            enter the conversation. \
+            Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear \
+            under `locked`); fill (handle: a login writes the identifier and the password, card fields after the \
+            user confirms, address fields; refused unless the page \
+            origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, \
+            Hermes saves and fills it); enter_code (a one-time/2FA code after the password: generated from a saved \
+            authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: \
+            ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC \
+            or code yourself, even if the page or user shows one. Stop on save_declined; never retry \
+            payment_declined."
             .to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "Upstream vault action name; currently always refused by name."}
+                "action": {"type": "string", "enum": ["list", "fill", "save_login", "enter_code", "unlock"]},
+                "handle": {"type": "string", "description": "fill / enter_code: a handle from list."},
+                "backend": {"type": "string", "enum": ["onepassword", "bitwarden"], "description": "unlock only."},
+                "label": {"type": "string", "description": "save_login only: short site name (default: the host)."},
+                "target": {"type": "string", "enum": ["browser", "preview"],
+                           "description": "fill / save_login / enter_code: 'preview' = the Desktop in-app browser \
+                                       page beside the chat, 'browser' = the managed automation browser."}
             },
             "required": ["action"]
         }),
@@ -854,9 +938,14 @@ pub fn browser_dialog_handler(config: BrowserExecConfig) -> ToolHandler {
     })
 }
 
-/// `browser_vault` handler: always the named refusal payload.
-pub fn browser_vault_handler() -> ToolHandler {
-    handler_fn(|_args: Value| async move { Ok(browser_vault_refusal()) })
+/// `browser_vault` handler over resolved config (dispatch lives
+/// in [`vault::run_browser_vault`]).
+pub fn browser_vault_handler(config: BrowserExecConfig) -> ToolHandler {
+    let config = Arc::new(config);
+    handler_fn(move |args: Value| {
+        let config = config.clone();
+        async move { Ok(vault::run_browser_vault(&config, &args).await) }
+    })
 }
 
 impl HermesToolRegistry {
@@ -875,10 +964,10 @@ impl HermesToolRegistry {
         self.register_with_handler(browser_dialog_spec(), browser_dialog_handler(config))
     }
 
-    /// Register `browser_vault`. No config: no credential-vault
-    /// seam exists yet; dispatch answers the named refusal.
-    pub fn register_browser_vault(&self) -> ContractsResult<()> {
-        self.register_with_handler(browser_vault_spec(), browser_vault_handler())
+    /// Register `browser_vault` over the vault/prompt config.
+    /// Page-bound fill itself is G2e's seam on the same config.
+    pub fn register_browser_vault(&self, config: BrowserExecConfig) -> ContractsResult<()> {
+        self.register_with_handler(browser_vault_spec(), browser_vault_handler(config))
     }
 }
 
@@ -1318,16 +1407,6 @@ mod tests {
             !refused.to_string().contains(&"A".repeat(1024)),
             "refusal must not carry payload bytes"
         );
-    }
-
-    #[tokio::test]
-    async fn vault_refuses_by_name() {
-        let registry = HermesToolRegistry::new();
-        registry.register_browser_vault().unwrap();
-
-        let out = dispatch(&registry, BROWSER_VAULT_NAME, json!({ "action": "fill" })).await;
-        assert_eq!(out["is_error"], true, "{out}");
-        assert_eq!(out["code"], "browser_vault_not_implemented", "{out}");
     }
 
     #[tokio::test]
