@@ -55,6 +55,7 @@ pub mod dashboard_api_stubs;
 pub mod dashboard_api_targets;
 pub(crate) mod dashboard_auth;
 pub(crate) mod dashboard_auth_jwt;
+pub(crate) mod dashboard_auth_oidc;
 pub(crate) mod dashboard_auth_routes;
 pub mod delivery;
 pub mod error;

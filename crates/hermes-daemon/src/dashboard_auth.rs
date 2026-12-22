@@ -1058,6 +1058,75 @@ impl DashboardAuth {
     }
 }
 
+impl OAuthSettings {
+    /// True for the Nous Portal provider.
+    pub(crate) fn is_nous(&self) -> bool {
+        matches!(self, OAuthSettings::Nous { .. })
+    }
+
+    /// Client ID for both providers.
+    pub(crate) fn client_id(&self) -> &str {
+        match self {
+            OAuthSettings::Nous { client_id, .. } => client_id,
+            OAuthSettings::SelfHosted { client_id, .. } => client_id,
+        }
+    }
+
+    /// Self-hosted issuer (normalized HTTPS URL string).
+    pub(crate) fn issuer(&self) -> Option<&str> {
+        match self {
+            OAuthSettings::Nous { .. } => None,
+            OAuthSettings::SelfHosted { issuer, .. } => Some(issuer),
+        }
+    }
+
+    /// Nous Portal base URL.
+    pub(crate) fn portal_url(&self) -> Option<&reqwest::Url> {
+        match self {
+            OAuthSettings::Nous { portal_url, .. } => Some(portal_url),
+            OAuthSettings::SelfHosted { .. } => None,
+        }
+    }
+
+    /// Configured self-hosted scopes; empty for Nous (whose
+    /// scope is fixed by the exchange).
+    pub(crate) fn scopes(&self) -> &str {
+        match self {
+            OAuthSettings::Nous { .. } => "",
+            OAuthSettings::SelfHosted { scopes, .. } => scopes,
+        }
+    }
+
+    /// Self-hosted client secret; empty for public clients and Nous.
+    pub(crate) fn client_secret(&self) -> &str {
+        match self {
+            OAuthSettings::Nous { .. } => "",
+            OAuthSettings::SelfHosted { client_secret, .. } => client_secret,
+        }
+    }
+
+    /// ID-token clock leeway: configured for self-hosted, the
+    /// default for Nous.
+    pub(crate) fn leeway(&self) -> u64 {
+        match self {
+            OAuthSettings::Nous { .. } => DEFAULT_ID_TOKEN_LEEWAY_SECS,
+            OAuthSettings::SelfHosted {
+                id_token_leeway_secs,
+                ..
+            } => *id_token_leeway_secs,
+        }
+    }
+
+    /// Expected subject: always configured for self-hosted,
+    /// absent for Nous.
+    pub(crate) fn subject(&self) -> Option<&str> {
+        match self {
+            OAuthSettings::Nous { .. } => None,
+            OAuthSettings::SelfHosted { subject, .. } => Some(subject),
+        }
+    }
+}
+
 /// Load dashboard auth from the profile config and the process
 /// environment (read once). Missing files and absent settings
 /// mean auth off; invalid or incomplete configured auth refuses
