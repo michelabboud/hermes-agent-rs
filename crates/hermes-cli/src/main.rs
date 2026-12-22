@@ -17933,10 +17933,14 @@ fn run_cron_list(home: &Path, all: bool) -> ExitCode {
     }
 }
 
-/// Split a `--deliver` value into `(platform, target)`: bare
-/// values target the local platform; `platform:target` splits
-/// on the first colon. An empty platform or target beside a
-/// colon is an honest error (nothing written).
+/// Split a `--deliver` value into `(platform, target)`: a bare
+/// chat platform, in any case, is that platform with no target,
+/// which delivers to its home channel; other bare values target
+/// the local platform. `platform:target` splits on the first
+/// colon only and keeps the target as written: the platform's
+/// adapter reads it at delivery. An empty platform or target
+/// beside a colon is an honest error (nothing written). This runs
+/// when a job is written; stored jobs are never mapped again.
 fn split_cron_deliver(deliver: Option<&str>) -> Result<(String, String), String> {
     match deliver {
         None => Ok(("local".to_owned(), String::new())),
@@ -17945,11 +17949,21 @@ fn split_cron_deliver(deliver: Option<&str>) -> Result<(String, String), String>
             if value.is_empty() {
                 return Err("Invalid --deliver value: empty target.".to_owned());
             }
+            let chat_platform = |name: &str| {
+                let id = name.trim().to_ascii_lowercase();
+                hermes_daemon::platforms::registered(&id).then_some(id)
+            };
+            if let Some(platform) = chat_platform(value) {
+                return Ok((platform, String::new()));
+            }
             match value.split_once(':') {
                 Some((platform, target))
                     if !platform.trim().is_empty() && !target.trim().is_empty() =>
                 {
-                    Ok((platform.trim().to_owned(), target.trim().to_owned()))
+                    // Lanes are found by the lowercase id.
+                    let platform =
+                        chat_platform(platform).unwrap_or_else(|| platform.trim().to_owned());
+                    Ok((platform, target.trim().to_owned()))
                 }
                 Some(_) => Err(format!(
                     "Invalid --deliver value '{value}': expected platform:target."
@@ -26899,9 +26913,85 @@ mod tests {
             p("42").expect("bare"),
             ("local".to_owned(), "42".to_owned(), false)
         );
+        assert_eq!(
+            p("telegram").expect("bare platform"),
+            ("telegram".to_owned(), String::new(), false),
+            "a bare platform asks for its home channel"
+        );
         assert!(p("").is_err());
         assert!(p("  ").is_err());
         assert!(p("telegram:").is_err());
+    }
+
+    #[test]
+    fn cron_target_matrix() {
+        for (value, platform, target, origin_mapped) in [
+            ("telegram", "telegram", "", false),
+            (" TeleGram ", "telegram", "", false),
+            ("telegram:-8:7", "telegram", "-8:7", false),
+            ("Telegram:-8:7", "telegram", "-8:7", false),
+            ("telegram:@TestChannel", "telegram", "@TestChannel", false),
+            (
+                "matrix:!Room:Example.org",
+                "matrix",
+                "!Room:Example.org",
+                false,
+            ),
+            ("origin", "local", "", true),
+            ("local", "local", "local", false),
+            // Neither names a platform this build runs.
+            ("telegrams", "local", "telegrams", false),
+            ("42", "local", "42", false),
+        ] {
+            assert_eq!(
+                parse_cron_deliver_value(value),
+                Ok((platform.to_owned(), target.to_owned(), origin_mapped)),
+                "{value:?}"
+            );
+        }
+        for refused in [
+            "telegram:",
+            "telegram: ",
+            ":-8",
+            "telegram,local",
+            "telegram:-8,telegram:-9",
+        ] {
+            let result = parse_cron_deliver_value(refused);
+            assert!(result.is_err(), "{refused:?}: {result:?}");
+        }
+        assert_eq!(
+            split_cron_deliver(None),
+            Ok(("local".to_owned(), String::new()))
+        );
+    }
+
+    /// Reading a job back never turns an old local target into a platform.
+    #[test]
+    fn cron_target_stored_before_platforms_is_kept() {
+        let home = tempfile::tempdir().expect("home");
+        let store = hermes_cron::CronStore::open(&home.path().join("cron.db")).expect("store");
+        let mut old = hermes_cron::NewJob::prompt(
+            hermes_cron::Schedule::interval(60).expect("schedule"),
+            "old job",
+        );
+        old.platform = "local".to_owned();
+        old.target = "telegram".to_owned();
+        let old = store
+            .create_job(&old, &jiff::ZonedDateTime::now())
+            .expect("create");
+        drop(store);
+
+        // Editing something else leaves the destination alone as well.
+        let rename = CronEditSpec {
+            name: Some("renamed".to_owned()),
+            ..CronEditSpec::default()
+        };
+        cron_update_job(home.path(), &old.id, &rename).expect("rename");
+        let read = cron_job_fresh(home.path(), &old.id).expect("read");
+        assert_eq!(
+            (read.platform.as_str(), read.target.as_str()),
+            ("local", "telegram")
+        );
     }
 
     fn seed_holder_db(path: &Path, session: &str) {

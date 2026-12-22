@@ -245,6 +245,7 @@ mod tests {
         MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
     };
     use hermes_store::messaging::Mailbox;
+    use hermes_telegram::TelegramAdapter;
     use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 
     use super::*;
@@ -276,6 +277,9 @@ mod tests {
         name: &'static str,
         limits: Limits,
         media: bool,
+        /// Reads targets as the real Telegram adapter does; `None` keeps
+        /// the default of one opaque chat id.
+        syntax: Option<TelegramAdapter>,
         errors: Mutex<VecDeque<Option<&'static str>>>,
         seen: Mutex<Vec<Seen>>,
     }
@@ -290,13 +294,31 @@ mod tests {
             limits: Limits,
             errors: &[Option<&'static str>],
         ) -> Arc<Self> {
+            Arc::new(Self::build(name, limits, errors))
+        }
+
+        fn telegram(name: &'static str) -> Arc<Self> {
+            // Only its target syntax is used; nothing listens there.
+            let syntax = TelegramAdapter::with_token_and_base_url(
+                "123456:dummy-token-for-tests",
+                "http://127.0.0.1:9",
+            )
+            .unwrap();
             Arc::new(Self {
+                syntax: Some(syntax),
+                ..Self::build(name, Limits::default(), &[])
+            })
+        }
+
+        fn build(name: &'static str, limits: Limits, errors: &[Option<&'static str>]) -> Self {
+            Self {
                 name,
                 limits,
                 media: true,
+                syntax: None,
                 errors: Mutex::new(errors.iter().copied().collect()),
                 seen: Mutex::new(Vec::new()),
-            })
+            }
         }
 
         fn seen(&self) -> Vec<Seen> {
@@ -347,6 +369,16 @@ mod tests {
         }
         fn limits(&self) -> Limits {
             self.limits.clone()
+        }
+        fn parse_target(&self, target: &str) -> Result<Route, AdapterError> {
+            match &self.syntax {
+                Some(telegram) => telegram.parse_target(target),
+                None if target.trim().is_empty() => Err(AdapterError::Malformed {
+                    platform: PLATFORM.to_owned(),
+                    detail: "the delivery target is blank".to_owned(),
+                }),
+                None => Ok(route(target, None)),
+            }
         }
         async fn typing_in(&self, route: &Route) -> Result<(), AdapterError> {
             self.answer(Seen {
@@ -666,6 +698,86 @@ mod tests {
         let explicit = root.job("default", PLATFORM, "-5");
         deliver(&lanes, &explicit, "explicit", "a2").await.unwrap();
         assert_eq!(bot.seen()[1].route, route("-5", None));
+    }
+
+    #[tokio::test]
+    async fn cron_chat_target_matrix() {
+        let root = Root::new();
+        let bot = Bot::telegram("main");
+        let home = route("-8", Some("3"));
+        let catalog = root.catalog("default", &bot, "111", Some(home.clone()));
+        let lanes = start(&catalog);
+
+        // Only a job that names no chat gets the home channel and its topic;
+        // the chat of that home, named without a topic, is the plain chat.
+        // `-8:7` is also how a job made in topic 7 of that chat is stored.
+        for (index, (target, chat, thread)) in [
+            ("", "-8", Some("3")),
+            ("-8", "-8", None),
+            ("-8:7", "-8", Some("7")),
+            ("42", "42", None),
+            ("@testchannel", "@testchannel", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let job = root.job("default", PLATFORM, target);
+            deliver(&lanes, &job, "report", &format!("a{index}"))
+                .await
+                .expect(target);
+            let sent = bot.seen().pop().unwrap().route;
+            assert_eq!(
+                (sent.chat.as_str(), sent.thread.as_deref()),
+                (chat, thread),
+                "{target:?}"
+            );
+        }
+
+        let sent = bot.seen().len();
+        for target in [
+            "-8:",
+            "-8:0",
+            "-8:7:9",
+            "0",
+            "telegram",
+            "42:Reports",
+            "-8:Reports",
+        ] {
+            let job = root.job("default", PLATFORM, target);
+            let refused = deliver(&lanes, &job, "report", "refused").await;
+            assert!(refused.is_err(), "{target:?}: {refused:?}");
+        }
+        assert_eq!(bot.seen().len(), sent, "nothing went to a parent or home");
+    }
+
+    /// Before a bare platform meant its home channel, `telegram` was stored
+    /// as a target of `local`. Such a job still only saves its output.
+    #[tokio::test]
+    async fn cron_chat_historical_local_target_is_not_reread() {
+        let root = Root::new();
+        let bot = Bot::telegram("main");
+        let catalog = root.catalog("default", &bot, "111", Some(route("-8", None)));
+        let job = root.job("default", "local", PLATFORM);
+        let mut ticker =
+            CronTicker::with_port(root.home("default"), None, Arc::new(Says("a report")))
+                .with_profile_registries(BTreeMap::from([(
+                    root.home("default").canonicalize().unwrap(),
+                    start(&catalog),
+                )]));
+        ticker.tick_cycle_at(&at(T0 + 3600)).await;
+
+        assert_eq!(root.only_attempt("default", &job).status, "delivered");
+        assert!(root.home("default").join("cron").join("output").exists());
+        assert!(bot.seen().is_empty(), "{:?}", bot.seen());
+        let stored = CronReader::open(&root.home("default").join("cron.db"))
+            .unwrap()
+            .get_job(&job.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stored.platform.as_str(), stored.target.as_str()),
+            ("local", PLATFORM)
+        );
     }
 
     #[tokio::test]

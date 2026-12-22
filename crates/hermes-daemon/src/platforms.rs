@@ -90,6 +90,13 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 /// is one module and one tuple here; nothing else switches on platform.
 pub const FACTORIES: &[(&str, Factory)] = &[("telegram", telegram::build)];
 
+/// Whether `name` is the platform id of a converted platform. Ids are
+/// lowercase and compared as written. A registered platform need not be
+/// enabled in any profile.
+pub fn registered(name: &str) -> bool {
+    FACTORIES.iter().any(|(key, _)| *key == name)
+}
+
 /// One profile's enabled platforms, keyed by platform id, and the frozen
 /// registry holding the same adapters.
 pub struct Catalog {
@@ -655,6 +662,10 @@ mod tests {
             ["telegram"],
             "every converted platform is registered once"
         );
+        assert!(keys.into_iter().all(registered));
+        for other in ["", "local", "origin", "webhook", "Telegram", "telegram:"] {
+            assert!(!registered(other), "{other:?}");
+        }
     }
 
     #[test]
