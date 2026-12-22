@@ -77,7 +77,8 @@ pub(crate) fn is_public(method: &Method, path: &str) -> bool {
         | "/api/auth/providers"
         | "/auth/login"
         | "/auth/callback"
-        | "/auth/native/authorize" => *method == Method::GET,
+        | "/auth/native/authorize"
+        | "/webapp/window" => *method == Method::GET,
         "/auth/native/token" | "/auth/native/refresh" => *method == Method::POST,
         _ => false,
     }
@@ -101,6 +102,7 @@ pub(crate) fn routes() -> Router<HttpState> {
             post(webapp::post_window_ticket),
         )
         .route("/webapp/window-session", post(webapp::post_window_session))
+        .route("/webapp/window", get(webapp::get_window))
         .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT))
         .layer(axum::middleware::map_response(no_store))
 }

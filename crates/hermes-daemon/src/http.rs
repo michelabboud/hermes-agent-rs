@@ -195,6 +195,8 @@ pub const DASHBOARD_INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const DASHBOARD_CSS: &str = include_str!("../assets/dashboard.css");
 /// Browser logic for the dashboard operations console.
 pub const DASHBOARD_JS: &str = include_str!("../assets/dashboard.js");
+/// Second-window launcher and child handoff script (06-W2).
+pub const DASHBOARD_WINDOW_JS: &str = include_str!("../assets/dashboard-window.js");
 /// Dashboard favicon.
 pub const DASHBOARD_FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
 /// Compatibility alias for the dashboard document.
@@ -262,6 +264,11 @@ fn embedded_response(path: &str) -> Option<Response> {
 /// gate renders the "Open Hermes from your terminal" page instead of
 /// the app, which is exactly what a direct visit to the dashboard
 /// used to show here.
+///
+/// The embedded SPA never imports the window script itself, so the
+/// deferred tag rides beside the bootstrap injection (06-W2).
+const WINDOW_SCRIPT_TAG: &str = "<script src=\"/assets/dashboard-window.js\" defer></script>";
+
 fn dashboard_index_response(state: &RuntimeState) -> Response {
     let Some(file) = WebAssets::get("index.html") else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -277,9 +284,13 @@ fn dashboard_index_response(state: &RuntimeState) -> Response {
              window.__HERMES_INITIAL_PROFILE__=\"\";\
              window.__HERMES_DASHBOARD_PROFILE__=\"default\";</script>";
         let body = if html.contains("</head>") {
-            html.replacen("</head>", &format!("{bootstrap}</head>"), 1)
+            html.replacen(
+                "</head>",
+                &format!("{bootstrap}{WINDOW_SCRIPT_TAG}</head>"),
+                1,
+            )
         } else {
-            format!("{bootstrap}{html}")
+            format!("{bootstrap}{WINDOW_SCRIPT_TAG}{html}")
         };
         return (
             [
@@ -301,9 +312,13 @@ fn dashboard_index_response(state: &RuntimeState) -> Response {
             .unwrap_or_else(|_| "\"\"".to_owned())
     );
     let body = if html.contains("</head>") {
-        html.replacen("</head>", &format!("{bootstrap}</head>"), 1)
+        html.replacen(
+            "</head>",
+            &format!("{bootstrap}{WINDOW_SCRIPT_TAG}</head>"),
+            1,
+        )
     } else {
-        format!("{bootstrap}{html}")
+        format!("{bootstrap}{WINDOW_SCRIPT_TAG}{html}")
     };
     // Same-origin SPA fetches carry this cookie automatically, which
     // is what authorizes mutating `/api/*` calls from the browser
@@ -350,6 +365,10 @@ async fn dashboard_css() -> Response {
 
 async fn dashboard_js() -> Response {
     asset_response(DASHBOARD_JS, "text/javascript; charset=utf-8")
+}
+
+async fn dashboard_window_js() -> Response {
+    asset_response(DASHBOARD_WINDOW_JS, "text/javascript; charset=utf-8")
 }
 
 async fn dashboard_favicon() -> Response {
@@ -641,7 +660,11 @@ fn gated_public_asset(path: &str) -> bool {
     let trimmed = path.trim_start_matches('/');
     if matches!(
         trimmed,
-        "assets/dashboard.css" | "assets/dashboard.js" | "favicon.svg" | "favicon.ico"
+        "assets/dashboard.css"
+            | "assets/dashboard.js"
+            | "assets/dashboard-window.js"
+            | "favicon.svg"
+            | "favicon.ico"
     ) {
         return true;
     }
@@ -1088,6 +1111,7 @@ pub fn dashboard_router(state: HttpState) -> Router {
     Router::new()
         .route("/assets/dashboard.css", get(dashboard_css))
         .route("/assets/dashboard.js", get(dashboard_js))
+        .route("/assets/dashboard-window.js", get(dashboard_window_js))
         .route("/favicon.svg", get(dashboard_favicon))
         .route("/favicon.ico", get(dashboard_favicon))
         .route("/health", get(dashboard_health))
@@ -1287,6 +1311,33 @@ mod tests {
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
         let missing_json: serde_json::Value = missing.json().await.expect("404 json body");
         assert_eq!(missing_json["error"], "not_found");
+    }
+
+    /// W2 launch control: the SPA shell loads the deferred
+    /// window script exactly once in both off and gated modes.
+    #[tokio::test]
+    async fn dashboard_index_loads_window_control() {
+        const TAG: &str = r#"<script src="/assets/dashboard-window.js" defer></script>"#;
+        let off = test_state();
+        let (_dir, gated) = gated_state(GATED_BASIC_YAML);
+        for state in [off, gated] {
+            let response = dashboard_index_response(&state);
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("index body reads");
+            let body = String::from_utf8_lossy(&bytes);
+            assert!(
+                body.contains(TAG),
+                "deferred window script tag: {}",
+                body.chars().take(400).collect::<String>()
+            );
+            assert_eq!(
+                body.matches("/assets/dashboard-window.js").count(),
+                1,
+                "exactly one window script reference"
+            );
+        }
     }
 
     #[tokio::test]

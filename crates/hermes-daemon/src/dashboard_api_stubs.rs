@@ -1070,8 +1070,10 @@ mod tests {
 
         // Page routes keep the SPA fallback (never a stub 501):
         // a client route and the `/webapp/*` page family both
-        // serve the SPA document.
-        for path in ["/sessions", "/webapp/launch", "/webapp/window"] {
+        // serve the SPA document — except `/webapp/window`,
+        // which W2 owns as the child handoff shell (covered by
+        // `webapp_window_page_exposes_no_secret`).
+        for path in ["/sessions", "/webapp/launch"] {
             let resp = client
                 .get(format!("{base}{path}"))
                 .send()

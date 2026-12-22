@@ -223,6 +223,48 @@ pub(crate) async fn post_window_session(
     super::with_cookies(response, &cookies)
 }
 
+/// Pinned child-shell Content Security Policy: nothing loads or
+/// frames by default; only the self-hosted script and self
+/// fetches run.
+const WINDOW_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+/// Static child-window shell: fully fixed HTML naming only the
+/// self-hosted window script. The handler takes no request input
+/// at all, so no query, header, or cookie value can ever
+/// interpolate into the page.
+const WINDOW_PAGE_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Opening Hermes</title>
+<script src="/assets/dashboard-window.js" defer></script>
+</head>
+<body>
+<main>
+<h1>Opening Hermes</h1>
+<p id="hermes-window-status">Authorizing this Hermes window…</p>
+</main>
+</body>
+</html>
+"#;
+
+/// `GET /webapp/window`: anonymous child-window shell. The page
+/// carries no credential; the child clears its channel fragment
+/// and redeems its ticket out-of-band over the BroadcastChannel
+/// handoff. `Cache-Control: no-store` rides the auth router's
+/// response layer like the W1 handlers.
+pub(crate) async fn get_window() -> Response {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CONTENT_SECURITY_POLICY, WINDOW_PAGE_CSP),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+        ],
+        WINDOW_PAGE_HTML,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,6 +997,80 @@ mod tests {
         );
         let body: serde_json::Value = redeemed.json().await.expect("json");
         assert_eq!(body, serde_json::json!({"token": token}));
+        server.abort();
+    }
+
+    /// W2 child shell: anonymous `GET /webapp/window` serves the
+    /// static handoff page — pinned security headers, the child
+    /// script tag, no credential value, and zero interpolation
+    /// of the evil query — through the mounted auth router.
+    #[tokio::test]
+    async fn webapp_window_page_exposes_no_secret() {
+        use axum::http::Method;
+
+        assert!(
+            crate::dashboard_auth_routes::is_public(&Method::GET, "/webapp/window"),
+            "child shell is anonymous by design"
+        );
+        assert!(
+            !crate::dashboard_auth_routes::is_public(&Method::POST, "/webapp/window"),
+            "exact GET only"
+        );
+        let (_dir, state) = off_state();
+        let app = crate::dashboard_auth_routes::routes().with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let token = state.dashboard_session_token().to_owned();
+        let evil = "%3Cscript%3Ealert(document.cookie)%3C/script%3E";
+
+        let resp = client
+            .get(format!("{base}/webapp/window?next={evil}&token={evil}"))
+            .send()
+            .await
+            .expect("child page loads");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let headers = resp.headers().clone();
+        assert_eq!(headers.get("cache-control").expect("no-store"), "no-store");
+        assert_eq!(
+            headers.get("content-security-policy").expect("pinned csp"),
+            "default-src 'none'; script-src 'self'; connect-src 'self'; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        );
+        assert_eq!(
+            headers.get("referrer-policy").expect("no-referrer"),
+            "no-referrer"
+        );
+        assert_eq!(
+            headers.get("content-type").expect("html type"),
+            "text/html; charset=utf-8"
+        );
+        let body = resp.text().await.expect("body reads");
+        assert!(body.contains("Opening Hermes"), "shell text: {body}");
+        assert!(
+            body.contains("Authorizing this Hermes window…"),
+            "handoff text: {body}"
+        );
+        assert!(
+            body.contains(r#"<script src="/assets/dashboard-window.js" defer></script>"#),
+            "child script tag: {body}"
+        );
+        // ZERO interpolation: the live credential value and the
+        // evil query never appear in the static shell.
+        assert!(!body.contains(&token), "credential value leaked");
+        assert!(
+            !body.contains("alert(document.cookie)"),
+            "query echoed: {body}"
+        );
+        assert!(!body.contains(evil), "raw query echoed: {body}");
         server.abort();
     }
 }
