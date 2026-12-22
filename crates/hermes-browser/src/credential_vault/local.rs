@@ -30,6 +30,7 @@ use super::{
 };
 use hermes_security::CredentialStore;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::hmac::{HMAC_SHA1_FOR_LEGACY_USE_ONLY, Key, sign};
 use ring::rand::{SecureRandom, SystemRandom};
 use secrecy::{ExposeSecret, SecretBox, SecretString};
 use serde::{Deserialize, Serialize};
@@ -453,6 +454,102 @@ impl CredentialVaultBackend for LocalCredentialVault {
     fn is_unlocked(&self) -> bool {
         true
     }
+}
+
+// ---------------------------------------------------------------------------
+// One-time codes (Plan 08 G2f): seed normalization + legacy TOTP minting.
+// Ported from Python `agent/vault_store.py` (`normalize_otp_secret`,
+// `totp_now`): base32 seeds (optionally inside an `otpauth://` URI),
+// HMAC-SHA1, 30-second step, 6-digit codes. Errors are fixed generic
+// text: they never echo seed material.
+// ---------------------------------------------------------------------------
+
+/// TOTP time step in seconds (RFC 6238 default; Python `totp_now`).
+const TOTP_STEP_SECONDS: u64 = 30;
+/// Code space of the 6-digit legacy algorithm.
+const TOTP_DIGITS_MODULUS: u32 = 1_000_000;
+
+/// Normalize an authenticator seed to raw bytes: an `otpauth://` URI
+/// contributes its `secret` parameter; otherwise whitespace and
+/// hyphens are removed, case is folded up, and the value is
+/// base32-decoded (padding optional). Malformed input is one fixed
+/// error that never echoes the input.
+pub fn normalize_otp_secret(raw: &str) -> Result<Vec<u8>, CredentialVaultError> {
+    let malformed =
+        || CredentialVaultError::InvalidItem("authenticator secret is malformed".to_string());
+    let mut text = raw.trim();
+    if text.len() >= 10 && text[..10].eq_ignore_ascii_case("otpauth://") {
+        let query = text.split('?').nth(1).ok_or_else(malformed)?;
+        text = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| key.eq_ignore_ascii_case("secret"))
+            .map(|(_, value)| value)
+            .ok_or_else(malformed)?;
+    }
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    let unpadded = cleaned.trim_end_matches('=');
+    if unpadded.is_empty() || !matches!(unpadded.len() % 8, 0 | 2 | 4 | 5 | 7) {
+        return Err(malformed());
+    }
+    let upper = unpadded.to_ascii_uppercase();
+    base32_decode(&upper)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(malformed)
+}
+
+/// RFC 4648 base32 decoding of an already-uppercased, unpadded value.
+/// `None` on any character outside `A-Z2-7`.
+fn base32_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 5 / 8);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in text.chars() {
+        let value = match ch {
+            'A'..='Z' => ch as u32 - 'A' as u32,
+            '2'..='7' => ch as u32 - '2' as u32 + 26,
+            _ => return None,
+        };
+        acc = (acc << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Mint the 6-digit TOTP code for raw seed bytes at `unix_seconds`
+/// (RFC 4226 dynamic truncation over HMAC-SHA1, 30-second step).
+pub fn totp_code_at(seed: &[u8], unix_seconds: u64) -> String {
+    let counter = (unix_seconds / TOTP_STEP_SECONDS).to_be_bytes();
+    let key = Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, seed);
+    let digest = sign(&key, &counter);
+    let mac = digest.as_ref();
+    let offset = (mac[mac.len() - 1] & 0x0f) as usize;
+    let binary = (((mac[offset] & 0x7f) as u32) << 24)
+        | ((mac[offset + 1] as u32) << 16)
+        | ((mac[offset + 2] as u32) << 8)
+        | mac[offset + 3] as u32;
+    format!("{:06}", binary % TOTP_DIGITS_MODULUS)
+}
+
+/// Mint the current 6-digit code from a stored authenticator seed
+/// (base32 or `otpauth://` URI, per [`normalize_otp_secret`]).
+pub fn totp_now(seed: &str) -> Result<SecretString, CredentialVaultError> {
+    let bytes = normalize_otp_secret(seed)?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| CredentialVaultError::Backend("system clock is before the epoch".to_string()))?
+        .as_secs();
+    Ok(SecretString::new(
+        totp_code_at(&bytes, secs).into_boxed_str(),
+    ))
 }
 
 fn record_meta(record: &StoredRecord) -> VaultItemMeta {
@@ -1321,5 +1418,54 @@ mod tests {
                 password
             );
         }
+    }
+
+    #[test]
+    fn totp_rfc6238_sha1_vectors() {
+        use super::totp_code_at;
+        // RFC 6238 Appendix B SHA-1 vectors; the seed is the published
+        // ASCII test string (dummy material). Each 6-digit expectation
+        // is the final six digits of the published 8-digit value.
+        let seed = b"12345678901234567890";
+        assert_eq!(totp_code_at(seed, 59), "287082", "RFC 6238 T=59 SHA-1");
+        assert_eq!(
+            totp_code_at(seed, 1_111_111_109),
+            "081804",
+            "RFC 6238 T=1111111109 SHA-1 (07081804)"
+        );
+        assert_eq!(
+            totp_code_at(seed, 1_234_567_890),
+            "005924",
+            "RFC 6238 T=1234567890 SHA-1 (89005924)"
+        );
+    }
+
+    #[test]
+    fn otp_secret_normalization_variants() {
+        use super::{normalize_otp_secret, totp_now};
+        // Base32 encoding of the published RFC 6238 seed above.
+        let plain =
+            normalize_otp_secret("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").expect("decode plain seed");
+        assert_eq!(plain, b"12345678901234567890".as_slice());
+        let messy = normalize_otp_secret(" gezdg nbvg-y3tqojq gezdgnbvgy3tqojq ")
+            .expect("decode messy seed");
+        assert_eq!(messy, plain);
+        let uri = normalize_otp_secret(
+            "otpauth://totp/Example:user?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Example",
+        )
+        .expect("decode otpauth seed");
+        assert_eq!(uri, plain);
+
+        let err = normalize_otp_secret("not!base32").expect_err("invalid seed must fail");
+        assert!(
+            !err.to_string().contains("not!base32"),
+            "error must not echo seed material: {err}"
+        );
+        assert!(normalize_otp_secret("   ").is_err(), "blank seed must fail");
+
+        let code = totp_now("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ").expect("mint current code");
+        let exposed = code.expose_secret();
+        assert_eq!(exposed.chars().count(), 6, "six-digit code");
+        assert!(exposed.chars().all(|c| c.is_ascii_digit()), "digit code");
     }
 }

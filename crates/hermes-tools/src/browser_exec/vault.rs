@@ -29,7 +29,8 @@
 //!   payload; `save_login` still persists first and nests that
 //!   payload exactly like upstream nests its fill result.
 //!
-//! `enter_code` routing lands here; minting/writing codes is G2f.
+//! `enter_code` routing lands here; minting and writing codes is
+//! G2f in `vault_fields`, through [`VaultBackend::resolve_otp_code`].
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -214,6 +215,28 @@ pub trait VaultBackend: Send + Sync {
             self.display_name()
         )))
     }
+    /// Current one-time code for one handle (G2f `enter_code`), or
+    /// `None` when the backend stores no usable seed/code (the caller
+    /// then asks through the masked prompt). The default mints from
+    /// the `otp_secret` seed of [`Self::resolve_secret`] via the
+    /// G2f TOTP helper, which covers the local vault. Manager
+    /// adapters override this with their backend's inherent
+    /// `resolve_otp` (G2d: `OnePasswordLoginBackend::resolve_otp` /
+    /// `BitwardenLoginBackend::resolve_otp`), whose payloads are
+    /// already-minted codes, never seeds, so they must not ride the
+    /// default. Codes are secret-derived: never log or return them
+    /// outside the page-bound write.
+    fn resolve_otp_code(&self, handle: &str) -> Result<Option<SecretString>, CredentialVaultError> {
+        let secret = self.resolve_secret(handle)?;
+        match secret.get("otp_secret") {
+            Some(seed) => {
+                let code = hermes_browser::credential_vault::local::totp_now(seed.expose_secret())?;
+                Ok(Some(code))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Persist a brushed-in login (local vault only). The
     /// password arrives as a [`SecretString`] and is stored
     /// encrypted by G2b or the backend's own store.

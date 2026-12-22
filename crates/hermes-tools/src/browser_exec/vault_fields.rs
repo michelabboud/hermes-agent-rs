@@ -38,8 +38,12 @@
 //!   values in-page and returns booleans/counts, and every exit
 //!   path removes only this operation's stamps.
 //!
-//! `enter_code` (one-time codes) is G2f's seam and stays the named
-//! unavailable payload here.
+//! `enter_code` (Plan 08 G2f) shares the same binding and
+//! write/verify path: it selects a single OTP input or the
+//! segmented set before resolving anything, then mints from the
+//! stored seed, takes the manager's current code, or asks through
+//! the masked prompt, pins again, and writes count-only. Codes
+//! never travel by simulated keystroke and nothing submits.
 //!
 //! The `turn_factory` wiring lane binds [`BoundVaultFill`] into
 //! `BrowserExecConfig::vault_fill` via [`BoundVaultFill::from_config`];
@@ -55,12 +59,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hermes_browser::{CdpSession, CredentialVaultError, VaultItemMeta, VaultKind, VaultSecret};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::vault::{
-    VaultBackend, VaultFill, VaultFillRequest, VaultPrompt, VaultPromptReply, VaultTarget,
+    CodeRequest, VaultBackend, VaultEnterCodeRequest, VaultFill, VaultFillRequest, VaultPrompt,
+    VaultPromptReply, VaultTarget,
 };
 
 /// Stamp attribute prefix (upstream `INSPECTION_STAMP_ATTR`).
@@ -979,6 +984,12 @@ pub trait VaultPageDriver: Send + Sync {
     /// `kind` form when one is open, else the current page.
     async fn select_page(&self, allowed_origins: &[String], kind: VaultKind)
     -> Option<PageBinding>;
+    /// Select the page to bind for one-time-code entry: the same
+    /// scan with the OTP probe instead of a form-kind probe. The
+    /// default reuses the login probe; the CDP driver overrides.
+    async fn select_code_page(&self, allowed_origins: &[String]) -> Option<PageBinding> {
+        self.select_page(allowed_origins, VaultKind::Login).await
+    }
     /// Re-read the binding of `bound`'s session (target/frame/
     /// document generation/origin as observable now).
     async fn binding_now(&self, bound: &PageBinding) -> Option<PageBinding>;
@@ -1179,6 +1190,24 @@ impl BoundVaultFill {
         }
     }
 
+    /// Resolve the current one-time code on a pinned backend
+    /// (blocking worker; called only after binding and field
+    /// selection). `Ok(None)` means no seed/code is stored.
+    async fn resolve_code_with(
+        &self,
+        index: usize,
+        handle: &str,
+    ) -> Result<Option<SecretString>, CredentialVaultError> {
+        let backend = self.backends[index].clone();
+        let handle = handle.to_owned();
+        match tokio::task::spawn_blocking(move || backend.resolve_otp_code(&handle)).await {
+            Ok(result) => result,
+            Err(_) => Err(CredentialVaultError::Backend(
+                "vault code resolve task failed".to_owned(),
+            )),
+        }
+    }
+
     /// The takeover refusal when a human holds the browser.
     fn takeover_refusal(&self) -> Option<Value> {
         self.fence.human_has_control().then(|| {
@@ -1349,6 +1378,109 @@ fn login_next(meta: &VaultItemMeta, identifier_filled: bool) -> String {
     )
 }
 
+/// No selectable code field on the bound page (upstream
+/// `no_code_field`): the site's own device/passkey path is the
+/// honest next step, never a code pasted into chat.
+fn no_code_field_payload() -> Value {
+    json!({
+        "success": false, "error_type": "no_code_field", "filled_fields": 0,
+        "error": "No one-time-code field was found on this page. If the site is asking \
+                  for a verification code, check your authenticator app or device, use \
+                  a passkey or security key if offered, or type the code yourself on \
+                  the page — never paste it into chat.",
+    })
+}
+
+/// The user declined the masked code prompt (upstream
+/// `code_declined` shape, mirroring `payment_declined`). Distinct
+/// from `prompt_unavailable`: the user answered and said no.
+fn code_declined_payload() -> Value {
+    json!({
+        "success": false, "error_type": "code_declined",
+        "error": "The user declined to enter a one-time code. Do not retry; ask them instead.",
+    })
+}
+
+/// Strip grouping from a user-entered code: all whitespace and
+/// hyphens go (upstream prompt cleanup), so "123 456" and
+/// "123-456" write identically.
+fn clean_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect()
+}
+
+/// Selected code-field shape before any code exists (upstream
+/// `classify_otp_controls`): either the single OTP input or the
+/// segmented one-character set in its form, in DOM order.
+enum CodePlan {
+    Single(usize),
+    Segmented(Vec<usize>),
+}
+
+/// Pick the code-field shape from inspected controls, or `None`
+/// when no field qualifies. One OTP-classified control is the
+/// single box; several mean the segmented set: every
+/// one-character text-like control in the first OTP control's
+/// form (the remaining boxes often carry no OTP label of their
+/// own). Anything else refuses rather than guessing a target.
+fn code_plan(raw_controls: &[LoginControl]) -> Option<CodePlan> {
+    let mut otp: Vec<&LoginControl> = raw_controls.iter().filter(|c| is_otp_control(c)).collect();
+    if otp.is_empty() {
+        return None;
+    }
+    otp.sort_by_key(|c| c.index);
+    if otp.len() == 1 {
+        return Some(CodePlan::Single(otp[0].index));
+    }
+    let anchor = otp[0];
+    let mut group: Vec<usize> = raw_controls
+        .iter()
+        .filter(|c| {
+            c.form_index == anchor.form_index
+                && c.max_length == Some(1)
+                && matches!(c.input_type.as_str(), "text" | "tel" | "number" | "")
+        })
+        .map(|c| c.index)
+        .collect();
+    group.sort_unstable();
+    (group.len() >= 2).then_some(CodePlan::Segmented(group))
+}
+
+/// Attach the resolved code to the selected plan (upstream
+/// `build_otp_fills` value stage): the whole code into the single
+/// box, or one character per segmented box. A segmented length
+/// mismatch refuses (`None`) instead of writing a partial code.
+/// Code fills are never trusted-typable.
+fn code_fills(plan: &CodePlan, code: &str) -> Option<Vec<FillValue>> {
+    match plan {
+        CodePlan::Single(index) => Some(vec![FillValue {
+            index: *index,
+            token: "one-time-code".to_owned(),
+            value: code.to_owned(),
+            trusted_typable: false,
+        }]),
+        CodePlan::Segmented(indexes) => {
+            let chars: Vec<char> = code.chars().collect();
+            if chars.len() != indexes.len() {
+                return None;
+            }
+            Some(
+                indexes
+                    .iter()
+                    .zip(chars)
+                    .map(|(index, ch)| FillValue {
+                        index: *index,
+                        token: "one-time-code".to_owned(),
+                        value: ch.to_string(),
+                        trusted_typable: false,
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
 /// Refusal for a moved/reconnected browser session (upstream
 /// `_MOVED` text).
 fn session_changed_payload() -> Value {
@@ -1376,6 +1508,225 @@ fn backend_failure_payload(error: &CredentialVaultError, display_name: &str) -> 
 }
 
 impl BoundVaultFill {
+    /// One-time-code entry (Plan 08 G2f; upstream
+    /// `browser_vault_enter_code` + `_enter_code_on_page`). Shares
+    /// the fill binding discipline: exact-origin pin, rendered
+    /// control inspection, field selection BEFORE any code is
+    /// resolved, pin recheck before writing, count-only reply.
+    /// A code is minted from the stored seed, taken from the
+    /// manager, or asked through the masked prompt — in that
+    /// order — and never travels by trusted typing. Nothing
+    /// submits: a form that auto-submits on the last digit simply
+    /// advances, and the accepted fill is reported as-is.
+    async fn enter_code_inner(
+        &self,
+        request: &VaultEnterCodeRequest,
+        inspected: &mut Option<(PageBinding, String)>,
+    ) -> Value {
+        // Preview pages cannot establish the session/frame/
+        // document binding over their transport: refuse before
+        // resolving anything, exactly like the credential fill.
+        if request.target == VaultTarget::Preview {
+            return super::vault::preview_unavailable_payload();
+        }
+        let handle = request.handle.trim();
+        let display_handle = truncate_chars(handle, 128);
+        let (backend_index, meta) = match self.lookup_meta(handle).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return json!({
+                    "success": false,
+                    "error": format!(
+                        "No vault item with handle {display_handle:?}. \
+                         Use browser_vault action=list. To save a credential: \
+                         run `hermes vault add` in a terminal, or in the desktop \
+                         app open Settings → Credential Vault."
+                    ),
+                });
+            }
+            Err(error) => {
+                let name = self
+                    .backends
+                    .first()
+                    .map(|b| b.display_name().to_owned())
+                    .unwrap_or_else(|| "The vault".to_owned());
+                return backend_failure_payload(&error, &name);
+            }
+        };
+        let backend = &self.backends[backend_index];
+        let allowed = saved_origins(&meta);
+        if allowed.is_empty() {
+            return json!({
+                "success": false, "error_type": "no_origin",
+                "error": format!(
+                    "Vault item {display_handle:?} has no bound origin; {} items are \
+                     filled only on the site they were saved for.",
+                    meta.kind.as_str()
+                ),
+            });
+        }
+        if let Some(refusal) = self.takeover_refusal() {
+            return refusal;
+        }
+        let Some(bound) = self.driver.select_code_page(&allowed).await else {
+            return json!({
+                "success": false,
+                "error": "Could not determine the current page origin on the supervised \
+                          browser session. Open the page with browser_exec first.",
+            });
+        };
+        if !allowed.contains(&bound.origin) {
+            return json!({
+                "success": false, "error_type": "origin_mismatch",
+                "error": format!(
+                    "Refused: current page origin ({}) does not match the vault item's \
+                     bound origin(s) ({}). Vault fills only run on the exact origin(s) \
+                     the credential was saved for.",
+                    bound.origin,
+                    allowed.join(", ")
+                ),
+            });
+        }
+        if let Err(refusal) = self.recheck_binding(&bound).await {
+            return refusal;
+        }
+        if let Some(refusal) = self.takeover_refusal() {
+            return refusal;
+        }
+        let nonce = random_nonce();
+        // Record the stamp slot BEFORE inspecting, so every exit
+        // below removes this operation's stamps (and only its).
+        *inspected = Some((bound.clone(), nonce.clone()));
+        let rows = match self.driver.inspect(&bound, &nonce).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                return json!({
+                    "success": false,
+                    "error": format!(
+                        "Could not inspect page inputs: {}",
+                        truncate_chars(&error, ERROR_MAX_CHARS)
+                    ),
+                });
+            }
+        };
+        let raw_controls: Vec<LoginControl> =
+            rows.iter().filter_map(LoginControl::from_value).collect();
+        // Field selection happens before resolution: no code is
+        // minted, resolved or prompted for a page with nowhere
+        // safe to write it.
+        let Some(plan) = code_plan(&raw_controls) else {
+            return no_code_field_payload();
+        };
+        if backend.needs_unlock() && !backend.is_unlocked() {
+            return backend_failure_payload(&CredentialVaultError::Locked, backend.display_name());
+        }
+        let resolved = match self.resolve_code_with(backend_index, handle).await {
+            Ok(resolved) => resolved,
+            Err(error) => return backend_failure_payload(&error, backend.display_name()),
+        };
+        let (code, source) = match resolved {
+            Some(code) => (code.expose_secret().trim().to_owned(), "automatic"),
+            None => {
+                if !self.prompt.can_prompt() {
+                    return super::vault::prompt_unavailable_payload(
+                        "one-time-code",
+                        "read the code from your authenticator app or device and enter \
+                         it on the page yourself, or retry from an interactive Hermes \
+                         session",
+                    );
+                }
+                let host = bound
+                    .origin
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(&bound.origin)
+                    .to_owned();
+                let reply = self
+                    .prompt
+                    .code_prompt(&CodeRequest {
+                        site: host,
+                        hint: format!(
+                            "Enter the one-time code for {} (spaces and hyphens are ignored)",
+                            meta.label
+                        ),
+                    })
+                    .await;
+                match reply {
+                    VaultPromptReply::Answered(answer) => {
+                        let cleaned = clean_code(answer.expose_secret());
+                        if cleaned.is_empty() {
+                            return code_declined_payload();
+                        }
+                        (cleaned, "prompted")
+                    }
+                    VaultPromptReply::Declined => return code_declined_payload(),
+                    VaultPromptReply::Unavailable => {
+                        return super::vault::prompt_unavailable_payload(
+                            "one-time-code",
+                            "read the code from your authenticator app or device and \
+                             enter it on the page yourself, or retry from an \
+                             interactive Hermes session",
+                        );
+                    }
+                }
+            }
+        };
+        if code.is_empty() {
+            return code_declined_payload();
+        }
+        let Some(fills) = code_fills(&plan, &code) else {
+            return json!({
+                "success": false, "error_type": "code_length_mismatch", "filled_fields": 0,
+                "error": "The code length does not match the segmented code fields on \
+                          this page. Nothing was written.",
+            });
+        };
+        // Pin again immediately before writing: a human-length
+        // prompt may have outlived the page (and the saved item
+        // may have been edited under it).
+        if let Some(refusal) = self.takeover_refusal() {
+            return refusal;
+        }
+        if let Err(refusal) = self.recheck_binding(&bound).await {
+            return refusal;
+        }
+        match self.fresh_meta(backend_index, handle).await {
+            Ok(Some(fresh)) if saved_origins(&fresh).contains(&bound.origin) => {}
+            Ok(_) => {
+                return json!({
+                    "success": false, "error_type": "origin_mismatch",
+                    "error": format!(
+                        "Refused: the saved item changed before the code was written \
+                         and no longer binds {}. Nothing was written.",
+                        bound.origin
+                    ),
+                });
+            }
+            Err(error) => return backend_failure_payload(&error, backend.display_name()),
+        }
+        let secret_values = vec![code];
+        match self.js_write(&bound, &nonce, &fills, &secret_values).await {
+            Ok(0) => {
+                return json!({
+                    "success": false, "error_type": "fill_not_written", "filled_fields": 0,
+                    "error": "No field accepted the write: nothing was filled on this page.",
+                });
+            }
+            Ok(_) => {}
+            Err(refusal) => return refusal,
+        }
+        let landed = match self.poll_verify(&bound, &nonce, &fills).await {
+            Ok(landed) => landed,
+            Err(refusal) => return refusal,
+        };
+        json!({
+            "success": true, "filled_fields": landed, "origin": bound.origin,
+            "source": source,
+            "next": "If the page has not advanced on its own, submit the code on the \
+                     page yourself.",
+        })
+    }
+
     /// Bound-fill orchestration (upstream `browser_vault_fill` +
     /// `_fill_bound_page`). `inspected` receives the binding +
     /// nonce once inspection stamps the page, so the caller can
@@ -1771,21 +2122,47 @@ impl BoundVaultFill {
                 "error": "No field accepted the write: nothing was filled on this page.",
             });
         }
-        // Read-back polling: counts only, origin re-asserted in
-        // every script, binding rechecked every poll. A value is
-        // trusted only once every field held it for a continuous
-        // stability window.
+        // Read-back polling: counts only (see `poll_verify`).
+        let landed = match self.poll_verify(bound, nonce, fills).await {
+            Ok(landed) => landed,
+            Err(refusal) => return refusal,
+        };
+        let mut out = json!({
+            "success": true, "filled_fields": landed, "backend": backend_name,
+            "kind": meta.kind.as_str(), "origin": bound.origin,
+        });
+        if meta.kind == VaultKind::Login {
+            out["identifier_filled"] = json!(identifier_filled);
+            out["next"] = json!(login_next(meta, identifier_filled));
+        } else {
+            let mut tokens: Vec<String> = fills.iter().map(|f| f.token.clone()).collect();
+            tokens.sort();
+            tokens.dedup();
+            out["fields"] = json!(tokens);
+        }
+        out
+    }
+
+    /// Read-back polling shared by credential and code writes
+    /// (upstream `_read_back`): counts only, origin re-asserted in
+    /// every script, binding rechecked every poll. A value is
+    /// trusted only once every field held it for a continuous
+    /// stability window. `Err` carries the refusal payload.
+    async fn poll_verify(
+        &self,
+        bound: &PageBinding,
+        nonce: &str,
+        fills: &[FillValue],
+    ) -> Result<usize, Value> {
         let expected = fills.len();
         let started = Instant::now();
         let mut held_since: Option<Instant> = None;
         let (landed, reverted) = loop {
             tokio::time::sleep(VERIFY_INTERVAL).await;
             if let Some(refusal) = self.takeover_refusal() {
-                return refusal;
+                return Err(refusal);
             }
-            if let Err(refusal) = self.recheck_binding(bound).await {
-                return refusal;
-            }
+            self.recheck_binding(bound).await?;
             let verified = match self
                 .driver
                 .eval_secret(
@@ -1796,22 +2173,22 @@ impl BoundVaultFill {
             {
                 Ok(value) => value,
                 Err(_) => {
-                    return json!({
+                    return Err(json!({
                         "success": false, "error_type": "fill_unverified", "filled_fields": 0,
                         "error": "The page could not be read back; treating the fill as \
                                   failed rather than claiming it landed.",
-                    });
+                    }));
                 }
             };
             if verified.get("refused").and_then(Value::as_str) == Some("origin_changed") {
-                return json!({
+                return Err(json!({
                     "success": false, "error_type": "origin_changed", "filled_fields": 0,
                     "error": format!(
                         "The page left the bound origin ({}) before the fill could be \
                          read back; treating it as failed.",
                         bound.origin
                     ),
-                });
+                }));
             }
             let landed_now = verified.get("landed").and_then(Value::as_u64).unwrap_or(0) as usize;
             let reverted_now = verified
@@ -1832,28 +2209,15 @@ impl BoundVaultFill {
             }
         };
         if landed < expected {
-            return json!({
+            return Err(json!({
                 "success": false, "error_type": "fill_reverted", "filled_fields": 0,
                 "error": format!(
                     "The page did not keep the value: {reverted} of {expected} field(s) \
                      reverted or were re-rendered. Nothing is filled."
                 ),
-            });
+            }));
         }
-        let mut out = json!({
-            "success": true, "filled_fields": landed, "backend": backend_name,
-            "kind": meta.kind.as_str(), "origin": bound.origin,
-        });
-        if meta.kind == VaultKind::Login {
-            out["identifier_filled"] = json!(identifier_filled);
-            out["next"] = json!(login_next(meta, identifier_filled));
-        } else {
-            let mut tokens: Vec<String> = fills.iter().map(|f| f.token.clone()).collect();
-            tokens.sort();
-            tokens.dedup();
-            out["fields"] = json!(tokens);
-        }
-        out
+        Ok(landed)
     }
 }
 
@@ -1868,8 +2232,13 @@ impl VaultFill for BoundVaultFill {
         out
     }
 
-    async fn enter_code(&self, _request: &super::vault::VaultEnterCodeRequest) -> Value {
-        super::vault::fill_unavailable_payload()
+    async fn enter_code(&self, request: &VaultEnterCodeRequest) -> Value {
+        let mut inspected: Option<(PageBinding, String)> = None;
+        let out = self.enter_code_inner(request, &mut inspected).await;
+        if let Some((binding, nonce)) = &inspected {
+            self.driver.unstamp(binding, nonce).await;
+        }
+        out
     }
 }
 
@@ -1892,6 +2261,15 @@ fn probe_js(kind: VaultKind) -> String {
             "input[autocomplete^=address-], [autocomplete=postal-code], [name*=address i], [name*=zip i], [name*=postal i]"
         }
     };
+    PROBE_JS.replace("__SEL__", &js_string(selector))
+}
+
+/// OTP-presence probe for code-page selection (G2f): a rendered
+/// one-time-code control in the document or any open shadow root.
+fn code_probe_js() -> String {
+    let selector = "input[autocomplete~=\"one-time-code\"], input[name*=otp i], \
+                    input[name*=code i], input[placeholder*=code i], \
+                    input[aria-label*=code i]";
     PROBE_JS.replace("__SEL__", &js_string(selector))
 }
 
@@ -1995,12 +2373,12 @@ impl CdpVaultPage {
     }
 }
 
-#[async_trait]
-impl VaultPageDriver for CdpVaultPage {
-    async fn select_page(
+impl CdpVaultPage {
+    /// Scan page targets and pick the bound page by `probe`.
+    async fn select_page_with_probe(
         &self,
         allowed_origins: &[String],
-        kind: VaultKind,
+        probe: &str,
     ) -> Option<PageBinding> {
         let session = self
             .session
@@ -2036,7 +2414,6 @@ impl VaultPageDriver for CdpVaultPage {
             page_targets.retain(|t| t != current);
             page_targets.insert(0, current.clone());
         }
-        let probe = probe_js(kind);
         let mut candidates: Vec<(PageBinding, bool)> = Vec::new();
         for target_id in page_targets.into_iter().take(MAX_PAGE_TARGETS) {
             let sid = if current_target.as_deref() == Some(target_id.as_str()) {
@@ -2056,13 +2433,30 @@ impl VaultPageDriver for CdpVaultPage {
             let Some(origin) = read_origin(&session, &sid, deadline).await else {
                 continue;
             };
-            let probe_ok = eval_value(&session, &sid, &probe, deadline, false)
+            let probe_ok = eval_value(&session, &sid, probe, deadline, false)
                 .await
                 .map(|v| v.as_bool() == Some(true))
                 .unwrap_or(false);
             candidates.push((Self::binding(&session, &target_id, &sid, origin), probe_ok));
         }
         pick_page_binding(&candidates, allowed_origins, current_sid.as_deref())
+    }
+}
+
+#[async_trait]
+impl VaultPageDriver for CdpVaultPage {
+    async fn select_page(
+        &self,
+        allowed_origins: &[String],
+        kind: VaultKind,
+    ) -> Option<PageBinding> {
+        self.select_page_with_probe(allowed_origins, &probe_js(kind))
+            .await
+    }
+
+    async fn select_code_page(&self, allowed_origins: &[String]) -> Option<PageBinding> {
+        self.select_page_with_probe(allowed_origins, &code_probe_js())
+            .await
     }
 
     async fn binding_now(&self, bound: &PageBinding) -> Option<PageBinding> {
@@ -2160,7 +2554,8 @@ impl VaultPageDriver for CdpVaultPage {
 mod tests {
     use super::*;
     use crate::browser_exec::vault::{
-        CodeRequest, PaymentConfirmationRequest, SaveLoginAnswer, SaveLoginRequest, UnlockRequest,
+        CodeRequest, NoVaultPrompt, PaymentConfirmationRequest, SaveLoginAnswer, SaveLoginRequest,
+        UnlockRequest, VaultEnterCodeRequest,
     };
     use secrecy::SecretString;
     use std::collections::BTreeMap;
@@ -2320,6 +2715,34 @@ mod tests {
             ];
             driver.fill_value = json!({ "filled": 4 });
             driver.verify_value = json!({ "landed": 4, "reverted": 0, "missing": [] });
+            driver
+        }
+
+        fn segmented_code_page() -> Self {
+            let mut driver = Self::login_page();
+            driver.inspect_rows = (0..6)
+                .map(|i| {
+                    json!({
+                        "autocomplete": if i == 0 { "one-time-code" } else { "" },
+                        "formIndex": 0, "index": i,
+                        "label": format!("Verification code digit {}", i + 1),
+                        "name": "otp", "type": "text", "maxLength": 1,
+                    })
+                })
+                .collect();
+            driver.fill_value = json!({ "filled": 6 });
+            driver.verify_value = json!({ "landed": 6, "reverted": 0, "missing": [] });
+            driver
+        }
+
+        fn single_code_page() -> Self {
+            let mut driver = Self::login_page();
+            driver.inspect_rows = vec![json!({
+                "autocomplete": "one-time-code", "formIndex": 0, "index": 0,
+                "label": "Verification code", "name": "otp", "type": "text", "maxLength": 6,
+            })];
+            driver.fill_value = json!({ "filled": 1 });
+            driver.verify_value = json!({ "landed": 1, "reverted": 0, "missing": [] });
             driver
         }
     }
@@ -2737,5 +3160,390 @@ mod tests {
         assert_eq!(picked.index, 9);
         let picked = select_password_target(&[mk(5, 90), mk(2, 90)]).unwrap();
         assert_eq!(picked.index, 2);
+    }
+
+    // ── G2f one-time codes ──────────────────────────────────────────
+
+    /// RFC 6238 Appendix B SHA-1 vector at T=59s (published 8-digit
+    /// value 94287082; dummy test material, never a real seed's code).
+    const RFC6238_CODE: &str = "287082";
+    /// Base32 of the published RFC 6238 seed "12345678901234567890".
+    const RFC6238_SEED_B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    /// Backend whose code seam is counted directly (the manager shape:
+    /// `resolve_otp_code` overrides, `resolve_secret` stays untouched).
+    struct CodeBackend {
+        meta: VaultItemMeta,
+        code: Option<String>,
+        code_calls: Arc<AtomicUsize>,
+        resolve_calls: Arc<AtomicUsize>,
+    }
+
+    impl VaultBackend for CodeBackend {
+        fn name(&self) -> &str {
+            "local"
+        }
+        fn display_name(&self) -> &str {
+            "Hermes vault"
+        }
+        fn list_items(&self) -> Result<Vec<VaultItemMeta>, CredentialVaultError> {
+            Ok(vec![self.meta.clone()])
+        }
+        fn metadata_item(
+            &self,
+            handle: &str,
+        ) -> Result<Option<VaultItemMeta>, CredentialVaultError> {
+            Ok((self.meta.handle == handle).then(|| self.meta.clone()))
+        }
+        fn resolve_secret(&self, _handle: &str) -> Result<VaultSecret, CredentialVaultError> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            VaultSecret::login(secret(PASSWORD), None)
+        }
+        fn resolve_otp_code(
+            &self,
+            _handle: &str,
+        ) -> Result<Option<SecretString>, CredentialVaultError> {
+            self.code_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.code.clone().map(|c| secret(&c)))
+        }
+    }
+
+    /// Backend with a stored seed and no code override, exercising the
+    /// trait-default TOTP mint from `resolve_secret`.
+    struct SeedMintBackend {
+        meta: VaultItemMeta,
+        seed: String,
+        resolve_calls: Arc<AtomicUsize>,
+    }
+
+    impl VaultBackend for SeedMintBackend {
+        fn name(&self) -> &str {
+            "local"
+        }
+        fn display_name(&self) -> &str {
+            "Hermes vault"
+        }
+        fn list_items(&self) -> Result<Vec<VaultItemMeta>, CredentialVaultError> {
+            Ok(vec![self.meta.clone()])
+        }
+        fn metadata_item(
+            &self,
+            handle: &str,
+        ) -> Result<Option<VaultItemMeta>, CredentialVaultError> {
+            Ok((self.meta.handle == handle).then(|| self.meta.clone()))
+        }
+        fn resolve_secret(&self, _handle: &str) -> Result<VaultSecret, CredentialVaultError> {
+            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+            VaultSecret::login(secret(PASSWORD), Some(secret(&self.seed)))
+        }
+    }
+
+    struct ScriptedCodePrompt {
+        can_prompt: bool,
+        code_reply: VaultPromptReply<SecretString>,
+        code_requests: Arc<StdMutex<Vec<CodeRequest>>>,
+    }
+
+    #[async_trait]
+    impl VaultPrompt for ScriptedCodePrompt {
+        fn can_prompt(&self) -> bool {
+            self.can_prompt
+        }
+        async fn save_login_prompt(
+            &self,
+            _request: &SaveLoginRequest,
+        ) -> VaultPromptReply<SaveLoginAnswer> {
+            VaultPromptReply::Declined
+        }
+        async fn code_prompt(&self, request: &CodeRequest) -> VaultPromptReply<SecretString> {
+            self.code_requests.lock().unwrap().push(request.clone());
+            self.code_reply.clone()
+        }
+        async fn unlock_prompt(&self, _request: &UnlockRequest) -> VaultPromptReply<SecretString> {
+            VaultPromptReply::Declined
+        }
+        async fn confirm_payment(
+            &self,
+            _request: &PaymentConfirmationRequest,
+        ) -> VaultPromptReply<()> {
+            VaultPromptReply::Declined
+        }
+    }
+
+    fn code_meta(has_otp: bool) -> VaultItemMeta {
+        VaultItemMeta {
+            has_otp,
+            ..login_meta()
+        }
+    }
+
+    fn code_fill_with(
+        backend: Arc<dyn VaultBackend>,
+        driver: FakeDriver,
+        prompt: Arc<dyn VaultPrompt>,
+    ) -> (BoundVaultFill, Arc<StdMutex<FakeCalls>>) {
+        let calls = driver.calls.clone();
+        (
+            BoundVaultFill::new(
+                vec![backend],
+                prompt,
+                Arc::new(driver),
+                Arc::new(Fence(false)),
+            ),
+            calls,
+        )
+    }
+
+    fn code_request(handle: &str) -> VaultEnterCodeRequest {
+        VaultEnterCodeRequest {
+            handle: handle.to_owned(),
+            target: VaultTarget::Browser,
+        }
+    }
+
+    fn counted_code_backend(
+        code: Option<String>,
+    ) -> (Arc<dyn VaultBackend>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let code_calls = Arc::new(AtomicUsize::new(0));
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn VaultBackend> = Arc::new(CodeBackend {
+            meta: code_meta(code.is_some()),
+            code,
+            code_calls: code_calls.clone(),
+            resolve_calls: resolve_calls.clone(),
+        });
+        (backend, code_calls, resolve_calls)
+    }
+
+    #[tokio::test]
+    async fn vault_code_multi_box_reply_is_count_only() {
+        let (backend, code_calls, resolve_calls) =
+            counted_code_backend(Some(RFC6238_CODE.to_owned()));
+        let prompt = Arc::new(ScriptedCodePrompt {
+            can_prompt: true,
+            code_reply: VaultPromptReply::Declined,
+            code_requests: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let (fill, calls) = code_fill_with(backend, FakeDriver::segmented_code_page(), prompt);
+
+        let out = fill.enter_code(&code_request("vault_0123456789ab")).await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["filled_fields"], 6, "{out}");
+        assert_eq!(out["origin"], "https://example.com", "{out}");
+        assert_eq!(out["source"], "automatic", "{out}");
+        assert!(
+            !out.to_string().contains(RFC6238_CODE),
+            "code must never appear in the reply: {out}"
+        );
+        assert_eq!(code_calls.load(Ordering::SeqCst), 1, "{out}");
+        assert_eq!(
+            resolve_calls.load(Ordering::SeqCst),
+            0,
+            "code seam used directly, no seed resolve: {out}"
+        );
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.inserts.is_empty(),
+            "codes are never typed: {:?}",
+            calls.inserts
+        );
+        for expr in &calls.eval_exprs {
+            assert!(!expr.contains(".click()"), "no submit click");
+            assert!(!expr.contains(".submit("), "no form submit");
+        }
+        assert!(
+            calls
+                .eval_exprs
+                .iter()
+                .any(|e| e.contains("let filled = 0")),
+            "segmented write ran"
+        );
+        assert_eq!(
+            calls.unstamps.len(),
+            1,
+            "own stamps removed: {:?}",
+            calls.unstamps
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_code_never_mints_on_wrong_origin() {
+        let (backend, code_calls, resolve_calls) =
+            counted_code_backend(Some(RFC6238_CODE.to_owned()));
+        let mut driver = FakeDriver::segmented_code_page();
+        driver.tabs = vec![(binding("T1", "S1", "https://evil.example.com", 7), true)];
+        let prompt = Arc::new(ScriptedCodePrompt {
+            can_prompt: true,
+            code_reply: VaultPromptReply::Answered(secret(RFC6238_CODE)),
+            code_requests: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let (fill, calls) = code_fill_with(backend, driver, prompt);
+
+        let out = fill.enter_code(&code_request("vault_0123456789ab")).await;
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "origin_mismatch", "{out}");
+        assert_eq!(
+            code_calls.load(Ordering::SeqCst),
+            0,
+            "never mint on the wrong origin: {out}"
+        );
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 0, "{out}");
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.eval_exprs.is_empty(),
+            "no script ran: {:?}",
+            calls.eval_exprs
+        );
+        assert!(calls.inserts.is_empty(), "no typing: {:?}", calls.inserts);
+        assert!(
+            calls.inspect_nonces.is_empty(),
+            "page never inspected: {:?}",
+            calls.inspect_nonces
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_code_prompt_decline_and_headless_are_distinct() {
+        // Declined: the user said no → `code_declined`, nothing written.
+        let (backend, code_calls, _resolve) = counted_code_backend(None);
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let prompt = Arc::new(ScriptedCodePrompt {
+            can_prompt: true,
+            code_reply: VaultPromptReply::Declined,
+            code_requests: requests.clone(),
+        });
+        let (fill, calls) = code_fill_with(backend, FakeDriver::single_code_page(), prompt);
+        let out = fill.enter_code(&code_request("vault_0123456789ab")).await;
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "code_declined", "{out}");
+        assert_eq!(
+            code_calls.load(Ordering::SeqCst),
+            1,
+            "seed tried first: {out}"
+        );
+        assert!(
+            calls.lock().unwrap().eval_exprs.is_empty(),
+            "decline writes nothing"
+        );
+        {
+            let asked = requests.lock().unwrap();
+            assert_eq!(asked.len(), 1, "one masked prompt: {asked:?}");
+            assert_eq!(
+                asked[0].site, "example.com",
+                "prompt names the checked host"
+            );
+        }
+
+        // Headless: nobody can answer → `prompt_unavailable`, never
+        // reported as a decline.
+        let (backend, _code, _resolve) = counted_code_backend(None);
+        let (fill, calls) = code_fill_with(
+            backend,
+            FakeDriver::single_code_page(),
+            Arc::new(NoVaultPrompt),
+        );
+        let out = fill.enter_code(&code_request("vault_0123456789ab")).await;
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "prompt_unavailable", "{out}");
+        assert!(
+            calls.lock().unwrap().eval_exprs.is_empty(),
+            "headless writes nothing"
+        );
+
+        // Answered: spaces and hyphens are trimmed before the write,
+        // and the reply stays count-only.
+        let (backend, _code, _resolve) = counted_code_backend(None);
+        let prompt = Arc::new(ScriptedCodePrompt {
+            can_prompt: true,
+            code_reply: VaultPromptReply::Answered(secret(" 123-456 ")),
+            code_requests: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let (fill, calls) = code_fill_with(backend, FakeDriver::single_code_page(), prompt);
+        let out = fill.enter_code(&code_request("vault_0123456789ab")).await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["filled_fields"], 1, "{out}");
+        assert_eq!(out["source"], "prompted", "{out}");
+        assert!(
+            !out.to_string().contains("123456"),
+            "prompted code must not appear in the reply: {out}"
+        );
+        let calls = calls.lock().unwrap();
+        let joined = calls.eval_exprs.join("\n");
+        assert!(
+            joined.contains("\"123456\""),
+            "trimmed code written to the single box"
+        );
+        assert!(
+            calls.inserts.is_empty(),
+            "codes are never typed: {:?}",
+            calls.inserts
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_code_mints_from_saved_seed_after_binding() {
+        // No code field on the page: refuse before resolving anything,
+        // with the device/passkey guidance.
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn VaultBackend> = Arc::new(SeedMintBackend {
+            meta: code_meta(true),
+            seed: RFC6238_SEED_B32.to_owned(),
+            resolve_calls: resolve_calls.clone(),
+        });
+        let prompt = Arc::new(ScriptedCodePrompt {
+            can_prompt: true,
+            code_reply: VaultPromptReply::Declined,
+            code_requests: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let (fill, _calls) = code_fill_with(backend, FakeDriver::login_page(), prompt);
+        let out = fill.enter_code(&code_request("vault_0123456789ab")).await;
+        assert_eq!(out["success"], false, "{out}");
+        assert_eq!(out["error_type"], "no_code_field", "{out}");
+        assert_eq!(
+            resolve_calls.load(Ordering::SeqCst),
+            0,
+            "no field, no resolution: {out}"
+        );
+        assert!(
+            out["error"].as_str().unwrap().contains("passkey"),
+            "device/passkey guidance: {out}"
+        );
+        assert!(
+            !out.to_string().contains(RFC6238_SEED_B32),
+            "seed must never appear in the reply: {out}"
+        );
+
+        // Segmented page: the default seam mints from the saved seed
+        // after binding; the reply is count-only.
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn VaultBackend> = Arc::new(SeedMintBackend {
+            meta: code_meta(true),
+            seed: RFC6238_SEED_B32.to_owned(),
+            resolve_calls: resolve_calls.clone(),
+        });
+        let prompt = Arc::new(ScriptedCodePrompt {
+            can_prompt: true,
+            code_reply: VaultPromptReply::Declined,
+            code_requests: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let (fill, calls) = code_fill_with(backend, FakeDriver::segmented_code_page(), prompt);
+        let out = fill.enter_code(&code_request("vault_0123456789ab")).await;
+        assert_eq!(out["success"], true, "{out}");
+        assert_eq!(out["filled_fields"], 6, "{out}");
+        assert_eq!(out["source"], "automatic", "{out}");
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 1, "{out}");
+        assert!(
+            !out.to_string().contains(RFC6238_SEED_B32),
+            "seed must never appear in the reply: {out}"
+        );
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.inserts.is_empty(),
+            "codes are never typed: {:?}",
+            calls.inserts
+        );
+        for expr in &calls.eval_exprs {
+            assert!(!expr.contains(".click()"), "no submit click");
+        }
     }
 }
