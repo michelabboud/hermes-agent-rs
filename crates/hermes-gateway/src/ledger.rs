@@ -8,6 +8,7 @@
 //! result. The default implementation is in-memory; a durable
 //! gateway-owned ledger DB is a later package (see crate docs).
 
+use std::future::Future;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -188,10 +189,33 @@ pub async fn send_ledgered(
             platform: platform.to_owned(),
         });
     };
+    send_recorded(ledger, platform, msg, adapter.send(msg)).await
+}
+
+/// The ledger bracket around any provider call: record the obligation
+/// for `msg`, drive `send`, settle the entry from its result.
+///
+/// `send` is a lazy future the caller built after resolving the adapter
+/// (an unresolved adapter never reaches this function, so nothing is
+/// recorded for it). It is not polled until
+/// [`SendLedger::record_obligation`] has returned, which is the whole
+/// guarantee: a crash or cancellation mid-send leaves a `Pending` row.
+/// `msg` is only what is recorded; the caller decides what text that
+/// carries (for example a fixed kind label instead of a body), and the
+/// future decides what is actually sent.
+pub async fn send_recorded<F>(
+    ledger: &dyn SendLedger,
+    platform: &str,
+    msg: &OutboundMessage,
+    send: F,
+) -> Result<ReceiptId, SendLedgerError>
+where
+    F: Future<Output = Result<ReceiptId, AdapterError>> + Send,
+{
     let obligation_id = ledger
         .record_obligation(platform, &msg.chat_id, &msg.text, msg.reply_to.as_deref())
         .await;
-    match adapter.send(msg).await {
+    match send.await {
         Ok(receipt) => {
             ledger.mark_delivered(&obligation_id, &receipt).await;
             Ok(receipt)
@@ -348,6 +372,36 @@ mod tests {
             }
             other => panic!("expected failed entry, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_recorded_polls_the_future_only_after_the_obligation_exists() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let ledger = LoggingLedger {
+            inner: InMemoryLedger::new(),
+            log: log.clone(),
+        };
+        let send_log = log.clone();
+        // The future is built first but must not run until recorded.
+        let send = async move {
+            send_log.lock().expect("lock").push("send".to_owned());
+            Ok::<_, AdapterError>("r1".to_owned())
+        };
+        let receipt = send_recorded(&ledger, "telegram", &outbound(), send)
+            .await
+            .expect("send ok");
+        assert_eq!(receipt, "r1");
+        assert_eq!(*log.lock().expect("lock"), ["record", "send", "delivered"]);
+
+        let failing =
+            async { Err::<ReceiptId, _>(AdapterError::unsupported("telegram", "send_media")) };
+        let err = send_recorded(&ledger, "telegram", &outbound(), failing)
+            .await
+            .expect_err("must fail");
+        assert!(matches!(err, SendLedgerError::Adapter(_)), "{err:?}");
+        let entries = ledger.entries().await;
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(entries[1].status, LedgerStatus::Failed { .. }));
     }
 
     #[tokio::test]
