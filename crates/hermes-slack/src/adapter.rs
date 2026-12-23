@@ -29,6 +29,7 @@ use crate::normalize::{
     ack_payload, event_callback_payload, extract_envelope_id, is_disconnect_frame, is_hello_frame,
     is_ping_frame, is_pong_frame, normalize_envelope, normalize_rich_message, thread_ts_of,
 };
+use crate::rehydrate;
 use crate::ssrf;
 use crate::transport::{SlackTransport, SocketStream, TransportError, validate_socket_url};
 use crate::watermark::ThreadWatermarks;
@@ -57,6 +58,9 @@ const MAX_ENVELOPES_PER_EVENT: usize = 16;
 /// Bound on remembered normalized event ids (reconnect replays share
 /// one durable event instead of re-queueing).
 const SEEN_CAP: usize = 2_048;
+/// Bound on retained rehydrate diagnostics (fixed strings only, no
+/// provider detail, no token material).
+const REHYDRATE_DIAGNOSTICS_CAP: usize = 32;
 
 const INBOUND_CAPACITY: usize = 256;
 const RICH_CAPACITY: usize = 256;
@@ -263,6 +267,22 @@ struct Inner {
     malformed_count: AtomicUsize,
     shutdown_events: Mutex<Vec<String>>,
     watermarks: Arc<ThreadWatermarks>,
+    /// `(channel, thread root)` pairs already rehydrated under the
+    /// current connection generation (one attempt per thread per
+    /// generation; cleared on every successful (re)connect).
+    rehydrate_attempts: Mutex<HashSet<(String, String)>>,
+    /// Cached `conversations.history` thread-root lookups (2,500
+    /// entries, 60 s TTL); persists across generations so a reconnect
+    /// does not refetch a root fetched just before the drop.
+    root_cache: Mutex<rehydrate::RootLookupCache>,
+    /// `event_id` → `(channel, thread root)` for admitted addressed
+    /// thread events awaiting durable settlement. Bounded like the
+    /// pending map; entries leave on settlement.
+    settled_meta: Mutex<HashMap<String, (String, String)>>,
+    /// Fixed rehydrate diagnostics (e.g. `missing_scope`), newest
+    /// last, bounded. The failed fetch itself never advances the
+    /// persisted watermark past the currently settled message.
+    rehydrate_diagnostics: Mutex<VecDeque<String>>,
     /// Live routing configuration; `None` keeps the legacy
     /// `InboundMessage` queue behavior for standalone callers.
     live: Mutex<Option<SlackLive>>,
@@ -311,6 +331,10 @@ impl SlackAdapter {
                 malformed_count: AtomicUsize::new(0),
                 shutdown_events: Mutex::new(Vec::new()),
                 watermarks: Arc::new(ThreadWatermarks::new()),
+                rehydrate_attempts: Mutex::new(HashSet::new()),
+                root_cache: Mutex::new(rehydrate::RootLookupCache::new()),
+                settled_meta: Mutex::new(HashMap::new()),
+                rehydrate_diagnostics: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -368,6 +392,69 @@ impl SlackAdapter {
     /// `SessionPort`; this crate opens no database).
     pub fn watermarks(&self) -> &Arc<ThreadWatermarks> {
         &self.inner.watermarks
+    }
+
+    /// Fixed rehydrate diagnostics retained so far, oldest first.
+    pub fn rehydrate_diagnostics(&self) -> Vec<String> {
+        self.inner
+            .rehydrate_diagnostics
+            .lock()
+            .expect("diagnostics lock")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn push_diagnostic(&self, diagnostic: String) {
+        let mut guard = self
+            .inner
+            .rehydrate_diagnostics
+            .lock()
+            .expect("diagnostics lock");
+        guard.push_back(diagnostic);
+        while guard.len() > REHYDRATE_DIAGNOSTICS_CAP {
+            guard.pop_front();
+        }
+    }
+
+    /// Claim the single rehydration attempt for `(channel, root)`
+    /// under the current connection generation: `true` for the first
+    /// claimant, `false` when this thread was already attempted.
+    fn claim_rehydrate(&self, channel: &str, root: &str) -> bool {
+        self.inner
+            .rehydrate_attempts
+            .lock()
+            .expect("rehydrate attempts lock")
+            .insert((channel.to_owned(), root.to_owned()))
+    }
+
+    /// Restore durable thread watermarks after a successful `auth.test`:
+    /// a foreign-team or wrong-version checkpoint restores nothing, and
+    /// every restored root re-arms bot-touched wakeup (those roots were
+    /// settled before they were persisted, so follow-ups wake without
+    /// a fresh mention; unknown threads still need one for cold wakeup).
+    fn restore_thread_checkpoints(&self, live: &SlackLive) {
+        let marks = rehydrate::load_checkpoint_marks(&live.checkpoint, &live.team);
+        if marks.is_empty() {
+            return;
+        }
+        self.inner.watermarks.restore(&marks);
+        let mut touched = self.inner.touched.lock().expect("touched lock");
+        for (channel, root, _) in &marks {
+            touched.mark(channel, root);
+        }
+    }
+
+    /// Rewrite the checkpoint after durable settlement of an addressed
+    /// thread event: sorted marks, 5,000 cap, ids only, atomically at
+    /// `0600`. A failed write keeps the previous file (the rename never
+    /// lands) and records a fixed diagnostic; the next settlement
+    /// retries from the live watermarks.
+    fn save_thread_checkpoint(&self, live: &SlackLive) {
+        let marks = self.inner.watermarks.snapshot();
+        if let Err(error) = rehydrate::save_checkpoint_marks(&live.checkpoint, &live.team, &marks) {
+            self.push_diagnostic(format!("slack checkpoint save failed: {}", error.kind()));
+        }
     }
 
     /// Malformed frames dropped by the receive loop so far.
@@ -449,6 +536,7 @@ impl SlackAdapter {
             }
         };
         *self.inner.bot_user_id.lock().expect("bot id lock") = Some(bot_user_id);
+        self.restore_thread_checkpoints(&live);
         if matches!(live.mode, SlackMode::Events) {
             self.set_state(LiveState::Running);
             return Ok(());
@@ -540,6 +628,13 @@ impl SlackAdapter {
     /// new reader is never concurrent with the old socket. Caller
     /// holds the lifecycle lock.
     fn spawn_managed_loop(&self, socket: Arc<dyn SocketStream>, generation: u64) {
+        // A successful (re)connect opens a new generation: every thread
+        // gets one fresh rehydration attempt.
+        self.inner
+            .rehydrate_attempts
+            .lock()
+            .expect("rehydrate attempts lock")
+            .clear();
         let _ = self.inner.cancel.send(false);
         *self.inner.socket.lock().expect("socket lock") = Some(Arc::clone(&socket));
         *self.inner.last_activity.lock().expect("activity lock") = Instant::now();
@@ -831,6 +926,39 @@ impl SlackAdapter {
             .unwrap_or_else(|| event.event_id.clone());
         let chat = event.route.chat.clone();
         let addressed = event.addressed;
+        let has_thread = event.route.thread.is_some();
+        let mut event = event;
+        // S6: on the first live inbound reply per thread root per
+        // connection generation, fold missed context into this same
+        // admitted event — quoted background, never a separate event
+        // and never new commands. The fetch runs after admission, so
+        // the port only ever looks up already-admitted work, and the
+        // pending/ACK bookkeeping above is untouched: a failed fetch
+        // preserves Slack's delivery retry instead of consuming it.
+        let is_reply = event
+            .route
+            .thread
+            .as_deref()
+            .is_some_and(|thread| thread != event.event_id);
+        if is_reply && self.claim_rehydrate(&chat, &root) {
+            let watermark_before = self.inner.watermarks.watermark(&chat, &root);
+            let outcome = rehydrate::hydrate_thread_text(
+                &*self.inner.transport,
+                &self.inner.root_cache,
+                &chat,
+                &root,
+                watermark_before.as_deref(),
+                &event_id,
+                &event.msg.text,
+            )
+            .await;
+            if outcome.hydrated {
+                event.msg.text = outcome.text;
+            }
+            if let Some(diagnostic) = outcome.diagnostic {
+                self.push_diagnostic(diagnostic.to_owned());
+            }
+        }
         let rich_tx = self.inner.rich_tx.lock().expect("rich tx lock").clone();
         match rich_tx {
             Some(tx) if tx.try_send(event).is_ok() => {
@@ -841,6 +969,15 @@ impl SlackAdapter {
                         .lock()
                         .expect("touched lock")
                         .mark(&chat, &root);
+                }
+                if addressed && has_thread {
+                    // Remember where this event settles so `settled`
+                    // can persist the checkpoint past it — and only
+                    // past durably settled addressed thread events.
+                    let mut meta = self.inner.settled_meta.lock().expect("meta lock");
+                    if meta.len() < PENDING_CAP {
+                        meta.insert(event_id, (chat, root));
+                    }
                 }
             }
             _ => {
@@ -1316,12 +1453,28 @@ impl PlatformAdapter for SlackAdapter {
         if self.inner.live.lock().expect("live lock").is_none() {
             return;
         }
+        // S6: checkpoint writes gate on durable settlement of an
+        // addressed thread event only. Take the admission-time note
+        // first so every settlement path consumes it exactly once.
+        let settled_thread = self
+            .inner
+            .settled_meta
+            .lock()
+            .expect("meta lock")
+            .remove(event_id);
         let entry = self
             .inner
             .pending
             .lock()
             .expect("pending lock")
             .remove(event_id);
+        let live = self.inner.live.lock().expect("live lock").clone();
+        if accepted
+            && settled_thread.is_some()
+            && let Some(live) = live
+        {
+            self.save_thread_checkpoint(&live);
+        }
         let Some(entry) = entry else { return };
         if !accepted || entry.first_seen.elapsed() > ACK_TIMEOUT || entry.envelopes.is_empty() {
             return;
@@ -1679,6 +1832,165 @@ mod tests {
         assert_eq!(posted.len(), 1);
         assert_eq!(posted[0]["thread_ts"], "1.000001");
         adapter.shutdown().await;
+    }
+
+    fn scratch_checkpoint(tag: &str, body: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "hermes-slack-adapter-{}-{}-{n}.json",
+            std::process::id(),
+            tag
+        ));
+        std::fs::write(&path, body).expect("scratch checkpoint");
+        path
+    }
+
+    #[tokio::test]
+    async fn restart_restores_checkpoint_hydrates_once_and_persists() {
+        // S6 end to end: the checkpoint restores the watermark and the
+        // bot-touched wakeup, the first reply folds missed context into
+        // its own event, a second reply refetches nothing, and durable
+        // settlement rewrites the checkpoint.
+        let checkpoint = scratch_checkpoint(
+            "restart",
+            r#"{"version":1,"team":"T1","marks":[["C1","1.000001","2.000001"]]}"#,
+        );
+        let fake = Arc::new(FakeTransport::new());
+        fake.queue_api_result(Ok(serde_json::json!({
+            "ok": true, "team_id": "T1", "user_id": "UBOT",
+        })));
+        fake.queue_api_result(Ok(serde_json::json!({
+            "ok": true,
+            "messages": [
+                {"type": "message", "user": "U1", "text": "missed while away", "ts": "2.500001"},
+            ],
+        })));
+        let mut live = live_default();
+        live.checkpoint = checkpoint.clone();
+        let adapter = SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(live);
+        fake.push_socket_frame(r#"{"type":"hello"}"#.to_owned());
+        adapter.start().await.expect("start ok");
+        assert_eq!(
+            adapter.watermarks().watermark("C1", "1.000001").as_deref(),
+            Some("2.000001")
+        );
+
+        // Follow-up without a fresh mention still wakes the bot: the
+        // restored root re-armed bot-touched wakeup.
+        fake.push_socket_frame(rich_frame(
+            "env-reply",
+            json!({
+                "type": "message", "user": "U1", "channel": "C1",
+                "text": "live reply", "ts": "3.000001", "thread_ts": "1.000001",
+                "channel_type": "channel",
+            }),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("first within timeout")
+            .expect("first event");
+        assert!(first.addressed);
+        assert!(first.msg.text.contains("missed while away"));
+        assert!(!first.msg.text.contains("1.000001"));
+        assert!(first.msg.text.ends_with("live reply"));
+        assert!(adapter.rehydrate_diagnostics().is_empty());
+
+        // Durable settlement persists the checkpoint past this event.
+        adapter.settled("3.000001", true).await;
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&checkpoint).expect("checkpoint saved"))
+                .expect("valid checkpoint");
+        assert_eq!(saved.get("version").and_then(Value::as_u64), Some(1));
+        assert_eq!(saved.get("team").and_then(Value::as_str), Some("T1"));
+        assert!(
+            saved
+                .get("marks")
+                .and_then(Value::as_array)
+                .is_some_and(|marks| marks
+                    .iter()
+                    .any(|mark| mark == &json!(["C1", "1.000001", "3.000001"])))
+        );
+
+        // Second reply in the same generation: no second fetch, the
+        // turn flows through unmodified.
+        fake.push_socket_frame(rich_frame(
+            "env-reply-2",
+            json!({
+                "type": "message", "user": "U1", "channel": "C1",
+                "text": "second", "ts": "4.000001", "thread_ts": "1.000001",
+                "channel_type": "channel",
+            }),
+        ));
+        let second = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("second within timeout")
+            .expect("second event");
+        assert_eq!(second.msg.text, "second");
+        let replies = fake
+            .api_calls()
+            .into_iter()
+            .filter(|(method, _)| method == "conversations.replies")
+            .count();
+        assert_eq!(replies, 1);
+        adapter.settled("4.000001", true).await;
+        adapter.shutdown().await;
+        let _ = std::fs::remove_file(&checkpoint);
+    }
+
+    #[tokio::test]
+    async fn missing_scope_keeps_turn_and_records_diagnostic() {
+        // Without the history scope the reply flows through verbatim
+        // and the fixed diagnostic is recorded.
+        let checkpoint = scratch_checkpoint("scope", r#"{"version":1,"team":"T1","marks":[]}"#);
+        let fake = Arc::new(FakeTransport::new());
+        fake.queue_api_result(Ok(serde_json::json!({
+            "ok": true, "team_id": "T1", "user_id": "UBOT",
+        })));
+        fake.queue_api_result(Err(crate::transport::TransportError::Api(
+            "missing_scope".to_owned(),
+        )));
+        let mut live = live_default();
+        live.checkpoint = checkpoint.clone();
+        let adapter = SlackAdapter::new(SlackConfig::for_test(), fake.clone()).with_live(live);
+        fake.push_socket_frame(r#"{"type":"hello"}"#.to_owned());
+        adapter.start().await.expect("start ok");
+
+        // Cold thread: the root needs the mention, then the follow-up
+        // is bot-touched and triggers the (doomed) fetch.
+        fake.push_socket_frame(rich_frame(
+            "env-root",
+            json!({
+                "type": "app_mention", "user": "U1", "channel": "C1",
+                "text": "<@UBOT> cold", "ts": "9.000001", "channel_type": "channel",
+            }),
+        ));
+        let root = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("root within timeout")
+            .expect("root event");
+        assert!(root.addressed);
+        fake.push_socket_frame(rich_frame(
+            "env-follow",
+            json!({
+                "type": "message", "user": "U1", "channel": "C1",
+                "text": "follow", "ts": "9.000002", "thread_ts": "9.000001",
+                "channel_type": "channel",
+            }),
+        ));
+        let follow = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("follow within timeout")
+            .expect("follow event");
+        assert!(follow.addressed);
+        assert_eq!(follow.msg.text, "follow");
+        assert_eq!(
+            adapter.rehydrate_diagnostics(),
+            vec![crate::rehydrate::MISSING_SCOPE_DIAGNOSTIC.to_owned()]
+        );
+        adapter.shutdown().await;
+        let _ = std::fs::remove_file(&checkpoint);
     }
 
     #[test]
