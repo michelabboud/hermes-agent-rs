@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use hermes_gateway::{AdapterError, Event, InboundMessage, Kind, Route};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::adapter::SlackLive;
 
@@ -529,6 +530,460 @@ fn normalize_slash_command(payload: &Value) -> Result<InboundMessage, AdapterErr
         message_id: ts.map(ToOwned::to_owned),
         timestamp,
     })
+}
+
+/// Action id every S4 choice button carries. The button `value` is the
+/// opaque gateway token, carried back unchanged in the click event's
+/// callback; clicks on any other control are rejected.
+pub const CHOICE_ACTION_ID: &str = "hermes_choice";
+
+/// Lowercase SHA-256 hex of raw material (trigger ids are hashed into
+/// event ids so the capability itself is never stored).
+fn sha256_hex(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Event id for a slash-command event: `slash:<hex>`. `private_reply`
+/// matches this prefix.
+pub fn slash_event_id(trigger_id: &str) -> String {
+    format!("slash:{}", sha256_hex(trigger_id))
+}
+
+/// Event id for a `/hermes` free-form question: `ask:<hex>` instead of
+/// `slash:`, so the reply stays public.
+pub fn ask_event_id(trigger_id: &str) -> String {
+    format!("ask:{}", sha256_hex(trigger_id))
+}
+
+/// Event id for a button-click event: `button:<hex>`.
+pub fn button_event_id(trigger_id: &str) -> String {
+    format!("button:{}", sha256_hex(trigger_id))
+}
+
+/// One field that may be a bare id string or an `{id}` object (slash
+/// forms use bare `team_id`/`channel_id`/`user_id`; `block_actions`
+/// uses `team`/`channel`/`user` objects).
+fn id_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    match value.get(field) {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(Value::Object(map)) => map
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
+/// Decode one `application/x-www-form-urlencoded` component: `+` is a
+/// space, `%XX` must be well-formed hex decoding to valid UTF-8.
+fn decode_form_component(raw: &str) -> Result<String, AdapterError> {
+    fn hex_val(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                let pair = bytes.get(i + 1..i + 3).ok_or_else(|| {
+                    malformed("form field has a truncated percent escape".to_owned())
+                })?;
+                match (hex_val(pair[0]), hex_val(pair[1])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        i += 3;
+                    }
+                    _ => {
+                        return Err(malformed(
+                            "form field has an invalid percent escape".to_owned(),
+                        ));
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| malformed("form field is not valid UTF-8".to_owned()))
+}
+
+/// Parsed shape of a verified S4 form body: URL-encoded slash params or
+/// one encoded JSON `payload` carrying a `block_actions` interaction.
+pub enum SlashForm {
+    Slash(Value),
+    Actions(Value),
+}
+
+/// Parse a verified `application/x-www-form-urlencoded` body without
+/// touching the network. Duplicate keys are rejected (a second value
+/// would smuggle a second meaning), as are mixed shapes (a `command`
+/// beside a `payload`) and bodies with neither. Slash params keep the
+/// wire fields plus optional thread context; the JSON payload is
+/// returned as parsed for the interaction normalizer to validate.
+pub fn parse_slash_form(body: &str) -> Result<SlashForm, AdapterError> {
+    if body.is_empty() {
+        return Err(malformed("empty form body"));
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for segment in body.split('&') {
+        let (raw_key, raw_value) = segment
+            .split_once('=')
+            .ok_or_else(|| malformed("form field without '='"))?;
+        pairs.push((
+            decode_form_component(raw_key)?,
+            decode_form_component(raw_value)?,
+        ));
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (key, _) in &pairs {
+        if !seen.insert(key.as_str()) {
+            return Err(malformed(format!("duplicate form field: {key}")));
+        }
+    }
+    let get = |name: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    if get("payload").is_some() {
+        if pairs.len() != 1 {
+            return Err(malformed("mixed form shape: payload with slash fields"));
+        }
+        let raw = get("payload").expect("payload presence checked above");
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|e| malformed(format!("payload is not JSON: {e}")))?;
+        if !value.is_object() {
+            return Err(malformed("payload is not a JSON object"));
+        }
+        return Ok(SlashForm::Actions(value));
+    }
+    if get("command").is_none() {
+        return Err(malformed("form has neither command nor payload"));
+    }
+    let required = |name: &str| match get(name) {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(malformed(format!("slash form without {name}"))),
+    };
+    let mut params = serde_json::Map::new();
+    for field in ["team_id", "channel_id", "user_id", "command", "trigger_id"] {
+        params.insert(field.to_owned(), Value::String(required(field)?));
+    }
+    params.insert(
+        "text".to_owned(),
+        Value::String(get("text").unwrap_or_default()),
+    );
+    for field in ["thread_ts", "message_ts", "channel_type"] {
+        if let Some(value) = get(field)
+            && !value.is_empty()
+        {
+            params.insert(field.to_owned(), Value::String(value));
+        }
+    }
+    Ok(SlashForm::Slash(Value::Object(params)))
+}
+
+/// Preferred thread anchor for an interaction payload: `thread_ts` over
+/// `message_ts`, scanned across the top level, `message` and `container`
+/// (mirrors Python `slash_thread_id`).
+fn interaction_thread(payload: &Value) -> Option<String> {
+    let null = Value::Null;
+    let scopes = [
+        payload,
+        payload.get("message").unwrap_or(&null),
+        payload.get("container").unwrap_or(&null),
+    ];
+    for key in ["thread_ts", "message_ts"] {
+        for scope in scopes.iter() {
+            if let Some(ts) = scope
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|ts| !ts.is_empty())
+            {
+                return Some(ts.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Route kind for an interaction: an anchored reply threads, DMs stay
+/// direct, group/MPIM channels group, everything else is a channel —
+/// matching the message path so commands land in the same session.
+fn interaction_kind(
+    is_dm: bool,
+    thread: Option<String>,
+    channel_type: &str,
+) -> (Kind, Option<String>) {
+    if let Some(root) = thread {
+        return (Kind::Thread, Some(root));
+    }
+    if is_dm {
+        return (Kind::Dm, None);
+    }
+    if channel_type == "group" || channel_type == "mpim" {
+        return (Kind::Group, None);
+    }
+    (Kind::Channel, None)
+}
+
+/// Whether `channel` is gated out for an interaction: DMs disabled,
+/// explicitly ignored, or outside a non-empty allowlist. Mention policy
+/// never applies — a slash or a click is an explicit invocation.
+fn interaction_gated(live: &SlackLive, channel: &str, is_dm: bool) -> bool {
+    if is_dm && live.disable_dms {
+        return true;
+    }
+    if live.ignored_channels.iter().any(|c| c == channel) {
+        return true;
+    }
+    if !is_dm
+        && !live.allowed_channels.is_empty()
+        && !live.allowed_channels.iter().any(|c| c == channel)
+    {
+        return true;
+    }
+    false
+}
+
+/// Normalize one slash-command payload (Socket Mode shape or
+/// form-derived) into a rich [`Event`] under the live configuration.
+///
+/// - `/hermes` maps its supported subcommand to that slash
+///   (`compact` maps to `/compress`, empty maps to `/help`); other
+///   text is an ordinary public question (`ask:` event id).
+/// - Native slashes keep Slack's raw argument spacing verbatim; names
+///   outside the installed manifest (`live.commands`) are rejected
+///   with an error naming the missing manifest entry, never answered
+///   publicly.
+/// - `Ok(None)` is a policy drop (foreign team, gated channel/DM).
+pub(crate) fn normalize_slash_event(
+    payload: &Value,
+    live: &SlackLive,
+) -> Result<Option<Event>, AdapterError> {
+    let team = id_field(payload, "team")
+        .or_else(|| id_field(payload, "team_id"))
+        .unwrap_or("");
+    if team != live.team {
+        return Ok(None);
+    }
+    let channel = id_field(payload, "channel_id")
+        .or_else(|| id_field(payload, "channel"))
+        .ok_or_else(|| malformed("slash command without channel"))?
+        .to_owned();
+    let user = id_field(payload, "user_id")
+        .or_else(|| id_field(payload, "user"))
+        .ok_or_else(|| malformed("slash command without user"))?
+        .to_owned();
+    let trigger = str_field(payload, "trigger_id")
+        .filter(|trigger| !trigger.is_empty())
+        .ok_or_else(|| malformed("slash command without trigger_id"))?;
+    let command_raw = payload.get("command").and_then(Value::as_str).unwrap_or("");
+    let name = command_raw.strip_prefix('/').unwrap_or(command_raw).trim();
+    let raw_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let known = |candidate: &str| {
+        live.commands
+            .iter()
+            .any(|entry| entry.strip_prefix('/').unwrap_or(entry) == candidate)
+    };
+    // `(text, private)`: only `slash:` events answer privately.
+    let (text, private) = if name == "hermes" || name.is_empty() {
+        let stripped = raw_text.trim();
+        if stripped.is_empty() {
+            ("/help".to_owned(), true)
+        } else {
+            let first_end = stripped.find(char::is_whitespace).unwrap_or(stripped.len());
+            let (first, rest) = (&stripped[..first_end], stripped[first_end..].trim_start());
+            if first == "compact" {
+                (
+                    if rest.is_empty() {
+                        "/compress".to_owned()
+                    } else {
+                        format!("/compress {rest}")
+                    },
+                    true,
+                )
+            } else if known(first) {
+                (
+                    if rest.is_empty() {
+                        format!("/{first}")
+                    } else {
+                        format!("/{first} {rest}")
+                    },
+                    true,
+                )
+            } else {
+                (stripped.to_owned(), false)
+            }
+        }
+    } else if known(name) {
+        (
+            if raw_text.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("/{name} {raw_text}")
+            },
+            true,
+        )
+    } else {
+        return Err(malformed(format!(
+            "unknown slash command /{name}: add it to features.slash_commands in the app manifest"
+        )));
+    };
+    let channel_type = payload
+        .get("channel_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_dm = channel_type == "im" || channel.starts_with('D');
+    if interaction_gated(live, &channel, is_dm) {
+        return Ok(None);
+    }
+    let thread = interaction_thread(payload);
+    let (kind, route_thread) = interaction_kind(is_dm, thread.clone(), channel_type);
+    let timestamp = thread
+        .as_deref()
+        .and_then(|ts| ts.parse::<f64>().ok())
+        .filter(|ts| ts.is_finite())
+        .unwrap_or(0.0);
+    let event_id = if private {
+        slash_event_id(trigger)
+    } else {
+        ask_event_id(trigger)
+    };
+    Ok(Some(Event {
+        msg: InboundMessage {
+            platform: PLATFORM.to_owned(),
+            chat_id: channel.clone(),
+            user_id: user,
+            text,
+            message_id: None,
+            timestamp,
+        },
+        route: Route {
+            chat: channel,
+            kind,
+            thread: route_thread,
+            scope: Some(live.team.clone()),
+        },
+        event_id,
+        files: Vec::new(),
+        addressed: true,
+        callback: None,
+        bot: false,
+    }))
+}
+
+/// Normalize one `block_actions` payload (Socket Mode shape or
+/// form-decoded) into a rich [`Event`]. Extracts `team.id`, `user.id`,
+/// `channel.id`, `container.message_ts` and the first action only:
+/// multi-actions and foreign controls are rejected. The trigger id and
+/// any response URL never enter the event — only the `button:` event
+/// id derives from the trigger. `message_id` is the prompt receipt and
+/// `callback` carries `(prompt receipt, opaque gateway token)`.
+/// `Ok(None)` is a policy drop (foreign team, gated channel/DM).
+pub(crate) fn normalize_block_actions(
+    payload: &Value,
+    live: &SlackLive,
+) -> Result<Option<Event>, AdapterError> {
+    if payload.get("type").and_then(Value::as_str) != Some("block_actions") {
+        return Err(malformed("interaction payload is not block_actions"));
+    }
+    let team = id_field(payload, "team")
+        .or_else(|| id_field(payload, "team_id"))
+        .unwrap_or("");
+    if team != live.team {
+        return Ok(None);
+    }
+    let user = id_field(payload, "user")
+        .or_else(|| id_field(payload, "user_id"))
+        .ok_or_else(|| malformed("block_actions without user"))?
+        .to_owned();
+    let channel = id_field(payload, "channel")
+        .or_else(|| id_field(payload, "channel_id"))
+        .ok_or_else(|| malformed("block_actions without channel"))?
+        .to_owned();
+    let trigger = str_field(payload, "trigger_id")
+        .filter(|trigger| !trigger.is_empty())
+        .ok_or_else(|| malformed("block_actions without trigger_id"))?;
+    let prompt_ts = payload
+        .get("container")
+        .and_then(|container| container.get("message_ts"))
+        .and_then(Value::as_str)
+        .filter(|ts| !ts.is_empty())
+        .ok_or_else(|| malformed("block_actions without container.message_ts"))?
+        .to_owned();
+    let actions = payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| malformed("block_actions without actions"))?;
+    if actions.len() != 1 {
+        return Err(malformed(format!(
+            "block_actions carries {} actions; exactly one is accepted",
+            actions.len()
+        )));
+    }
+    let action = &actions[0];
+    if action.get("action_id").and_then(Value::as_str) != Some(CHOICE_ACTION_ID) {
+        return Err(malformed("block_actions for an unknown control"));
+    }
+    let value = action
+        .get("value")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| malformed("block_actions action without value"))?
+        .to_owned();
+    let is_dm = channel.starts_with('D');
+    if interaction_gated(live, &channel, is_dm) {
+        return Ok(None);
+    }
+    let thread = payload
+        .get("message")
+        .and_then(|message| message.get("thread_ts"))
+        .and_then(Value::as_str)
+        .filter(|ts| !ts.is_empty())
+        .map(ToOwned::to_owned);
+    let (kind, route_thread) = interaction_kind(is_dm, thread, "");
+    let timestamp = parse_ts_f64(&prompt_ts)?;
+    Ok(Some(Event {
+        msg: InboundMessage {
+            platform: PLATFORM.to_owned(),
+            chat_id: channel.clone(),
+            user_id: user,
+            text: String::new(),
+            message_id: Some(prompt_ts.clone()),
+            timestamp,
+        },
+        route: Route {
+            chat: channel,
+            kind,
+            thread: route_thread,
+            scope: Some(live.team.clone()),
+        },
+        event_id: button_event_id(trigger),
+        files: Vec::new(),
+        addressed: true,
+        callback: Some((prompt_ts, value)),
+        bot: false,
+    }))
 }
 
 /// Thread ts for watermarking an inbound message: the event's `thread_ts`

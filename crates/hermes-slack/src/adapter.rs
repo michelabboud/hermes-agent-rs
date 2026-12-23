@@ -18,17 +18,22 @@ use async_trait::async_trait;
 use hermes_gateway::messaging::LiveState;
 use hermes_gateway::{
     AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Limits, MediaMessage,
-    MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
+    MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route, messaging::Choice,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::block_kit::{MAX_MESSAGE_LENGTH, chunk_text, post_message_payload};
+use crate::block_kit::{
+    MAX_ACTIONS_ELEMENTS, MAX_MESSAGE_LENGTH, actions_block, button_block, chunk_text,
+    post_message_payload, sanitize_blocks, section_block,
+};
 pub use crate::events_api::events_router;
 use crate::normalize::{
-    ack_payload, event_callback_payload, extract_envelope_id, is_disconnect_frame, is_hello_frame,
-    is_ping_frame, is_pong_frame, normalize_envelope, normalize_rich_message, thread_ts_of,
+    CHOICE_ACTION_ID, SlashForm, ack_payload, event_callback_payload, extract_envelope_id,
+    is_disconnect_frame, is_hello_frame, is_ping_frame, is_pong_frame, normalize_block_actions,
+    normalize_envelope, normalize_rich_message, normalize_slash_event, parse_slash_form,
+    thread_ts_of,
 };
 use crate::rehydrate;
 use crate::ssrf;
@@ -66,6 +71,9 @@ const REHYDRATE_DIAGNOSTICS_CAP: usize = 32;
 const INBOUND_CAPACITY: usize = 256;
 const RICH_CAPACITY: usize = 256;
 const TOUCHED_CAPACITY: usize = 5_000;
+/// Private refusal for an unauthorized S4 button click. The prompt is
+/// never mutated; only the clicker sees this, via `chat.postEphemeral`.
+const BUTTON_REFUSAL: &str = "Only the person this prompt is for can answer it.";
 
 /// Ingress rejection for [`SlackAdapter::offer_payload`]: `Invalid` is a
 /// malformed payload (HTTP 400), `ForeignTeam` names another workspace
@@ -300,6 +308,15 @@ struct Inner {
     /// Live routing configuration; `None` keeps the legacy
     /// `InboundMessage` queue behavior for standalone callers.
     live: Mutex<Option<SlackLive>>,
+    /// S4 choice-prompt text by `(channel, prompt ts)`, recorded by
+    /// [`SlackAdapter::send_choices`] so a later button verdict can
+    /// retire the controls with the prompt's own fallback text.
+    /// Bounded like the pending map; arbitrary eviction past the cap.
+    prompt_texts: Mutex<HashMap<(String, String), String>>,
+    /// Prompts already retired (or refused past retirement): later
+    /// verdicts for them are no-ops, which doubles as the
+    /// double-click guard.
+    retired_prompts: Mutex<HashSet<(String, String)>>,
     /// Own bot user id, resolved by `auth.test` at rich startup.
     /// Rich normalization stays unavailable while this is `None`.
     bot_user_id: Mutex<Option<String>>,
@@ -327,6 +344,8 @@ impl SlackAdapter {
                 inbound_tx: Mutex::new(Some(tx)),
                 rich_rx: tokio::sync::Mutex::new(Some(rich_rx)),
                 rich_tx: Mutex::new(Some(rich_tx)),
+                prompt_texts: Mutex::new(HashMap::new()),
+                retired_prompts: Mutex::new(HashSet::new()),
                 lifecycle: tokio::sync::Mutex::new(()),
                 generation: AtomicU64::new(0),
                 live_state: Mutex::new(None),
@@ -502,6 +521,50 @@ impl SlackAdapter {
         let bot = self.inner.bot_user_id.lock().expect("bot id lock").clone();
         let touched = self.inner.touched.lock().expect("touched lock").snapshot();
         match normalize_rich_message(payload, &live, bot.as_deref(), &touched) {
+            Err(_) => Err(SlackIngressError::Invalid),
+            Ok(None) => Ok(None),
+            Ok(Some(event)) => self.admit_http_event(event),
+        }
+    }
+
+    /// Bind one verified S4 form body (URL-encoded slash params or one
+    /// encoded JSON `payload` for `block_actions`) to the authenticated
+    /// workspace before normalization. Same settlement contract as
+    /// [`SlackAdapter::offer_payload`]: `None` means ignored (policy
+    /// drop or a retried delivery of an already admitted event);
+    /// `Some` is a durable settlement receiver resolved by [`settled`].
+    /// Only S3-signed bodies are parsed — the signature is verified by
+    /// the Events API router before this runs. The trigger id and any
+    /// response URL never enter the admitted event.
+    pub fn offer_form(
+        &self,
+        body: &str,
+    ) -> Result<Option<oneshot::Receiver<bool>>, SlackIngressError> {
+        let live = self
+            .inner
+            .live
+            .lock()
+            .expect("live lock")
+            .clone()
+            .ok_or(SlackIngressError::Invalid)?;
+        if self.inner.closed.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(SlackIngressError::Unavailable);
+        }
+        let form = parse_slash_form(body).map_err(|_| SlackIngressError::Invalid)?;
+        let payload = match &form {
+            SlashForm::Slash(params) | SlashForm::Actions(params) => params,
+        };
+        match bound_workspace(payload, &live.team) {
+            Some(true) | None => {}
+            Some(false) => return Err(SlackIngressError::ForeignTeam),
+        }
+        let normalized = match &form {
+            SlashForm::Slash(params) => normalize_slash_event(params, &live),
+            SlashForm::Actions(payload) => normalize_block_actions(payload, &live),
+        };
+        match normalized {
             Err(_) => Err(SlackIngressError::Invalid),
             Ok(None) => Ok(None),
             Ok(Some(event)) => self.admit_http_event(event),
@@ -930,9 +993,22 @@ impl SlackAdapter {
             let envelope_id = extract_envelope_id(&frame);
             match event_callback_payload(&frame) {
                 Ok(Some(payload)) => {
-                    let bot_id = self.inner.bot_user_id.lock().expect("bot id lock").clone();
-                    let touched = self.inner.touched.lock().expect("touched lock").snapshot();
-                    match normalize_rich_message(&payload, &live, bot_id.as_deref(), &touched) {
+                    let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                    let normalized = match kind {
+                        "event_callback" => {
+                            let bot_id =
+                                self.inner.bot_user_id.lock().expect("bot id lock").clone();
+                            let touched =
+                                self.inner.touched.lock().expect("touched lock").snapshot();
+                            normalize_rich_message(&payload, &live, bot_id.as_deref(), &touched)
+                        }
+                        // S4: slash and button envelopes settle like
+                        // messages (same deadline, same pending map).
+                        "slash_commands" => normalize_slash_event(&payload, &live),
+                        "block_actions" => normalize_block_actions(&payload, &live),
+                        _ => Ok(None),
+                    };
+                    match normalized {
                         Ok(Some(event)) => {
                             self.admit_managed_envelope(
                                 &socket,
@@ -1051,12 +1127,16 @@ impl SlackAdapter {
         // the port only ever looks up already-admitted work, and the
         // pending/ACK bookkeeping above is untouched: a failed fetch
         // preserves Slack's delivery retry instead of consuming it.
+        // S4 interaction events (`slash:`/`ask:`/`button:` ids) never
+        // carry a message ts: they skip rehydration and checkpoint
+        // bookkeeping below, which key on provider message ids.
+        let is_message = event.event_id.parse::<f64>().is_ok_and(|ts| ts.is_finite());
         let is_reply = event
             .route
             .thread
             .as_deref()
             .is_some_and(|thread| thread != event.event_id);
-        if is_reply && self.claim_rehydrate(&chat, &root) {
+        if is_message && is_reply && self.claim_rehydrate(&chat, &root) {
             let watermark_before = self.inner.watermarks.watermark(&chat, &root);
             let outcome = rehydrate::hydrate_thread_text(
                 &*self.inner.transport,
@@ -1086,7 +1166,7 @@ impl SlackAdapter {
                         .expect("touched lock")
                         .mark(&chat, &root);
                 }
-                if addressed && has_thread {
+                if is_message && addressed && has_thread {
                     // Remember where this event settles so `settled`
                     // can persist the checkpoint past it — and only
                     // past durably settled addressed thread events.
@@ -1309,6 +1389,95 @@ impl SlackAdapter {
                 platform: PLATFORM.to_owned(),
                 detail: "files.completeUploadExternal response lacks files[0].id".to_owned(),
             })
+    }
+
+    /// Remember one choice prompt's text for a later button verdict.
+    /// Bounded like the pending map; an arbitrary entry is evicted
+    /// past the cap so prompts never grow without bound.
+    fn record_prompt_text(&self, channel: &str, prompt_ts: &str, text: &str) {
+        let mut prompts = self.inner.prompt_texts.lock().expect("prompts lock");
+        if prompts.len() >= PENDING_CAP
+            && !prompts.contains_key(&(channel.to_owned(), prompt_ts.to_owned()))
+        {
+            if let Some(victim) = prompts.keys().next().cloned() {
+                prompts.remove(&victim);
+            }
+        }
+        prompts.insert((channel.to_owned(), prompt_ts.to_owned()), text.to_owned());
+    }
+
+    /// Settle one button verdict off the intake path: an authorized
+    /// press retires the prompt's controls via `chat.update` with
+    /// empty blocks; an unauthorized click gets at most a private
+    /// refusal, never a prompt mutation. Retired prompts stay retired
+    /// (later verdicts for them are no-ops). Best effort throughout:
+    /// a failed retirement leaves the prompt for the next verdict.
+    async fn settle_button_verdict(
+        &self,
+        channel: &str,
+        prompt_ts: &str,
+        user: &str,
+        thread: Option<&str>,
+        authorized: bool,
+    ) {
+        let key = (channel.to_owned(), prompt_ts.to_owned());
+        if self
+            .inner
+            .retired_prompts
+            .lock()
+            .expect("retired lock")
+            .contains(&key)
+        {
+            return;
+        }
+        if authorized {
+            let text = self
+                .inner
+                .prompt_texts
+                .lock()
+                .expect("prompts lock")
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            let payload = json!({
+                "channel": channel,
+                "ts": prompt_ts,
+                "text": text,
+                "blocks": [],
+            });
+            if self
+                .inner
+                .transport
+                .api_call("chat.update", &payload)
+                .await
+                .is_ok()
+            {
+                self.inner
+                    .prompt_texts
+                    .lock()
+                    .expect("prompts lock")
+                    .remove(&key);
+                self.inner
+                    .retired_prompts
+                    .lock()
+                    .expect("retired lock")
+                    .insert(key);
+            }
+            return;
+        }
+        let mut payload = json!({
+            "channel": channel,
+            "user": user,
+            "text": BUTTON_REFUSAL,
+        });
+        if let Some(thread) = thread.filter(|t| !t.is_empty()) {
+            payload["thread_ts"] = json!(thread);
+        }
+        let _ = self
+            .inner
+            .transport
+            .api_call("chat.postEphemeral", &payload)
+            .await;
     }
 
     fn ensure_open(&self) -> Result<(), AdapterError> {
@@ -1658,6 +1827,142 @@ impl PlatformAdapter for SlackAdapter {
 
     fn live_state(&self) -> Option<LiveState> {
         self.live_state()
+    }
+
+    /// Whether a reply to `event` must stay off the public send path.
+    /// S4 slash commands (`slash:` event ids) answer privately; free-form
+    /// questions (`ask:`) and button presses answer on the prompt's
+    /// own route.
+    fn private_reply(&self, event: &Event) -> bool {
+        event.event_id.starts_with("slash:")
+    }
+
+    /// Deliver one reply chunk for `event` on that event's own route.
+    /// Private slash replies never touch the public send path or a
+    /// capability URL: one `chat.postEphemeral` post per chunk, scoped
+    /// to the channel, the invoking actor and the thread. Streaming is
+    /// suppressed — the ephemeral post is the whole reply.
+    async fn send_for(
+        &self,
+        event: &Event,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        if !self.private_reply(event) {
+            return self.send_to(&event.route, msg).await;
+        }
+        self.ensure_open()?;
+        if event.route.chat != msg.chat_id {
+            return Err(AdapterError::unsupported(PLATFORM, "send_for"));
+        }
+        let chunks = chunk_text(&msg.text, MAX_MESSAGE_LENGTH);
+        if chunks.iter().all(|chunk| chunk.trim().is_empty()) {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "empty message text".to_owned(),
+            });
+        }
+        let mut last_ts: Option<String> = None;
+        for chunk in &chunks {
+            let mut payload = json!({
+                "channel": event.route.chat,
+                "user": event.msg.user_id,
+                "text": chunk,
+            });
+            if let Some(thread) = event.route.thread.as_deref().filter(|t| !t.is_empty()) {
+                payload["thread_ts"] = json!(thread);
+            }
+            let body = self
+                .inner
+                .transport
+                .api_call("chat.postEphemeral", &payload)
+                .await
+                .map_err(to_adapter_error)?;
+            last_ts = body
+                .get("message_ts")
+                .or_else(|| body.get("ts"))
+                .and_then(Value::as_str)
+                .filter(|ts| !ts.is_empty())
+                .map(ToOwned::to_owned)
+                .or(last_ts);
+        }
+        last_ts.ok_or_else(|| AdapterError::Malformed {
+            platform: PLATFORM.to_owned(),
+            detail: "chat.postEphemeral response lacks message_ts".to_owned(),
+        })
+    }
+
+    /// Learn what the core decided about a button press. For a command
+    /// there is nothing to record; for a press the verdict says whether
+    /// exactly this press resolved its prompt. Settlement (socket ACK /
+    /// HTTP 200) is independent of this. Returns at once with no network
+    /// I/O; the retirement or refusal runs in a background task once
+    /// both the verdict and the prompt bookkeeping are in place.
+    fn report_verdict(&self, event: &Event, authorized: bool) {
+        if !event.event_id.starts_with("button:") {
+            return;
+        }
+        let Some(prompt_ts) = event.msg.message_id.clone() else {
+            return;
+        };
+        let owned = self.clone();
+        let channel = event.route.chat.clone();
+        let user = event.msg.user_id.clone();
+        let thread = event.route.thread.clone();
+        tokio::spawn(async move {
+            owned
+                .settle_button_verdict(&channel, &prompt_ts, &user, thread.as_deref(), authorized)
+                .await;
+        });
+    }
+
+    /// Send `text` to `route` with one control per choice; returns the
+    /// prompt message id a button press arrives with. Buttons carry
+    /// action id `hermes_choice` and the opaque gateway token as their
+    /// value, sanitized and posted through [`Self::send_blocks`].
+    /// [`AdapterError::Unsupported`] promises that nothing was sent.
+    async fn send_choices(
+        &self,
+        route: &Route,
+        text: &str,
+        choices: &[Choice],
+    ) -> Result<ReceiptId, AdapterError> {
+        self.ensure_open()?;
+        if text.trim().is_empty() {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "empty message text".to_owned(),
+            });
+        }
+        if choices.is_empty() {
+            return Err(AdapterError::Malformed {
+                platform: PLATFORM.to_owned(),
+                detail: "no choices to send".to_owned(),
+            });
+        }
+        let mut blocks = vec![section_block(text)];
+        let mut elements = Vec::with_capacity(choices.len());
+        for choice in choices {
+            elements.push(button_block(
+                &choice.label,
+                CHOICE_ACTION_ID,
+                &choice.action,
+                None,
+            ));
+        }
+        for window in elements.chunks(MAX_ACTIONS_ELEMENTS) {
+            blocks.push(actions_block(window.to_vec()));
+        }
+        let blocks = sanitize_blocks(&blocks);
+        let receipt = self
+            .send_blocks(
+                &route.chat,
+                text,
+                &blocks,
+                route.thread.as_deref().filter(|t| !t.is_empty()),
+            )
+            .await?;
+        self.record_prompt_text(&route.chat, &receipt, text);
+        Ok(receipt)
     }
 
     /// Send text to `route`: a threaded route rewrites `reply_to`
