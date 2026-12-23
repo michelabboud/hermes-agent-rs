@@ -3661,6 +3661,7 @@ dependencies = [
  "globset",
  "hermes-browser",
  "hermes-contracts",
+ "hermes-discord",
  "hermes-kanban",
  "hermes-llm",
  "hermes-media",
