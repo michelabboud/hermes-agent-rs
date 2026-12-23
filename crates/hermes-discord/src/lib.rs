@@ -28,6 +28,7 @@ pub mod transport;
 
 #[cfg(feature = "live-gateway")]
 pub mod live;
+pub mod recovery;
 
 pub use adapter::{
     DiscordAdapter, DiscordConfig, DiscordRouting, MAX_APPLICATION_COMMANDS,

@@ -244,6 +244,18 @@ impl AutoThreadState {
         }
     }
 
+    /// Thread id to parent channel id pairs, sorted (D7 scan scope).
+    pub(crate) fn snapshot(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = self
+            .threads
+            .map
+            .iter()
+            .map(|(thread, parent)| (thread.clone(), parent.clone()))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
     /// Parent channel for a known thread id, resolving projected
     /// seeds to the thread created for them.
     pub(crate) fn thread_parent(&self, channel_id: &str) -> Option<String> {

@@ -316,6 +316,7 @@ fn primary_entry(doc: &Value) -> Option<FallbackEntry> {
 
 const FALLBACK_PICKER_TTY_REASON: &str = "the interactive provider/model picker needs a terminal; pass the selection as argv: `hermes fallback add <provider> <model>`";
 
+<<<<<<< Updated upstream
 /// Flatten picker display text: control characters (ANSI
 /// escapes, newlines) from vendor-listed model ids or config
 /// values become spaces, so a compromised endpoint cannot
@@ -329,6 +330,8 @@ fn clean_picker_text(text: &str) -> String {
         .to_owned()
 }
 
+=======
+>>>>>>> Stashed changes
 /// Numbered one-shot picker shared by the fallback verbs (and the
 /// MoA configure flow): print `title`, the labels one-based, and a
 /// `0. Cancel` row, then read one line. Blank, `Cancel`, `0`, an
@@ -340,9 +343,15 @@ pub(crate) fn choose_numbered<R: BufRead, W: Write>(
     title: &str,
     labels: &[String],
 ) -> std::io::Result<Option<usize>> {
+<<<<<<< Updated upstream
     writeln!(out, "{}", clean_picker_text(title))?;
     for (i, label) in labels.iter().enumerate() {
         writeln!(out, "  {}. {}", i + 1, clean_picker_text(label))?;
+=======
+    writeln!(out, "{title}")?;
+    for (i, label) in labels.iter().enumerate() {
+        writeln!(out, "  {}. {label}", i + 1)?;
+>>>>>>> Stashed changes
     }
     writeln!(out, "  0. Cancel")?;
     write!(out, "Enter number: ")?;
@@ -3446,6 +3455,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< Updated upstream
     fn fallback_picker_strips_control_characters_from_labels() {
         let mut input: &[u8] = b"\n";
         let mut out: Vec<u8> = Vec::new();
@@ -3467,6 +3477,8 @@ mod tests {
     }
 
     #[test]
+=======
+>>>>>>> Stashed changes
     fn fallback_picker_cancel_and_commit() {
         use std::io::Cursor;
         let home = tempfile::TempDir::new().expect("tempdir");

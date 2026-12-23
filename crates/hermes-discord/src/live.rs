@@ -29,7 +29,7 @@
 //! only compiled with `--features live-gateway`; its tests drive the
 //! runner through an injected [`GatewayEventSource`] with no network.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -55,6 +55,11 @@ use twilight_model::gateway::payload::incoming::{GuildCreate, MessageCreate, Thr
 use crate::adapter::{AutoThreadKind, AutoThreadState, DiscordAdapter, DiscordRouting};
 use crate::pacing::BucketPacer;
 use crate::payload::{SlashCommandSpec, parse_snowflake, strip_self_mentions};
+use crate::recovery::{
+    PAGE_SIZE, PageFetch, PendingPage, ScanScopeError, clamp_limit, clamp_max_dispatches,
+    clamp_window_seconds, fetch_history_page, is_numeric_id, load_checkpoint, parent_allowed,
+    resolve_scan_channels, save_checkpoint, select_offerable,
+};
 use crate::transport::{RestTransport, request_paced};
 
 /// Decide whether the privileged Server Members intent is needed:
@@ -80,6 +85,26 @@ pub fn live_intents(want_server_members: bool) -> Intents {
         intents |= Intents::GUILD_MEMBERS;
     }
     intents
+}
+
+/// Newer of two snowflake ids (numeric compare, lexical fallback).
+fn snowflake_max(first: &str, second: &str) -> String {
+    match (first.parse::<u64>(), second.parse::<u64>()) {
+        (Ok(x), Ok(y)) => {
+            if x >= y {
+                first.to_owned()
+            } else {
+                second.to_owned()
+            }
+        }
+        _ => {
+            if first >= second {
+                first.to_owned()
+            } else {
+                second.to_owned()
+            }
+        }
+    }
 }
 
 /// Convert one twilight `MESSAGE_CREATE` payload into the frozen
@@ -146,8 +171,10 @@ fn diag_fatal_close(code: Option<u16>) -> String {
 pub struct DiscordRecovery {
     /// Whether missed-message backfill runs after reconnects.
     pub enabled: bool,
-    /// Channels covered by backfill.
-    pub channels: Vec<String>,
+    /// Channels covered by backfill: `None` (unset) scans the
+    /// allowed/free union; `Some(vec![])` is an explicit empty that
+    /// disables the scan even when the union is non-empty.
+    pub channels: Option<Vec<String>>,
     /// How far back each scan looks, in seconds.
     pub window_seconds: u64,
     /// Page size per channel scan.
@@ -384,6 +411,19 @@ pub(crate) struct GatewayRuntime {
     thread_parents: StdMutex<HashMap<String, Option<String>>>,
     /// Last settled rich event id, retained across reconnects for D7.
     last_settled: StdMutex<Option<String>>,
+    /// D7 per-channel cursors: channel id to last settled message id.
+    recovery_cursors: StdMutex<HashMap<String, String>>,
+    /// D7 known thread ids retained for checkpoint persistence.
+    recovery_threads: StdMutex<Vec<String>>,
+    /// D7 channels with an active recovery page: live events for
+    /// these wait behind the page (recovery offers first, core dedup
+    /// absorbs any duplicate).
+    recovery_active: StdMutex<HashSet<String>>,
+    /// D7 offered-but-unsettled pages per channel; only an unbroken
+    /// settled prefix advances the persisted cursor.
+    recovery_pending: StdMutex<HashMap<String, PendingPage>>,
+    /// D7 scanner guard: at most one bounded job per connection.
+    recovery_scan_running: AtomicBool,
     /// Fixed setup diagnostic (4014, wrong identity, fatal close).
     setup_error: StdMutex<Option<String>>,
     /// READY identity and application id from the latest READY.
@@ -438,6 +478,11 @@ impl GatewayRuntime {
             enabled: AtomicBool::new(true),
             thread_parents: StdMutex::new(HashMap::new()),
             last_settled: StdMutex::new(None),
+            recovery_cursors: StdMutex::new(HashMap::new()),
+            recovery_threads: StdMutex::new(Vec::new()),
+            recovery_active: StdMutex::new(HashSet::new()),
+            recovery_pending: StdMutex::new(HashMap::new()),
+            recovery_scan_running: AtomicBool::new(false),
             setup_error: StdMutex::new(None),
             ready_identity: StdMutex::new(None),
             readers_now: AtomicUsize::new(0),
@@ -540,8 +585,449 @@ impl GatewayRuntime {
     }
 
     pub(crate) fn record_settled(&self, event_id: &str) {
+        if event_id.is_empty() {
+            return;
+        }
         if let Ok(mut cursor) = self.last_settled.lock() {
             *cursor = Some(event_id.to_owned());
+        }
+        // D7: advance the channel cursor only over an unbroken
+        // settled prefix of its offered page. Live events never sit
+        // in a pending page, so they change nothing here.
+        let mut advanced = false;
+        if let (Ok(mut pending), Ok(mut cursors)) =
+            (self.recovery_pending.lock(), self.recovery_cursors.lock())
+        {
+            let mut finished = Vec::new();
+            for (channel, page) in pending.iter_mut() {
+                if page.mark(event_id) {
+                    let previous = cursors.get(channel).cloned();
+                    if let Some(next) = page.cursor(previous.as_deref())
+                        && previous.as_deref() != Some(next.as_str())
+                    {
+                        cursors.insert(channel.clone(), next);
+                        advanced = true;
+                    }
+                    if page.complete() {
+                        finished.push(channel.clone());
+                    }
+                }
+            }
+            for channel in finished {
+                pending.remove(&channel);
+            }
+        }
+        if advanced {
+            self.persist_recovery();
+        }
+    }
+
+    /// Whether a live event for `channel_id` (or its thread parent)
+    /// must wait behind an active recovery page. Recovery offers the
+    /// message first; core dedup absorbs any duplicate.
+    fn is_recovering(&self, channel_id: &str, parent: Option<&str>) -> bool {
+        self.recovery_active
+            .lock()
+            .map(|active| {
+                active.contains(channel_id)
+                    || parent.is_some_and(|thread_parent| active.contains(thread_parent))
+            })
+            .unwrap_or(false)
+    }
+
+    fn mark_recovering(&self, channel_id: &str) {
+        if let Ok(mut active) = self.recovery_active.lock() {
+            active.insert(channel_id.to_owned());
+        }
+    }
+
+    fn unmark_recovering(&self, channel_id: &str) {
+        if let Ok(mut active) = self.recovery_active.lock() {
+            active.remove(channel_id);
+        }
+    }
+
+    /// Best-effort checkpoint write. A failure keeps the previous
+    /// file — the atomic rename never lands — and core dedup covers
+    /// the replay from the older cursor.
+    fn persist_recovery(&self) {
+        let cursors = match self.recovery_cursors.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let threads = match self.recovery_threads.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let _ = save_checkpoint(
+            &self.config.checkpoint,
+            &self.config.account_id,
+            &cursors,
+            &threads,
+        );
+    }
+
+    /// Launch one bounded D7 scanner job after a fresh READY. Skipped
+    /// when recovery is disabled or a scan is already running.
+    pub(crate) fn start_recovery_scan(self: &Arc<Self>) {
+        if !self.config.recovery.enabled {
+            return;
+        }
+        if self
+            .recovery_scan_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            runtime.run_recovery_scan().await;
+            runtime.recovery_scan_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// One bounded scanner job: load durable progress, resolve the
+    /// channel scope, page history per target, admit through D1 with
+    /// the live routing gates, offer ascending, persist cursors.
+    async fn run_recovery_scan(&self) {
+        let account_id = self.config.account_id.clone();
+        let checkpoint = self.config.checkpoint.clone();
+        let recovery = self.config.recovery.clone();
+        let window_seconds = clamp_window_seconds(recovery.window_seconds);
+        let limit = clamp_limit(recovery.limit);
+        let max_dispatches = clamp_max_dispatches(recovery.max_dispatches);
+
+        let loaded = load_checkpoint(&checkpoint, &account_id);
+        if let Ok(mut cursors) = self.recovery_cursors.lock() {
+            for (channel, id) in loaded.cursors {
+                let keep = match cursors.get(&channel) {
+                    Some(known) => snowflake_max(known, &id),
+                    None => id,
+                };
+                cursors.insert(channel, keep);
+            }
+        }
+        if let Ok(mut threads) = self.recovery_threads.lock() {
+            for thread in loaded.threads {
+                if !threads.iter().any(|known| known == &thread) {
+                    threads.push(thread);
+                }
+            }
+        }
+
+        let routing = match self.routing.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let channels = match resolve_scan_channels(
+            recovery.channels.as_deref(),
+            &routing.allowed_channels,
+            &routing.free_response_channels,
+        ) {
+            Ok(channels) => channels,
+            Err(ScanScopeError::Wildcard) => return,
+        };
+
+        // Scan targets: configured channel ids plus known threads
+        // with an allowed parent. Checkpoint threads re-learn their
+        // parent over REST when live state no longer knows them.
+        let mut targets: Vec<(String, Option<String>)> = Vec::new();
+        for channel in channels {
+            if !targets.iter().any(|(id, _)| id == &channel) {
+                targets.push((channel, None));
+            }
+        }
+        let auto_snapshot = match self.auto_threads.lock() {
+            Ok(state) => state.snapshot(),
+            Err(poisoned) => poisoned.into_inner().snapshot(),
+        };
+        for (thread, parent) in auto_snapshot {
+            if parent_allowed(
+                &parent,
+                &routing.allowed_channels,
+                &routing.ignored_channels,
+            ) && !targets.iter().any(|(id, _)| id == &thread)
+            {
+                targets.push((thread, Some(parent)));
+            }
+        }
+        let checkpoint_threads = match self.recovery_threads.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for thread in checkpoint_threads {
+            if !is_numeric_id(&thread) || targets.iter().any(|(id, _)| id == &thread) {
+                continue;
+            }
+            match self.resolve_parent(&thread).await {
+                Ok(Some(parent))
+                    if parent_allowed(
+                        &parent,
+                        &routing.allowed_channels,
+                        &routing.ignored_channels,
+                    ) =>
+                {
+                    targets.push((thread, Some(parent)));
+                }
+                _ => {}
+            }
+        }
+        targets.sort();
+
+        let mut examined: u16 = 0;
+        let mut dispatched: u16 = 0;
+        for (channel_id, parent_hint) in targets {
+            if dispatched >= max_dispatches || examined >= limit {
+                break;
+            }
+            self.mark_recovering(&channel_id);
+            self.scan_one_channel(
+                &channel_id,
+                parent_hint,
+                &routing,
+                window_seconds,
+                limit,
+                max_dispatches,
+                &mut examined,
+                &mut dispatched,
+            )
+            .await;
+            self.unmark_recovering(&channel_id);
+        }
+
+        let auto_snapshot = match self.auto_threads.lock() {
+            Ok(state) => state.snapshot(),
+            Err(poisoned) => poisoned.into_inner().snapshot(),
+        };
+        if let Ok(mut threads) = self.recovery_threads.lock() {
+            for (thread, _) in auto_snapshot {
+                if !threads.iter().any(|known| known == &thread) {
+                    threads.push(thread);
+                }
+            }
+        }
+        self.persist_recovery();
+    }
+
+    /// Channel context for one scan target: REST metadata names the
+    /// guild and the thread parent (REST messages are not trusted for
+    /// either). `None` skips the channel for this connection — 403
+    /// and other client errors at once, transient failures after D2
+    /// backoff — and always leaves its cursor untouched.
+    async fn recovery_channel_context(
+        &self,
+        channel_id: &str,
+        hint: Option<String>,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let path = format!("channels/{channel_id}");
+        let mut attempts: usize = 0;
+        loop {
+            let outcome = match request_paced(
+                self.transport.as_ref(),
+                &self.lookup_pacer,
+                "GET",
+                &path,
+                &Value::Null,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    attempts += 1;
+                    if attempts > 3 {
+                        return None;
+                    }
+                    tokio::time::sleep(self.backoff_delay(attempts)).await;
+                    continue;
+                }
+            };
+            if !(200..300).contains(&outcome.status) {
+                if outcome.status == 429 || outcome.status >= 500 {
+                    attempts += 1;
+                    if attempts > 3 {
+                        return None;
+                    }
+                    tokio::time::sleep(self.backoff_delay(attempts)).await;
+                    continue;
+                }
+                return None;
+            }
+            let value: Value = serde_json::from_slice(&outcome.body).ok()?;
+            if value.get("id").and_then(Value::as_str) != Some(channel_id) {
+                return None;
+            }
+            let guild = value
+                .get("guild_id")
+                .and_then(Value::as_str)
+                .filter(|guild| is_numeric_id(guild))
+                .map(str::to_owned);
+            let parent = match value.get("parent_id") {
+                None | Some(Value::Null) => hint,
+                Some(Value::String(parent)) if is_numeric_id(parent) => Some(parent.clone()),
+                _ => return None,
+            };
+            self.cache_parent(channel_id.to_owned(), parent.clone());
+            return Some((guild, parent));
+        }
+    }
+
+    /// Page one channel's history, admit through D1 with the live
+    /// routing gates, and offer ascending into the bounded intake.
+    /// Offered ids join the channel's pending page; the cursor moves
+    /// only as settlements arrive. A dispatch cap that cuts a page
+    /// simply stops: the next scan resumes after the last settled id.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_one_channel(
+        &self,
+        channel_id: &str,
+        parent_hint: Option<String>,
+        routing: &DiscordRouting,
+        window_seconds: u64,
+        limit: u16,
+        max_dispatches: u16,
+        examined: &mut u16,
+        dispatched: &mut u16,
+    ) {
+        let (guild_id, parent) = match self.recovery_channel_context(channel_id, parent_hint).await
+        {
+            Some(context) => context,
+            None => return,
+        };
+        if let Some(ref thread_parent) = parent
+            && !parent_allowed(
+                thread_parent,
+                &routing.allowed_channels,
+                &routing.ignored_channels,
+            )
+        {
+            return;
+        }
+        let known_thread = parent.is_some();
+        let start_cursor: Option<String> = self
+            .recovery_cursors
+            .lock()
+            .ok()
+            .and_then(|cursors| cursors.get(channel_id).cloned());
+        let cutoff = if start_cursor.is_none() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs_f64())
+                .unwrap_or(0.0);
+            Some(now - window_seconds as f64)
+        } else {
+            None
+        };
+        let mut after = start_cursor;
+        let mut offered: Vec<String> = Vec::new();
+        loop {
+            if *dispatched >= max_dispatches {
+                break;
+            }
+            let remaining = limit.saturating_sub(*examined);
+            if remaining == 0 {
+                break;
+            }
+            let per_request = remaining.min(PAGE_SIZE);
+            let mut attempts: usize = 0;
+            let messages = loop {
+                match fetch_history_page(
+                    self.transport.as_ref(),
+                    &self.lookup_pacer,
+                    channel_id,
+                    per_request,
+                    after.as_deref(),
+                )
+                .await
+                {
+                    PageFetch::Messages(values) => break Some(values),
+                    PageFetch::Forbidden => break None,
+                    PageFetch::Transient => {
+                        attempts += 1;
+                        if attempts > 3 {
+                            break None;
+                        }
+                        tokio::time::sleep(self.backoff_delay(attempts)).await;
+                    }
+                }
+            };
+            let messages = match messages {
+                Some(messages) => messages,
+                None => break,
+            };
+            if messages.is_empty() {
+                break;
+            }
+            *examined = examined.saturating_add(messages.len().min(u16::MAX as usize) as u16);
+            if let Some(newest) = messages
+                .iter()
+                .filter_map(|message| message.get("id").and_then(Value::as_str))
+                .filter(|id| is_numeric_id(id))
+                .max()
+            {
+                after = Some(newest.to_owned());
+            }
+            let mut page = select_offerable(&messages, cutoff);
+            let room = max_dispatches.saturating_sub(*dispatched) as usize;
+            if page.len() > room {
+                page.truncate(room);
+            }
+            let sender = self.event_sender().await;
+            for (id, mut value) in page {
+                if *dispatched >= max_dispatches {
+                    break;
+                }
+                if value.get("guild_id").is_none()
+                    && let Some(ref guild) = guild_id
+                {
+                    value["guild_id"] = Value::String(guild.clone());
+                }
+                let event = match DiscordAdapter::ingest_with(
+                    routing,
+                    self.bot_user_id.as_deref(),
+                    &value,
+                    parent.as_deref(),
+                    known_thread,
+                )
+                .await
+                {
+                    Ok(Some(event)) => event,
+                    _ => continue,
+                };
+                {
+                    let kind = match value.get("type").and_then(Value::as_u64) {
+                        Some(19) => AutoThreadKind::Reply,
+                        _ => AutoThreadKind::TopLevel,
+                    };
+                    if let Ok(mut state) = self.auto_threads.lock() {
+                        state.record_kind(&event.event_id, kind);
+                        if let Some(ref thread) = event.route.thread {
+                            state.mark_thread(thread, &event.route.chat);
+                        }
+                    }
+                }
+                let Some(ref sender) = sender else {
+                    return;
+                };
+                match sender.try_send(event) {
+                    Ok(()) => {
+                        offered.push(id);
+                        *dispatched = dispatched.saturating_add(1);
+                    }
+                    Err(_) => return,
+                }
+            }
+            if messages.len() < per_request as usize {
+                break;
+            }
+        }
+        if !offered.is_empty()
+            && let Ok(mut pending) = self.recovery_pending.lock()
+        {
+            pending
+                .entry(channel_id.to_owned())
+                .and_modify(|page| page.extend(offered.clone()))
+                .or_insert_with(|| PendingPage::new(offered));
         }
     }
 
@@ -684,10 +1170,10 @@ impl GatewayRuntime {
             MessageType::Reply => 19,
             _ => return DispatchOutcome::Settled,
         };
+        let channel_id = body.channel_id.to_string();
         let (parent, known_thread) = if body.guild_id.is_none() {
             (None, false)
         } else {
-            let channel_id = body.channel_id.to_string();
             // Auto-thread state first, under the same lock preparation
             // records created threads under (no channel lookup needed).
             if let Some(parent) = self.auto_thread_parent(&channel_id) {
@@ -701,6 +1187,9 @@ impl GatewayRuntime {
                 (parent, known_thread)
             }
         };
+        if self.is_recovering(&channel_id, parent.as_deref()) {
+            return DispatchOutcome::Settled;
+        }
         let routing = match self.routing.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -950,7 +1439,10 @@ pub(crate) async fn run_gateway(runtime: Arc<GatewayRuntime>) {
         let mut source = runtime.connector.connect();
         let _reader = runtime.reader_guard();
         match wait_for_ready(&runtime, &mut *source).await {
-            ReadyOutcome::Accepted => failures = 0,
+            ReadyOutcome::Accepted => {
+                failures = 0;
+                runtime.start_recovery_scan();
+            }
             ReadyOutcome::Mismatch => {
                 runtime.enter_failed(DIAG_WRONG_IDENTITY.to_owned()).await;
                 break;
@@ -1137,7 +1629,7 @@ mod tests {
             checkpoint: TestPathBuf::from("test-checkpoint.json"),
             recovery: DiscordRecovery {
                 enabled: false,
-                channels: Vec::new(),
+                channels: None,
                 window_seconds: 0,
                 limit: 50,
                 max_dispatches: 10,
