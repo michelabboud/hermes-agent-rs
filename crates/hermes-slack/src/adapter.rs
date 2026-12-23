@@ -21,10 +21,11 @@ use hermes_gateway::{
     MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route,
 };
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::block_kit::{MAX_MESSAGE_LENGTH, chunk_text, post_message_payload};
+pub use crate::events_api::events_router;
 use crate::normalize::{
     ack_payload, event_callback_payload, extract_envelope_id, is_disconnect_frame, is_hello_frame,
     is_ping_frame, is_pong_frame, normalize_envelope, normalize_rich_message, thread_ts_of,
@@ -65,6 +66,17 @@ const REHYDRATE_DIAGNOSTICS_CAP: usize = 32;
 const INBOUND_CAPACITY: usize = 256;
 const RICH_CAPACITY: usize = 256;
 const TOUCHED_CAPACITY: usize = 5_000;
+
+/// Ingress rejection for [`SlackAdapter::offer_payload`]: `Invalid` is a
+/// malformed payload (HTTP 400), `ForeignTeam` names another workspace
+/// (HTTP 403) and `Unavailable` is a full queue or a draining adapter
+/// (HTTP 503, Slack retries).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlackIngressError {
+    Invalid,
+    ForeignTeam,
+    Unavailable,
+}
 
 /// Slack delivery mode of one live installation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -252,6 +264,8 @@ struct Inner {
     live_state: Mutex<Option<LiveState>>,
     /// `event_id` → envelopes awaiting durable settlement.
     pending: Mutex<HashMap<String, PendingEntry>>,
+    /// `event_id` → Events API waiter awaiting durable settlement.
+    http_pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// Normalized event ids already delivered (bounded dedup).
     seen: Mutex<SeenIds>,
     /// Persistent cancel flag (`watch` state survives missed wakeups,
@@ -317,6 +331,7 @@ impl SlackAdapter {
                 generation: AtomicU64::new(0),
                 live_state: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
+                http_pending: Mutex::new(HashMap::new()),
                 seen: Mutex::new(SeenIds::default()),
                 live: Mutex::new(None),
                 bot_user_id: Mutex::new(None),
@@ -454,6 +469,107 @@ impl SlackAdapter {
         let marks = self.inner.watermarks.snapshot();
         if let Err(error) = rehydrate::save_checkpoint_marks(&live.checkpoint, &live.team, &marks) {
             self.push_diagnostic(format!("slack checkpoint save failed: {}", error.kind()));
+        }
+    }
+
+    /// Bind one verified Events API payload to the authenticated
+    /// workspace before normalization. `None` means ignored (policy
+    /// drop or a retried delivery of an already admitted event);
+    /// `Some` is a durable settlement receiver resolved by [`settled`].
+    /// The profile is this adapter's own live configuration: the body
+    /// never selects it. Sync like the Socket Mode reader's admission
+    /// (bounded `try_send`, no network await).
+    pub fn offer_payload(
+        &self,
+        payload: &Value,
+    ) -> Result<Option<oneshot::Receiver<bool>>, SlackIngressError> {
+        let live = self
+            .inner
+            .live
+            .lock()
+            .expect("live lock")
+            .clone()
+            .ok_or(SlackIngressError::Invalid)?;
+        if self.inner.closed.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(SlackIngressError::Unavailable);
+        }
+        match bound_workspace(payload, &live.team) {
+            Some(true) | None => {}
+            Some(false) => return Err(SlackIngressError::ForeignTeam),
+        }
+        let bot = self.inner.bot_user_id.lock().expect("bot id lock").clone();
+        let touched = self.inner.touched.lock().expect("touched lock").snapshot();
+        match normalize_rich_message(payload, &live, bot.as_deref(), &touched) {
+            Err(_) => Err(SlackIngressError::Invalid),
+            Ok(None) => Ok(None),
+            Ok(Some(event)) => self.admit_http_event(event),
+        }
+    }
+
+    /// Admit one Events API event through the same bounded rich queue
+    /// and dedup map as Socket Mode. Duplicates share the one durable
+    /// event: only the original Slack event identity dedups, never
+    /// transport headers. A full waiter map or a full/closed queue
+    /// withdraws tracking so Slack's retry re-admits a fresh entry.
+    fn admit_http_event(
+        &self,
+        event: Event,
+    ) -> Result<Option<oneshot::Receiver<bool>>, SlackIngressError> {
+        let event_id = event.event_id.clone();
+        if self.inner.seen.lock().expect("seen lock").insert(&event_id) {
+            return Ok(None);
+        }
+        {
+            let pending = self.inner.http_pending.lock().expect("http pending lock");
+            if pending.len() >= PENDING_CAP && !pending.contains_key(&event_id) {
+                self.inner.seen.lock().expect("seen lock").remove(&event_id);
+                return Err(SlackIngressError::Unavailable);
+            }
+        }
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .http_pending
+            .lock()
+            .expect("http pending lock")
+            .insert(event_id.clone(), tx);
+        let root = event
+            .route
+            .thread
+            .clone()
+            .unwrap_or_else(|| event_id.clone());
+        let chat = event.route.chat.clone();
+        let addressed = event.addressed;
+        let has_thread = event.route.thread.is_some();
+        let rich_tx = self.inner.rich_tx.lock().expect("rich tx lock").clone();
+        match rich_tx {
+            Some(tx) if tx.try_send(event).is_ok() => {
+                self.inner.watermarks.observe(&chat, &root, &event_id);
+                if addressed {
+                    self.inner
+                        .touched
+                        .lock()
+                        .expect("touched lock")
+                        .mark(&chat, &root);
+                }
+                if addressed && has_thread {
+                    let mut meta = self.inner.settled_meta.lock().expect("meta lock");
+                    if meta.len() < PENDING_CAP {
+                        meta.insert(event_id, (chat, root));
+                    }
+                }
+                Ok(Some(rx))
+            }
+            _ => {
+                self.inner
+                    .http_pending
+                    .lock()
+                    .expect("http pending lock")
+                    .remove(&event_id);
+                self.inner.seen.lock().expect("seen lock").remove(&event_id);
+                Err(SlackIngressError::Unavailable)
+            }
         }
     }
 
@@ -1205,6 +1321,46 @@ impl SlackAdapter {
     }
 }
 
+/// One team field that may be a bare id or an `{id}` object.
+fn team_str<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    match value.get(field) {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(Value::Object(map)) => map
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
+/// Workspace binding for one Events API payload, before
+/// normalization. Candidate order follows Bolt's shared-channel rule
+/// (`authorizations[0].team_id`, then the envelope `team_id`, then the
+/// inner event team): `Some(true)` when any presented id names this
+/// installation, `Some(false)` when ids are present but foreign, and
+/// `None` when no team id is presented (the normalizer then decides;
+/// a missing team is a policy drop, never a foreign-team rejection).
+fn bound_workspace(payload: &Value, live_team: &str) -> Option<bool> {
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(auths) = payload.get("authorizations").and_then(Value::as_array)
+        && let Some(team) = auths.first().and_then(|auth| team_str(auth, "team_id"))
+    {
+        candidates.push(team);
+    }
+    if let Some(team) = team_str(payload, "team_id").or_else(|| team_str(payload, "team")) {
+        candidates.push(team);
+    }
+    if let Some(event) = payload.get("event") {
+        if let Some(team) = team_str(event, "team_id").or_else(|| team_str(event, "team")) {
+            candidates.push(team);
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(candidates.iter().any(|team| *team == live_team))
+}
+
 fn to_adapter_error(error: TransportError) -> AdapterError {
     match error {
         TransportError::Closed => AdapterError::Unavailable("socket closed".to_owned()),
@@ -1468,6 +1624,16 @@ impl PlatformAdapter for SlackAdapter {
             .lock()
             .expect("pending lock")
             .remove(event_id);
+        // S3: resolve any Events API waiter bound to the same identity.
+        if let Some(tx) = self
+            .inner
+            .http_pending
+            .lock()
+            .expect("http pending lock")
+            .remove(event_id)
+        {
+            let _ = tx.send(accepted);
+        }
         let live = self.inner.live.lock().expect("live lock").clone();
         if accepted
             && settled_thread.is_some()
