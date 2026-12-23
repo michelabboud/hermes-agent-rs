@@ -15,6 +15,12 @@
 //! that moment. A message that fails is settled as failed, without a word
 //! to anybody.
 //!
+//! **Where it is said.** Once the sender is admitted, and before anything is
+//! shown, downloaded or run, the adapter makes the stored route real. It may
+//! add to the text the model reads; anything else it changes fails the
+//! message. What is said then answers the event as it was stored, and goes
+//! to its sender only where the adapter says so.
+//!
 //! **One future.** The agent and the [`Pump`] that shows its answer run side
 //! by side in the worker's own future. Nothing is spawned for a turn, so
 //! nothing of it can outlive the worker.
@@ -58,6 +64,7 @@ use crate::commands::Context;
 use crate::commands::jobs::{self, Job, Started};
 use crate::commands::preferences::BypassGate;
 use crate::commands::settings::ChatSettings;
+use crate::delivery::Outbox;
 use crate::platforms::{Binding, isolated_secrets};
 use crate::state::InflightSessionGuard;
 
@@ -265,6 +272,15 @@ struct Fresh {
     sid: String,
 }
 
+/// A message whose route can be used.
+struct Prepared {
+    /// The stored event with what its adapter added to the text: what the
+    /// agent is asked. It is never what an answer is sent for.
+    asked: Event,
+    /// Where everything the work says goes.
+    out: Outbox,
+}
+
 /// Held until the agent has returned: its place among the agents of the
 /// profile.
 type Permit = tokio::sync::OwnedSemaphorePermit;
@@ -333,7 +349,8 @@ impl ChatHandler {
     /// the caller's to settle.
     ///
     /// `Err` is a fixed text: the turn failed, and unless the message itself
-    /// was refused, the chat has been told so in these words. A delivery
+    /// was refused or its route could not be prepared, the chat has been
+    /// told so in these words. A delivery
     /// that failed is recorded with its obligation and changes nothing
     /// here, because the model is not run again for it.
     pub async fn run_one(&self, turn: &Turn) -> Result<Outcome, String> {
@@ -391,6 +408,16 @@ impl ChatHandler {
                 return Err(TURN_FAILED.to_owned());
             }
         }
+        let prepared = match self.prepared(binding, work).await {
+            Ok(prepared) => prepared,
+            Err(Failure::Cancelled) => return Ok(Outcome::Cancelled),
+            Err(failure) => {
+                // There is no place to say it in. An adapter that knows a
+                // safe one has said it.
+                log("a route could not be prepared", cause(&failure));
+                return Err(TURN_FAILED.to_owned());
+            }
+        };
 
         let streaming = match work.place {
             Place::Chat(_) => StreamConfig::of(&fresh.config).unwrap_or_else(|error| {
@@ -407,7 +434,7 @@ impl ChatHandler {
         let pump = Pump::new(streaming);
         let shown = pump.run(
             event,
-            &self.out,
+            &prepared.out,
             binding.reply,
             &id,
             frames,
@@ -415,7 +442,7 @@ impl ChatHandler {
             finish,
         );
         let answered = async {
-            let answer = self.answer(work, &fresh, preview, permit).await;
+            let answer = self.answer(work, &fresh, &prepared, preview, permit).await;
             let (finish, result) = self.conclude(work, &fresh, answer).await;
             match finish {
                 // The pump has already failed when nobody takes it.
@@ -535,11 +562,33 @@ impl ChatHandler {
         Ok(verdict == Verdict::Allow)
     }
 
+    /// Have the adapter make the route of an admitted message real.
+    ///
+    /// The route was committed with the message, and so was everything that
+    /// says who sent it: only the text may come back changed.
+    async fn prepared(&self, binding: &Binding, work: &Work<'_>) -> Result<Prepared, Failure> {
+        let stored = &work.queued.event;
+        let mut asked = stored.clone();
+        uncancelled(work.cancel, binding.adapter.prepare_route(&mut asked))
+            .await?
+            .map_err(|error| Failure::Internal(error.to_string()))?;
+        let text = std::mem::replace(&mut asked.msg.text, stored.msg.text.clone());
+        if asked != *stored {
+            return Err(Failure::Internal(
+                "the committed event changed while its route was prepared".to_owned(),
+            ));
+        }
+        asked.msg.text = text;
+        let out = self.out.answering(stored)?;
+        Ok(Prepared { asked, out })
+    }
+
     /// Run the agent and make its answer deliverable.
     async fn answer(
         &self,
         work: &Work<'_>,
         fresh: &Fresh,
+        prepared: &Prepared,
         preview: Preview,
         permit: Result<Permit, Failure>,
     ) -> Result<Finish, Failure> {
@@ -561,7 +610,7 @@ impl ChatHandler {
             .bindings
             .get(&work.queued.event.msg.platform)
             .ok_or_else(|| "the platform is gone".to_owned())?;
-        let media = media::prepare(home, &work.queued.event, binding.adapter.as_ref());
+        let media = media::prepare(home, &prepared.asked, binding.adapter.as_ref());
         let (prompt, images) = uncancelled(work.cancel, media).await??;
         let store = uncancelled(work.cancel, self.store.open(home)).await??;
 
@@ -570,7 +619,8 @@ impl ChatHandler {
         let ran = async {
             let session = self.settle_session(work, fresh, session, &store).await?;
             inflight = self.track(&session);
-            self.run(work, fresh, &session, &prompt, &images, &store, preview)
+            let (out, images) = (&prepared.out, images.as_slice());
+            self.run(work, fresh, out, &session, &prompt, images, &store, preview)
                 .await
         };
         let ran = ran.await;
@@ -676,6 +726,7 @@ impl ChatHandler {
         &self,
         work: &Work<'_>,
         fresh: &Fresh,
+        out: &Outbox,
         sid: &str,
         prompt: &str,
         images: &[PathBuf],
@@ -687,7 +738,7 @@ impl ChatHandler {
         let asks = work.queued.parent.as_deref().unwrap_or(sid);
         let gate: Arc<dyn ChatGate> = Arc::new(PromptGate::new(
             Arc::clone(&self.requests),
-            self.out.clone(),
+            out.clone(),
             event.msg.platform.as_str(),
             event.route.clone(),
             Snapshot {
@@ -1138,8 +1189,8 @@ mod tests {
     use hermes_agent::turn_factory::ProcessEnvSnapshot;
     use hermes_gateway::admission::PlatformAdmission;
     use hermes_gateway::{
-        AdapterCapabilities, AdapterError, AdapterRegistry, InboundMessage, MediaMessage,
-        MediaSource, OutboundMessage, PlatformAdapter, ReceiptId,
+        AdapterCapabilities, AdapterError, AdapterRegistry, Download, FileKind, InboundMessage,
+        MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, RemoteFile,
     };
     use serde_json::json;
     use tokio::sync::Notify;
@@ -1148,7 +1199,7 @@ mod tests {
     use crate::chat_access::ReplyMode;
     use crate::commands::{Command, Effect};
     use crate::cron_ticker::ProfileInfo;
-    use crate::delivery::{Outbox, Part};
+    use crate::delivery::Part;
     use crate::messaging::approvals::Requests;
     use crate::messaging::busy::{Action, Admitted, Arrival, Live, Mode, Stop};
     use crate::platforms::{Catalog, DmRule};
@@ -1249,6 +1300,8 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Sent {
         Text(String),
+        /// For one user only.
+        Private(String, String),
         Media(Vec<u8>, Option<String>),
     }
 
@@ -1257,6 +1310,22 @@ mod tests {
         sent: Mutex<Vec<Sent>>,
         refuse: std::sync::atomic::AtomicBool,
         typed: Notify,
+        /// Preparations, typing and downloads, in order.
+        steps: Mutex<Vec<&'static str>>,
+        /// What preparing a route does to the event.
+        prepare: Mutex<Option<Prepare>>,
+        /// Whether preparing a route never ends.
+        stuck: std::sync::atomic::AtomicBool,
+        /// Whether answers are for the sender only.
+        private: std::sync::atomic::AtomicBool,
+    }
+
+    type Prepare = fn(&mut Event) -> Result<(), AdapterError>;
+
+    impl Wire {
+        fn step(&self, step: &'static str) {
+            self.steps.lock().unwrap().push(step);
+        }
     }
 
     #[async_trait]
@@ -1290,7 +1359,42 @@ mod tests {
             sent.push(Sent::Media(bytes.clone(), msg.caption.clone()));
             Ok(format!("m{}", sent.len()))
         }
+        async fn prepare_route(&self, event: &mut Event) -> Result<(), AdapterError> {
+            self.step("prepare");
+            if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            // Whatever does not wait for this is seen before it.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.step("prepared");
+            let prepare = *self.prepare.lock().unwrap();
+            prepare.map_or(Ok(()), |prepare| prepare(event))
+        }
+        fn private_reply(&self, _event: &Event) -> bool {
+            self.private.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn send_for(
+            &self,
+            event: &Event,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            if !self.private_reply(event) {
+                return self.send_to(&event.route, msg).await;
+            }
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(Sent::Private(event.msg.user_id.clone(), msg.text.clone()));
+            Ok(format!("m{}", sent.len()))
+        }
+        async fn download(
+            &self,
+            _file: &RemoteFile,
+            _max: usize,
+        ) -> Result<Download, AdapterError> {
+            self.step("download");
+            Err(AdapterError::unsupported(PLATFORM, "download"))
+        }
         async fn send_typing(&self, _chat: &str) -> Result<(), AdapterError> {
+            self.step("typing");
             self.typed.notify_one();
             Ok(())
         }
@@ -1427,7 +1531,7 @@ mod tests {
         fn texts(&self) -> Vec<String> {
             let text = |sent: Sent| match sent {
                 Sent::Text(text) => text,
-                Sent::Media(_, caption) => panic!("a file was sent: {caption:?}"),
+                other => panic!("no public text: {other:?}"),
             };
             self.sent().into_iter().map(text).collect()
         }
@@ -1782,10 +1886,155 @@ mod tests {
         finished(rig.start("A", stranger).await).await;
 
         assert_eq!(rig.sent(), []);
+        assert_eq!(*rig.wire.steps.lock().unwrap(), [""; 0], "no provider call");
         assert_eq!(rig.model.requests().len(), 0);
         assert_eq!(rig.states(), ["failed"; 4]);
         rig.ask("5", "Hi").await;
         assert_eq!(rig.texts(), ["Hi."]);
+    }
+
+    #[tokio::test]
+    async fn worker_prepares_the_route_before_anything_else() {
+        let rig = rig(vec![Step::Say("Hi.")]).await;
+        *rig.wire.prepare.lock().unwrap() = Some(|event| {
+            event.msg.text.push_str(" [in thread Plans]");
+            Ok(())
+        });
+        let mut asked = message("A", "1", "Hi");
+        asked.event.files.push(RemoteFile {
+            id: "f1".to_owned(),
+            kind: FileKind::Document,
+            name: None,
+            mime: None,
+            size: None,
+        });
+        finished(rig.start("A", asked).await).await;
+
+        let steps = rig.wire.steps.lock().unwrap().clone();
+        assert_eq!(steps[..2], ["prepare", "prepared"], "{steps:?}");
+        for later in ["typing", "download"] {
+            assert!(steps[2..].contains(&later), "{steps:?}");
+        }
+        assert_eq!(steps.iter().filter(|step| **step == "prepare").count(), 1);
+        let rows = rig.model.rows(0);
+        let prompt = &rows.last().unwrap().1;
+        assert!(prompt.starts_with("Hi [in thread Plans]"), "{prompt}");
+        assert_eq!(rig.texts(), ["Hi."]);
+        assert_eq!(rig.states(), ["done"]);
+    }
+
+    #[tokio::test]
+    async fn worker_stops_when_the_route_is_not_what_was_stored() {
+        let rig = rig(vec![Step::Say("Back.")]).await;
+        let broken: [Prepare; 7] = [
+            |_| Err(AdapterError::Unavailable("no thread".to_owned())),
+            |event| {
+                event.route.thread = Some("9".to_owned());
+                Ok(())
+            },
+            |event| {
+                event.route.chat = "B".to_owned();
+                event.msg.chat_id = "B".to_owned();
+                Ok(())
+            },
+            |event| {
+                event.route.kind = Kind::Group;
+                Ok(())
+            },
+            |event| {
+                event.msg.user_id = "72".to_owned();
+                Ok(())
+            },
+            |event| {
+                event.event_id = "other".to_owned();
+                Ok(())
+            },
+            |event| {
+                event.msg.message_id = None;
+                Ok(())
+            },
+        ];
+        for (n, prepare) in broken.into_iter().enumerate() {
+            *rig.wire.prepare.lock().unwrap() = Some(prepare);
+            rig.ask(&n.to_string(), "Hi").await;
+        }
+        // Where it would be said is not known, so nothing is.
+        assert_eq!(rig.sent(), []);
+        assert_eq!(rig.model.requests().len(), 0);
+        assert_eq!(rig.states(), ["failed"; 7]);
+        let steps = rig.wire.steps.lock().unwrap().clone();
+        assert_eq!(steps, ["prepare", "prepared"].repeat(7), "not even typing");
+
+        *rig.wire.prepare.lock().unwrap() = None;
+        rig.ask("8", "Hi").await;
+        assert_eq!(rig.texts(), ["Back."]);
+    }
+
+    #[tokio::test]
+    async fn worker_stop_ends_a_stuck_preparation() {
+        let rig = rig(vec![]).await;
+        rig.wire
+            .stuck
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = rig.offer("A", Mode::Queue, message("A", "1", "Hi")).await;
+        let (live, mailbox) = (&rig.chats.live, &rig.chats.mailbox);
+        let lease = first.lease.unwrap();
+        let turn = live.begin(mailbox, &lease).await.unwrap().unwrap();
+        let stop = async {
+            while rig.wire.steps.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            turn.cancel.cancel();
+        };
+        let both = async { tokio::join!(rig.chats.run_one(&turn), stop).0 };
+        let ended = tokio::time::timeout(PATIENCE, both).await;
+        assert_eq!(ended.expect("it ends"), Ok(Outcome::Cancelled));
+        assert_eq!(rig.sent(), []);
+        assert_eq!(rig.model.requests().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_answers_a_private_command_to_its_sender_only() {
+        let to_sender = |text: &str| Sent::Private(USER.to_owned(), text.to_owned());
+        let script = vec![Step::Say("Yours."), Step::Refuse("no credit")];
+        let rig = rig_with(script, "streaming:\n  enabled: true\n").await;
+        rig.wire
+            .private
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        rig.ask("1", "What do I owe?").await;
+        rig.ask("2", "And now?").await;
+        assert_eq!(rig.sent(), [to_sender("Yours."), to_sender(TURN_FAILED)]);
+        let steps = rig.wire.steps.lock().unwrap().clone();
+        assert!(!steps.contains(&"typing"), "{steps:?}");
+
+        // A tool that needs a yes asks its sender, not the channel.
+        let command = json!({"command": "chmod 777 /nonexistent/probe"});
+        let script = [Step::Call("terminal", command), Step::Say("Denied.")];
+        *rig.model.script.lock().unwrap() = script.into();
+        let worker = rig.start("A", message("A", "3", "Do it")).await;
+        within("the prompt", async {
+            while rig.chats.requests.pending() == 0 || rig.sent().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let at = Snapshot {
+            k: key("A"),
+            sid: rig.sid("A"),
+            generation: rig.chats.live.view(&key("A")).await.unwrap().generation,
+            actor: USER.to_owned(),
+        };
+        let deny = crate::messaging::approvals::Command::parse("/deny").unwrap();
+        let requests = &rig.chats.requests;
+        let resolved = requests.resolve(&rig.chats.mailbox, &at, &deny).await;
+        assert_eq!(resolved.count, 1);
+        finished(worker).await;
+        let sent = rig.sent();
+        assert_eq!(sent.len(), 4);
+        assert!(
+            sent.iter().all(|sent| matches!(sent, Sent::Private(..))),
+            "{sent:?}"
+        );
     }
 
     #[tokio::test]

@@ -24,6 +24,10 @@
 //!    complete send. An edit whose outcome is unknown is surfaced and
 //!    never resent.
 //!
+//! A reply that only the sender may see
+//! ([`private_reply`](PlatformAdapter::private_reply)) has no typing and no
+//! preview: the chat would see both. Its final is all that is sent.
+//!
 //! [`Preview`] also notes which files the media generators of the turn say
 //! they made ([`Artifacts`]), so that the final reply can attach them.
 //!
@@ -647,8 +651,10 @@ impl Pump {
         Self { config, clock }
     }
 
-    /// Run typing, previews and the final delivery of one turn.
+    /// Run typing, previews and the final delivery of one turn. A private
+    /// reply gets its final delivery only.
     ///
+    /// `event` is the event as it was stored.
     /// `frames` is the receiver from [`Preview::new`], `cancel` stops
     /// the turn, and `finish` carries the turn's outcome. `id` names
     /// every obligation (see the module docs); a reused `id` never
@@ -677,11 +683,13 @@ impl Pump {
             .registry
             .shared(platform)
             .ok_or_else(|| format!("no adapter registered for platform '{platform}'"))?;
-        let quiet = AtomicBool::new(false);
+        let outbox = outbox.answering(event)?;
+        // Typing is for the whole chat to see.
+        let quiet = AtomicBool::new(outbox.is_private());
         let mut run = Run::new(
             self,
             event,
-            outbox,
+            &outbox,
             mode,
             id,
             adapter.clone(),
@@ -768,6 +776,7 @@ impl<'a> Run<'a> {
         let limits = adapter.limits();
         let cursor_units = units(&pump.config.cursor, limits.utf16);
         let previewing = pump.config.enabled
+            && !outbox.is_private()
             && caps.edit_message
             && caps.text_send
             && limits.text > cursor_units;
@@ -1237,6 +1246,8 @@ mod tests {
         typing: Mutex<TypingMode>,
         log: Mutex<Vec<Call>>,
         sends: AtomicUsize,
+        /// Whether answers are for the sender only.
+        private: AtomicBool,
     }
 
     impl Recorder {
@@ -1298,6 +1309,23 @@ mod tests {
 
         fn limits(&self) -> Limits {
             self.limits.clone()
+        }
+
+        fn private_reply(&self, _event: &Event) -> bool {
+            self.private.load(Ordering::SeqCst)
+        }
+
+        async fn send_for(
+            &self,
+            event: &Event,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            if !self.private_reply(event) {
+                return self.send_to(&event.route, msg).await;
+            }
+            self.push("send_for", &msg.text, Some(&event.msg.user_id), None);
+            let n = self.sends.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(format!("m{n}"))
         }
 
         async fn send_to(
@@ -1396,6 +1424,7 @@ mod tests {
             typing: Mutex::new(TypingMode::Ok),
             log: Mutex::new(Vec::new()),
             sends: AtomicUsize::new(0),
+            private: AtomicBool::new(false),
         });
         let mut registry = AdapterRegistry::new();
         registry.register_shared(stub.clone()).unwrap();
@@ -2039,6 +2068,53 @@ mod tests {
             Some("m1"),
             "preview removed"
         );
+    }
+
+    #[tokio::test]
+    async fn pump_private_reply_is_only_the_final() {
+        for failed in [false, true] {
+            let rig = rig_with(
+                AdapterCapabilities {
+                    media_send: true,
+                    ..full_caps()
+                },
+                telegram_limits(),
+            );
+            rig.stub.private.store(true, Ordering::SeqCst);
+            let clock = rig.clock.clone();
+            let result = run_pump(
+                &rig,
+                streaming(),
+                ReplyMode::First,
+                |preview, finish, _| async move {
+                    preview.on_text_delta("Your balance is");
+                    for _ in 0..5 {
+                        clock.advance(SECOND);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let finished = if failed {
+                        Finish::Error("It failed.".to_owned())
+                    } else {
+                        Finish::Attached("Your balance is 3.".to_owned(), vec![picture()])
+                    };
+                    finish.send(finished).unwrap();
+                },
+            )
+            .await;
+            assert_eq!(result, Ok(vec!["m1".to_owned()]));
+            let log = rig.stub.all();
+            let [only] = log.as_slice() else {
+                panic!("more than the final: {log:?}");
+            };
+            assert_eq!(only.verb, "send_for");
+            assert_eq!(only.target.as_deref(), Some("42"), "its sender");
+            let text = if failed {
+                "It failed."
+            } else {
+                "Your balance is 3.\nAttachment unavailable."
+            };
+            assert_eq!(only.text, text);
+        }
     }
 
     // ---- errors, cancellation, switches ---------------------------------

@@ -17,6 +17,13 @@
 //! message, so it never guesses. [`Outbox::reply`] chunks a final reply
 //! into parts, one obligation per part, and stops at the first failure.
 //!
+//! An answer belongs to the stored event it answers, and its texts go
+//! through [`PlatformAdapter::send_for`] with that event. Where only the
+//! sender may see it ([`PlatformAdapter::private_reply`]) nothing else is
+//! ever called: whatever `send_for` cannot carry is refused or said in
+//! words, and a failure stays a failure. [`Outbox::answering`] binds an
+//! outbox to its event for everything a turn has to say.
+//!
 //! No message body is ever written to the mailbox or the in-memory
 //! ledger: both carry a fixed kind label only, so pairing codes,
 //! approval text and replies never reach durable storage from here.
@@ -113,6 +120,17 @@ pub struct Outbox {
     pub registry: Arc<AdapterRegistry>,
     /// Durable record of every obligation.
     pub mailbox: Mailbox,
+    /// The event everything sent from here answers, if it is one.
+    answering: Option<Arc<Answering>>,
+}
+
+/// The event an outbox answers.
+struct Answering {
+    /// As it was stored: its sender, chat and thread say who may read.
+    event: Event,
+    /// Decided once, so an adapter that changes its mind half way cannot
+    /// turn the rest of a private answer public.
+    private: bool,
 }
 
 /// A provider operation with every borrowed input resolved.
@@ -150,6 +168,12 @@ impl Call {
         }
     }
 
+    /// Whether the text says it all, so that any adapter can send it. An
+    /// approval can be answered in words where it has no controls.
+    fn is_text(&self) -> bool {
+        matches!(self, Self::Text(_) | Self::Approval(..))
+    }
+
     /// The operation the adapter must support, for a refusal message.
     fn operation(&self) -> &'static str {
         match self {
@@ -166,7 +190,33 @@ impl Call {
 impl Outbox {
     /// An outbox delivering through `registry` and recording in `mailbox`.
     pub fn new(registry: Arc<AdapterRegistry>, mailbox: Mailbox) -> Self {
-        Self { registry, mailbox }
+        Self {
+            registry,
+            mailbox,
+            answering: None,
+        }
+    }
+
+    /// This outbox for what answers `event`, which must be the event as it
+    /// was stored. It sends to the route of `event` only, and to its sender
+    /// only where the adapter says so.
+    pub fn answering(&self, event: &Event) -> Result<Self, String> {
+        if self.answering.as_ref().is_some_and(|at| at.event == *event) {
+            return Ok(self.clone());
+        }
+        let private = self.adapter(&event.msg.platform)?.private_reply(event);
+        Ok(Self {
+            answering: Some(Arc::new(Answering {
+                event: event.clone(),
+                private,
+            })),
+            ..self.clone()
+        })
+    }
+
+    /// Whether only the sender of the answered event may see what is sent.
+    pub fn is_private(&self) -> bool {
+        self.answering.as_ref().is_some_and(|at| at.private)
     }
 
     /// Deliver one `part` to `route` as obligation `id`, at most once.
@@ -201,7 +251,8 @@ impl Outbox {
     /// The text is split to the adapter's [`Limits`](hermes_gateway::Limits).
     /// When that exceeds its part cap and the adapter can send media,
     /// the whole text goes once as a `response.md` upload instead;
-    /// without media support every text part is sent. Obligation `i` is
+    /// without media support, or when the reply is private, every text
+    /// part is sent. Obligation `i` is
     /// `"{id}:final:{i}"`, so replaying the same `id` skips parts that
     /// were delivered. `mode` decides which parts quote the inbound
     /// message: the first, all, or none. The first failure stops the
@@ -214,7 +265,9 @@ impl Outbox {
         mode: ReplyMode,
         text: &str,
     ) -> Result<Vec<String>, String> {
-        self.reply_text(event, id, mode, text, 0).await
+        self.answering(event)?
+            .reply_text(event, id, mode, text, 0)
+            .await
     }
 
     /// Deliver a final reply that carries attachments.
@@ -229,8 +282,9 @@ impl Outbox {
     /// UTF-16 units where the platform counts them, cut at a word break
     /// when one exists) and the rest follows as normal text parts
     /// `"{id}:final:{j}"`. An attachment the adapter cannot send is
-    /// reported as [`UNAVAILABLE`] in the text, and audio goes as plain
-    /// media where voice notes are unsupported. `mode` quotes the inbound
+    /// reported as [`UNAVAILABLE`] in the text, as is every attachment of a
+    /// private reply, and audio goes as plain media where voice notes are
+    /// unsupported. `mode` quotes the inbound
     /// message from the first part sent. The reply is complete only when
     /// every part has a receipt: the first failure stops it, and a replay
     /// of the same `id` answers delivered parts from their rows.
@@ -242,10 +296,13 @@ impl Outbox {
         text: &str,
         media: Vec<Part>,
     ) -> Result<Vec<String>, String> {
+        let this = self.answering(event)?;
         let platform = event.msg.platform.as_str();
         let adapter = self.adapter(platform)?;
         let caps = adapter.capabilities();
         let limits = adapter.limits();
+        // No adapter call shows a file to one person only.
+        let files = !this.is_private();
 
         let mut attachments: Vec<Part> = Vec::with_capacity(media.len());
         for part in media {
@@ -272,9 +329,9 @@ impl Outbox {
         let mut sendable: Vec<Part> = Vec::with_capacity(attachments.len());
         for part in attachments {
             let part = match part {
-                Part::Media(msg, true) if caps.voice_send => Part::Media(msg, true),
-                Part::Media(msg, _) if caps.media_send => Part::Media(msg, false),
-                Part::Document(msg) if caps.media_send => Part::Document(msg),
+                Part::Media(msg, true) if files && caps.voice_send => Part::Media(msg, true),
+                Part::Media(msg, _) if files && caps.media_send => Part::Media(msg, false),
+                Part::Document(msg) if files && caps.media_send => Part::Document(msg),
                 _ => {
                     if !text.is_empty() {
                         text.push('\n');
@@ -310,7 +367,7 @@ impl Outbox {
             }
             let obligation = format!("{id}:{MEDIA_SEGMENT}:{index}");
             receipts.push(
-                self.send(
+                this.send(
                     platform,
                     route,
                     &obligation,
@@ -320,11 +377,11 @@ impl Outbox {
                 .await?,
             );
         }
-        receipts.extend(self.reply_text(event, id, mode, &rest, count).await?);
+        receipts.extend(this.reply_text(event, id, mode, &rest, count).await?);
         Ok(receipts)
     }
 
-    /// The text half of a reply: chunk `text` into obligations
+    /// The text half of a reply, from an outbox that answers `event`: chunk `text` into obligations
     /// `"{id}:final:{i}"`, quoting as if it started at part `offset`.
     async fn reply_text(
         &self,
@@ -350,7 +407,8 @@ impl Outbox {
         }
 
         let over_cap = limits.max_parts.is_some_and(|max| parts.len() > max);
-        let units: Vec<Part> = if over_cap && adapter.capabilities().media_send {
+        let upload = over_cap && adapter.capabilities().media_send && !self.is_private();
+        let units: Vec<Part> = if upload {
             vec![Part::Media(
                 MediaMessage {
                     chat_id: route.chat.clone(),
@@ -446,8 +504,21 @@ impl Outbox {
         part: Part,
     ) -> Result<String, String> {
         let adapter = self.adapter(platform)?;
+        let answering = self.answering.as_deref();
+        if answering.is_some_and(|at| at.event.msg.platform != platform || at.event.route != *route)
+        {
+            return Err(format!(
+                "send {id} leaves the conversation it answers; nothing was sent"
+            ));
+        }
         let call = into_call(route, anchor, part);
         refuse_unsupported(&*adapter, platform, &call)?;
+        if self.is_private() && !call.is_text() {
+            return Err(format!(
+                "send {id}: {} cannot answer one person only; nothing was sent",
+                call.operation()
+            ));
+        }
 
         // Reserve before anything else can reach the provider.
         let reserved = {
@@ -464,7 +535,8 @@ impl Outbox {
             reply_to: call.reply_to().map(str::to_owned),
         };
         let provider = async {
-            match tokio::time::timeout(timeout, provider_call(&*adapter, route, &call)).await {
+            let sent = provider_call(&*adapter, answering, route, &call);
+            match tokio::time::timeout(timeout, sent).await {
                 Ok(result) => result,
                 Err(_) => Err(AdapterError::Platform {
                     platform: platform.to_owned(),
@@ -631,12 +703,26 @@ fn refuse_unsupported(
     }
 }
 
-/// The one provider call for `call`.
+/// The one provider call for `call`. What answers an event is sent for that
+/// event; a private answer is never sent in any other way.
 async fn provider_call(
     adapter: &dyn PlatformAdapter,
+    answering: Option<&Answering>,
     route: &Route,
     call: &Call,
 ) -> Result<ReceiptId, AdapterError> {
+    if let Some(Answering { event, private }) = answering {
+        match call {
+            Call::Text(msg) => return adapter.send_for(event, msg).await,
+            Call::Approval(msg, _) if *private => return adapter.send_for(event, msg).await,
+            // Refused before it was reserved, too.
+            _ if *private => {
+                let platform = adapter.platform();
+                return Err(AdapterError::unsupported(platform, call.operation()));
+            }
+            _ => {}
+        }
+    }
     match call {
         Call::Text(msg) => adapter.send_to(route, msg).await,
         Call::Edit {
@@ -706,6 +792,7 @@ async fn blocking<T: Send + 'static>(
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use hermes_gateway::{AdapterCapabilities, InboundMessage, Kind, LedgerStatus, Limits};
@@ -748,6 +835,10 @@ mod tests {
         seen: Mutex<Vec<Seen>>,
         /// Obligation ids the next calls are expected to carry.
         expect: Mutex<VecDeque<String>>,
+        /// Whether answers are for the sender only.
+        private: AtomicBool,
+        /// The events of every `send_for`, public ones too.
+        answered: Mutex<Vec<Event>>,
         probe: Mailbox,
     }
 
@@ -801,6 +892,28 @@ mod tests {
         }
         fn limits(&self) -> Limits {
             self.limits.clone()
+        }
+        fn private_reply(&self, _event: &Event) -> bool {
+            self.private.load(Ordering::SeqCst)
+        }
+        async fn send_for(
+            &self,
+            event: &Event,
+            msg: &OutboundMessage,
+        ) -> Result<ReceiptId, AdapterError> {
+            self.answered.lock().unwrap().push(event.clone());
+            if !self.private_reply(event) {
+                return self.send_to(&event.route, msg).await;
+            }
+            let step = self.record(Seen {
+                verb: "send_for",
+                thread: event.route.thread.clone(),
+                reply_to: msg.reply_to.clone(),
+                text: msg.text.clone(),
+                ..Seen::default()
+            });
+            let n = self.calls().len();
+            self.answer(step, format!("r{n}")).await
         }
         async fn send_to(
             &self,
@@ -927,6 +1040,8 @@ mod tests {
             script: Mutex::new(script.iter().copied().collect()),
             seen: Mutex::new(Vec::new()),
             expect: Mutex::new(VecDeque::new()),
+            private: AtomicBool::new(false),
+            answered: Mutex::new(Vec::new()),
             probe: mailbox.clone(),
         });
         let mut registry = AdapterRegistry::new();
@@ -1015,6 +1130,141 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn private_rig(limits: Limits, script: &[Step]) -> Rig {
+        let rig = rig(limits, all_caps(), script);
+        rig.stub.private.store(true, Ordering::SeqCst);
+        rig
+    }
+
+    /// The verb and the text of every provider call.
+    fn said(rig: &Rig) -> Vec<(&'static str, String)> {
+        let calls = rig.stub.calls().into_iter();
+        calls.map(|call| (call.verb, call.text)).collect()
+    }
+
+    #[tokio::test]
+    async fn private_command_reply_never_uses_public_send() {
+        // Over the part cap, where a public reply becomes one upload.
+        let rig = private_rig(small_limits(Some(2)), &[]);
+        let ids = ["p1:final:0", "p1:final:1", "p1:final:2"];
+        expect_ids(&rig, &ids);
+        let asked = event(Some("7"));
+        let receipts = rig
+            .outbox
+            .reply(&asked, "p1", ReplyMode::First, THREE_PARTS)
+            .await
+            .unwrap();
+        assert_eq!(receipts, ["r1", "r2", "r3"], "the receipts of send_for");
+
+        let calls = rig.stub.calls();
+        let public = calls.iter().filter(|call| call.verb != "send_for");
+        assert_eq!(public.count(), 0, "{calls:?}");
+        let texts: String = calls.iter().map(|call| call.text.as_str()).collect();
+        assert_eq!(texts, THREE_PARTS);
+        let answered = rig.stub.answered.lock().unwrap().clone();
+        assert_eq!(answered, vec![asked; 3], "the stored event, every time");
+        for ((call, id), receipt) in calls.iter().zip(ids).zip(&receipts) {
+            assert_eq!(call.state.as_deref(), Some("sending"), "claimed first");
+            let settled = ("delivered".to_owned(), Some(receipt.clone()));
+            assert_eq!(state_of(&rig, id), Some(settled));
+        }
+    }
+
+    #[tokio::test]
+    async fn private_reply_names_its_attachments_and_sends_none() {
+        let rig = private_rig(telegram_limits(), &[]);
+        let media = vec![
+            bytes_part(b"png", "a.png", false),
+            bytes_part(b"ogg", "a.ogg", true),
+        ];
+        let asked = event(None);
+        rig.outbox
+            .reply_with_media(&asked, "p1", ReplyMode::Off, "Here:", media)
+            .await
+            .unwrap();
+        let text = format!("Here:\n{UNAVAILABLE}\n{UNAVAILABLE}");
+        assert_eq!(said(&rig), [("send_for", text)]);
+        assert_eq!(state_of(&rig, "p1:media:0"), None);
+    }
+
+    #[tokio::test]
+    async fn private_failure_is_settled_and_never_goes_public() {
+        for (step, state) in [(Step::Refuse, "failed"), (Step::Garble, "uncertain")] {
+            let rig = private_rig(small_limits(None), &[Step::Ok, step]);
+            let asked = event(None);
+            let reply = || rig.outbox.reply(&asked, "p1", ReplyMode::Off, THREE_PARTS);
+            assert!(reply().await.is_err());
+            assert_eq!(state_of(&rig, "p1:final:1").unwrap().0, state);
+            assert_eq!(state_of(&rig, "p1:final:2"), None, "it stops there");
+            // The same answer after a restart: what was delivered is known,
+            // and what may have been is not sent again.
+            let stored = serde_json::to_string(&asked).unwrap();
+            let restored: Event = serde_json::from_str(&stored).unwrap();
+            let outbox = Outbox::new(Arc::clone(&rig.outbox.registry), rig.outbox.mailbox.clone());
+            let again = outbox
+                .reply(&restored, "p1", ReplyMode::Off, THREE_PARTS)
+                .await;
+            assert!(again.is_err());
+            let verbs: Vec<_> = rig.stub.calls().iter().map(|call| call.verb).collect();
+            assert_eq!(verbs, ["send_for"; 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn private_outbox_says_everything_to_the_sender() {
+        let rig = private_rig(small_limits(None), &[]);
+        let asked = event(Some("7"));
+        let out = rig.outbox.answering(&asked).unwrap();
+        assert!(out.is_private() && !rig.outbox.is_private());
+        // What is private stays private, whatever the adapter says later.
+        rig.stub.private.store(false, Ordering::SeqCst);
+        assert!(out.answering(&asked).unwrap().is_private());
+        rig.stub.private.store(true, Ordering::SeqCst);
+
+        // A prompt has no controls here and is answered in words.
+        out.approval_prompt(PLATFORM, &asked.route, "q1", "approve?")
+            .await
+            .unwrap();
+        let notice = Part::Text("notice".to_owned());
+        out.send(PLATFORM, &asked.route, "n1", None, notice)
+            .await
+            .unwrap();
+        let sent = [
+            ("send_for", "approve?".to_owned()),
+            ("send_for", "notice".to_owned()),
+        ];
+        assert_eq!(said(&rig), sent);
+
+        // Nothing else can be said to one person, or said elsewhere.
+        for (id, part) in [
+            ("x1", Part::Edit("r1".to_owned(), "new".to_owned())),
+            ("x2", bytes_part(b"png", "a.png", false)),
+            ("x3", bytes_part(b"ogg", "a.ogg", true)),
+        ] {
+            let refused = out.send(PLATFORM, &asked.route, id, None, part).await;
+            assert!(refused.is_err());
+            assert_eq!(state_of(&rig, id), None, "nothing was reserved");
+        }
+        let elsewhere = event(Some("8")).route;
+        let notice = Part::Text("notice".to_owned());
+        let astray = out.send(PLATFORM, &elsewhere, "n2", None, notice).await;
+        assert!(astray.unwrap_err().contains("leaves the conversation"));
+        assert_eq!(state_of(&rig, "n2"), None);
+        assert_eq!(said(&rig), sent);
+    }
+
+    #[tokio::test]
+    async fn delivery_public_reply_hands_over_its_event() {
+        let rig = rig(small_limits(None), all_caps(), &[]);
+        let asked = event(Some("7"));
+        rig.outbox
+            .reply(&asked, "t1", ReplyMode::Off, "short")
+            .await
+            .unwrap();
+        assert_eq!(said(&rig), [("send_to", "short".to_owned())]);
+        assert_eq!(*rig.stub.answered.lock().unwrap(), [asked]);
     }
 
     #[tokio::test]

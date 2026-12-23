@@ -456,6 +456,29 @@ pub trait PlatformAdapter: Send + Sync {
     /// at once, without network I/O. Default: inert.
     fn report_verdict(&self, _event: &Event, _authorized: bool) {}
 
+    /// Whether only the sender of `event` may see what is said in answer to
+    /// it. Such an answer is sent with [`Self::send_for`] alone: without a
+    /// preview, a typing indicator, an attachment or a control.
+    ///
+    /// Decide it from `event` alone, which is what is stored: the answer
+    /// must be the same after a restart. Must return at once, without I/O.
+    /// Default: answers are public.
+    fn private_reply(&self, _event: &Event) -> bool {
+        false
+    }
+
+    /// Send `msg`, a part of the answer to the stored `event`. An adapter
+    /// for which [`Self::private_reply`] holds must show it to the sender
+    /// of `event` only and fail when it cannot, never post it publicly.
+    /// Default: [`Self::send_to`] the route of `event`.
+    async fn send_for(
+        &self,
+        event: &Event,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        self.send_to(&event.route, msg).await
+    }
+
     /// Where the live connection is, when the adapter owns one. Default:
     /// unknown.
     fn live_state(&self) -> Option<LiveState> {
@@ -885,8 +908,29 @@ mod tests {
         adapter.report_verdict(&event, true);
         assert_eq!(event, arrived);
         assert_eq!(adapter.live_state(), None);
+        assert!(!adapter.private_reply(&event));
         let refused = adapter.send_choices(&event.route, "?", &[]).await;
         assert_unsupported(refused.expect_err("refused"), "send_choices");
+    }
+
+    #[tokio::test]
+    async fn send_for_defaults_to_the_route_of_the_event() {
+        let fake = Fake::new(vec![]);
+        let mut event = Event::legacy(sample_inbound());
+        let msg = OutboundMessage {
+            chat_id: "c1".to_owned(),
+            text: "answer".to_owned(),
+            reply_to: None,
+        };
+        let receipt = fake.send_for(&event, &msg).await.expect("sent");
+        assert_eq!(receipt, "receipt-1");
+        assert_eq!(*fake.sent.lock().expect("lock"), [msg.clone()]);
+        // A thread the adapter cannot reach is refused, not answered in the
+        // parent chat.
+        event.route.thread = Some("t1".to_owned());
+        let refused = fake.send_for(&event, &msg).await;
+        assert_unsupported(refused.expect_err("refused"), "send_to");
+        assert_eq!(fake.sent.lock().expect("lock").len(), 1);
     }
 
     #[test]
