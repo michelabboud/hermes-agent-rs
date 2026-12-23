@@ -86,7 +86,23 @@ pub trait SlackTransport: Send + Sync {
     /// GET bytes. Implementations must run the SSRF guard before fetching;
     /// the adapter also guards, so a transport can never be a bypass.
     async fn fetch_bytes(&self, url: &Url) -> Result<Vec<u8>, TransportError>;
+    /// GET a token-bearing private Slack file (`url_private[_download]`)
+    /// with bearer auth, capped at `max` bytes. The URL must already
+    /// have passed [`ssrf::assert_safe_slack_file_url`]; every manual
+    /// redirect is revalidated the same way before it is followed, so
+    /// the token never leaves the Slack CDN. Default: named refusal so
+    /// minimal transports keep compiling.
+    async fn fetch_private_file(&self, _url: &Url, _max: usize) -> Result<Vec<u8>, TransportError> {
+        Err(TransportError::Api(
+            "fetch_private_file unsupported".to_owned(),
+        ))
+    }
 }
+
+/// Hard upper bound on one private file download: the stream never
+/// keeps more than this, even when the caller allows more (mirrors the
+/// Python 20 MiB document cap).
+pub const MAX_PRIVATE_FILE_BYTES: usize = 20 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Production transport
@@ -285,6 +301,118 @@ impl SlackTransport for HttpTransport {
         }
         Err(TransportError::Api("too many redirects".into()))
     }
+
+    async fn fetch_private_file(&self, url: &Url, max: usize) -> Result<Vec<u8>, TransportError> {
+        // Validate the start before any credential leaves the process:
+        // the bot token is only ever sent to URLs passing this check.
+        let start = ssrf::assert_safe_slack_file_url(url.as_str())
+            .map_err(|_| TransportError::Api("unsafe slack file url".into()))?;
+        let limit = max.min(MAX_PRIVATE_FILE_BYTES);
+        if limit == 0 {
+            return Err(TransportError::Api("private file over cap".into()));
+        }
+        // Separate no-redirect client: authorized bytes never flow
+        // through the generic fetch, and every hop below is manual so
+        // each redirect target is revalidated before it is fetched.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| TransportError::Io("transport io error".into()))?;
+        private_download(&client, &self.bot_token, &start, limit).await
+    }
+}
+
+/// Bearer-authenticated GET of one Slack CDN file: `start` must already
+/// have passed [`ssrf::assert_safe_slack_file_url`] (the production
+/// entry point validates; tests pass a pre-validated loopback URL).
+/// Follows at most three manual redirects, revalidating every target
+/// the same way before fetching it — a foreign target is refused before
+/// any second request — rejects HTML bodies and caps the stream at
+/// `limit` bytes. Error strings are fixed and carry no URL text.
+pub(crate) async fn private_download(
+    client: &reqwest::Client,
+    token: &str,
+    start: &Url,
+    limit: usize,
+) -> Result<Vec<u8>, TransportError> {
+    if limit == 0 {
+        return Err(TransportError::Api("private file over cap".into()));
+    }
+    let mut current = start.clone();
+    let mut redirects: usize = 0;
+    loop {
+        let resp = tokio::time::timeout(
+            TRANSPORT_TIMEOUT,
+            client.get(current.clone()).bearer_auth(token).send(),
+        )
+        .await
+        .map_err(|_| TransportError::Io("transport timeout".into()))?
+        .map_err(|_| TransportError::Io("transport io error".into()))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| TransportError::Api("redirect without location".into()))?;
+            let next = current
+                .join(location)
+                .map_err(|_| TransportError::Malformed("malformed redirect".into()))?;
+            // Revalidate before following: the token stays on the CDN.
+            ssrf::assert_safe_slack_file_url(next.as_str())
+                .map_err(|_| TransportError::Api("private file redirect rejected".into()))?;
+            // At most three redirects are followed; a fourth redirect
+            // target is refused without fetching it.
+            if redirects >= 3 {
+                return Err(TransportError::Api(
+                    "too many private file redirects".into(),
+                ));
+            }
+            redirects += 1;
+            current = next;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(TransportError::Api("private file unavailable".into()));
+        }
+        if resp
+            .content_length()
+            .is_some_and(|announced| announced > limit as u64)
+        {
+            return Err(TransportError::Api("private file over cap".into()));
+        }
+        let html = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let mime = html.split(';').next().unwrap_or("").trim();
+        if mime.eq_ignore_ascii_case("text/html") {
+            return Err(TransportError::Api("private file login required".into()));
+        }
+        let declared = resp.content_length();
+        let initial = declared
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0)
+            .min(limit);
+        let mut bytes: Vec<u8> = Vec::with_capacity(initial);
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|_| TransportError::Io("transport io error".into()))?
+        {
+            let total = bytes
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| TransportError::Api("private file over cap".into()))?;
+            if total > limit {
+                return Err(TransportError::Api("private file over cap".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok(bytes);
+    }
 }
 
 fn slack_error_code(body: &Value) -> String {
@@ -438,6 +566,8 @@ pub struct FakeTransport {
     events: Arc<Mutex<Vec<String>>>,
     fetch_calls: Arc<Mutex<Vec<String>>>,
     fetch_result: Arc<Mutex<Result<Vec<u8>, TransportError>>>,
+    private_fetch_calls: Arc<Mutex<Vec<(String, usize)>>>,
+    private_fetch_result: Arc<Mutex<Result<Vec<u8>, TransportError>>>,
     socket_url: Arc<Mutex<String>>,
     /// Live (sender, receiver) pair feeding the next dialed socket.
     inbound_pair: Arc<Mutex<Option<FakeChannelPair>>>,
@@ -469,6 +599,10 @@ impl FakeTransport {
             events: Arc::new(Mutex::new(Vec::new())),
             fetch_calls: Arc::new(Mutex::new(Vec::new())),
             fetch_result: Arc::new(Mutex::new(Ok(Vec::new()))),
+            private_fetch_calls: Arc::new(Mutex::new(Vec::new())),
+            private_fetch_result: Arc::new(Mutex::new(Err(TransportError::Api(
+                "fetch_private_file unsupported".to_owned(),
+            )))),
             // Pinned-host default so the managed lifecycle's `wss`
             // allowlist accepts the fake URL without special-casing.
             socket_url: Arc::new(Mutex::new(
@@ -569,6 +703,23 @@ impl FakeTransport {
     pub fn fetch_calls(&self) -> Vec<String> {
         self.fetch_calls.lock().expect("fetch lock").clone()
     }
+
+    /// Queue the result of the next `fetch_private_file` call (URL and
+    /// caller max are recorded). Unscripted calls refuse by name.
+    pub fn set_private_fetch_result(&self, result: Result<Vec<u8>, TransportError>) {
+        *self
+            .private_fetch_result
+            .lock()
+            .expect("private fetch result lock") = result;
+    }
+
+    /// Every `(url, max)` passed to `fetch_private_file`, in order.
+    pub fn private_fetch_calls(&self) -> Vec<(String, usize)> {
+        self.private_fetch_calls
+            .lock()
+            .expect("private fetch lock")
+            .clone()
+    }
 }
 
 #[async_trait]
@@ -658,5 +809,154 @@ impl SlackTransport for FakeTransport {
             .expect("fetch lock")
             .push(url.as_str().to_owned());
         self.fetch_result.lock().expect("fetch result lock").clone()
+    }
+
+    async fn fetch_private_file(&self, url: &Url, max: usize) -> Result<Vec<u8>, TransportError> {
+        self.private_fetch_calls
+            .lock()
+            .expect("private fetch lock")
+            .push((url.as_str().to_owned(), max));
+        self.private_fetch_result
+            .lock()
+            .expect("private fetch result lock")
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Loopback HTTP/1.1 fixture answering one canned raw response per
+    /// connection while counting every request it receives.
+    struct Fixture {
+        base: String,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Fixture {
+        fn serve(responses: Vec<Vec<u8>>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let base = format!("http://{}", listener.local_addr().expect("addr"));
+            let hits = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&hits);
+            std::thread::spawn(move || {
+                for response in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(0) => break,
+                            Ok(_) => head.push(byte[0]),
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = stream.write_all(&response);
+                }
+            });
+            Self { base, hits }
+        }
+
+        fn client() -> reqwest::Client {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("fixture client")
+        }
+    }
+
+    fn http_response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut raw =
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n\r\n").into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    /// A Slack CDN start validates, and an off-CDN redirect target is
+    /// refused before any second request reaches the wire.
+    #[tokio::test]
+    async fn slack_private_download_rejects_foreign_redirect() {
+        // The start of the flow is a Slack CDN file URL.
+        assert!(ssrf::is_slack_file_url(
+            "https://files.slack.com/files-pri/T123-F456/img.png"
+        ));
+
+        // One canned 302 to a same-fixture path: the target is not a
+        // Slack CDN URL, so the loop must refuse it with exactly one
+        // request observed.
+        let redirect = Fixture::serve(vec![http_response(
+            "302 Found",
+            "Location: /second\r\nContent-Length: 0",
+            b"",
+        )]);
+        let start =
+            Url::parse(&format!("{}/files-pri/T123-F456/img.png", redirect.base)).expect("url");
+        let err = private_download(&Fixture::client(), "xoxb-test", &start, 1024)
+            .await
+            .expect_err("off-CDN redirect must be refused");
+        match &err {
+            TransportError::Api(message) => {
+                assert!(
+                    !message.contains("127.0.0.1"),
+                    "refusal leaks the URL: {message}"
+                );
+            }
+            other => panic!("expected Api refusal, got {other:?}"),
+        }
+        assert_eq!(
+            redirect.hits.load(Ordering::SeqCst),
+            1,
+            "refusal must precede any second request"
+        );
+    }
+
+    /// A 200 file body within cap downloads; HTML bodies and over-cap
+    /// streams are refused without leaking the URL.
+    #[tokio::test]
+    async fn slack_private_download_caps_bytes_and_rejects_html() {
+        let body = Fixture::serve(vec![http_response(
+            "200 OK",
+            "Content-Type: image/png\r\nContent-Length: 7",
+            b"PNGDATA",
+        )]);
+        let start = Url::parse(&format!("{}/files-pri/T123-F456/img.png", body.base)).expect("url");
+        let bytes = private_download(&Fixture::client(), "xoxb-test", &start, 1024)
+            .await
+            .expect("in-cap body downloads");
+        assert_eq!(bytes, b"PNGDATA");
+
+        let html = Fixture::serve(vec![http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\nContent-Length: 16",
+            b"<html>login</html>",
+        )]);
+        let start = Url::parse(&format!("{}/files-pri/T-F/x", html.base)).expect("url");
+        assert!(
+            private_download(&Fixture::client(), "xoxb-test", &start, 1024)
+                .await
+                .is_err(),
+            "HTML body must be refused"
+        );
+
+        let announced = Fixture::serve(vec![http_response(
+            "200 OK",
+            "Content-Type: application/octet-stream\r\nContent-Length: 4096",
+            b"tiny",
+        )]);
+        let start = Url::parse(&format!("{}/files-pri/T-F/x", announced.base)).expect("url");
+        assert!(
+            private_download(&Fixture::client(), "xoxb-test", &start, 16)
+                .await
+                .is_err(),
+            "announced over-cap body must be refused"
+        );
     }
 }

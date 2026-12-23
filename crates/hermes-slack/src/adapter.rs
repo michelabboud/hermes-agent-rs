@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use hermes_gateway::messaging::LiveState;
 use hermes_gateway::{
-    AdapterCapabilities, AdapterError, ChatInfo, Event, InboundMessage, Limits, MediaMessage,
-    MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, Route, messaging::Choice,
+    AdapterCapabilities, AdapterError, ChatInfo, Download, Event, FileKind, InboundMessage, Limits,
+    MediaMessage, MediaSource, OutboundMessage, PlatformAdapter, ReceiptId, RemoteFile, Route,
+    messaging::Choice,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -37,7 +38,9 @@ use crate::normalize::{
 };
 use crate::rehydrate;
 use crate::ssrf;
-use crate::transport::{SlackTransport, SocketStream, TransportError, validate_socket_url};
+use crate::transport::{
+    MAX_PRIVATE_FILE_BYTES, SlackTransport, SocketStream, TransportError, validate_socket_url,
+};
 use crate::watermark::ThreadWatermarks;
 
 pub const PLATFORM: &str = "slack";
@@ -74,6 +77,34 @@ const TOUCHED_CAPACITY: usize = 5_000;
 /// Private refusal for an unauthorized S4 button click. The prompt is
 /// never mutated; only the clicker sees this, via `chat.postEphemeral`.
 const BUTTON_REFUSAL: &str = "Only the person this prompt is for can answer it.";
+
+/// Fixed failure for every inbound file download error: missing scopes,
+/// login HTML, mismatched ids, oversized or unknown-size documents and
+/// transport failures all surface this notice. It carries no URL, status
+/// or provider body.
+pub const FILE_UNAVAILABLE: &str =
+    "[Slack attachment notice] File unavailable. Check the app's files:read scope.";
+
+fn unavailable() -> AdapterError {
+    AdapterError::Platform {
+        platform: PLATFORM.to_owned(),
+        message: FILE_UNAVAILABLE.to_owned(),
+    }
+}
+
+/// Split a durable file ref into its `(team, file id)` pair. Anything
+/// else (unparsable JSON, wrong shape, empty ids) is refused with the
+/// fixed notice.
+fn parse_file_ref(raw: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let ids = value.as_array()?;
+    if ids.len() != 2 {
+        return None;
+    }
+    let team = ids[0].as_str().filter(|id| !id.is_empty())?;
+    let file_id = ids[1].as_str().filter(|id| !id.is_empty())?;
+    Some((team.to_owned(), file_id.to_owned()))
+}
 
 /// Ingress rejection for [`SlackAdapter::offer_payload`]: `Invalid` is a
 /// malformed payload (HTTP 400), `ForeignTeam` names another workspace
@@ -2040,6 +2071,73 @@ impl PlatformAdapter for SlackAdapter {
     async fn send_voice(&self, msg: &MediaMessage) -> Result<ReceiptId, AdapterError> {
         self.ensure_open()?;
         self.upload_media_inner(msg).await
+    }
+
+    /// Download one inbound file referenced by [`RemoteFile::id`]
+    /// (`["team", "file_id"]`). The fresh `url_private[_download]` comes
+    /// only from `files.info` on the same workspace bot; a mismatched
+    /// team or file id is refused, the stream is capped at the smaller
+    /// of the caller max and 20 MiB, and documents require a known size.
+    /// Authorized bytes flow only through
+    /// [`SlackTransport::fetch_private_file`], never the generic fetch.
+    /// Every failure — missing scopes, login HTML, oversized bodies,
+    /// transport errors — surfaces the fixed [`FILE_UNAVAILABLE`]
+    /// notice, never a URL.
+    async fn download(&self, file: &RemoteFile, max: usize) -> Result<Download, AdapterError> {
+        let (team, file_id) = parse_file_ref(&file.id).ok_or_else(unavailable)?;
+        if let Some(live) = self.inner.live.lock().expect("live lock").clone()
+            && live.team != team
+        {
+            return Err(unavailable());
+        }
+        let limit = max.min(MAX_PRIVATE_FILE_BYTES);
+        if limit == 0 {
+            return Err(unavailable());
+        }
+        let body = self
+            .inner
+            .transport
+            .api_call("files.info", &json!({ "file": file_id }))
+            .await
+            .map_err(|_| unavailable())?;
+        let entry = body.get("file").ok_or_else(unavailable)?;
+        let returned_id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+        if returned_id != file_id {
+            return Err(unavailable());
+        }
+        let size = entry.get("size").and_then(Value::as_u64).or(file.size);
+        if size.is_some_and(|known| known > limit as u64) {
+            return Err(unavailable());
+        }
+        if file.kind == FileKind::Document && size.unwrap_or(0) == 0 {
+            return Err(unavailable());
+        }
+        let raw_url = entry
+            .get("url_private_download")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                entry
+                    .get("url_private")
+                    .and_then(Value::as_str)
+                    .filter(|url| !url.is_empty())
+            })
+            .ok_or_else(unavailable)?;
+        let url = url::Url::parse(raw_url).map_err(|_| unavailable())?;
+        let bytes = self
+            .inner
+            .transport
+            .fetch_private_file(&url, limit)
+            .await
+            .map_err(|_| unavailable())?;
+        let mime = entry
+            .get("mimetype")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        Ok(Download { bytes, mime })
     }
 
     /// Edit via `chat.update`. Over-limit text is a named error
