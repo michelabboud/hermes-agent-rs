@@ -67,6 +67,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hermes_gateway::messaging::LiveState;
 use hermes_gateway::{Event, InboundMessage, PlatformAdapter};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
@@ -321,7 +322,13 @@ impl Supervisor {
                     adapter.platform()
                 );
             }
-            state.set_platform_state(adapter.platform(), "closed");
+            let failed = state
+                .platforms()
+                .get(adapter.platform())
+                .is_some_and(|word| word == "failed");
+            if !failed {
+                state.set_platform_state(adapter.platform(), "closed");
+            }
         }
         report
     }
@@ -398,6 +405,7 @@ impl Supervisor {
                     _ = tick.tick() => {
                         ticks += 1;
                         watchdog_tick();
+                        admission.report_live();
                     }
                     outcome = &mut recovery => {
                         admission.take_recovered(outcome);
@@ -448,6 +456,7 @@ impl Supervisor {
                     _ = tick.tick() => {
                         ticks += 1;
                         watchdog_tick();
+                        admission.report_live();
                         if let Some(interval) = config.kanban_notify_interval {
                             if notify_pass.as_ref().is_some_and(JoinHandle::is_finished)
                                 && let Some(handle) = notify_pass.take()
@@ -662,6 +671,18 @@ struct Admission {
     backpressure_logged: bool,
 }
 
+/// Fixed status word for a live connection state. Only these
+/// words ever reach status: no diagnostics, ids, or URLs.
+fn live_word(state: LiveState) -> &'static str {
+    match state {
+        LiveState::Starting => "starting",
+        LiveState::Running => "running",
+        LiveState::Reconnecting => "reconnecting",
+        LiveState::Failed => "failed",
+        LiveState::Closed => "closed",
+    }
+}
+
 impl Admission {
     fn new(
         adapters: Vec<Arc<dyn PlatformAdapter>>,
@@ -704,6 +725,33 @@ impl Admission {
                 .state
                 .set_profile_platform(home, platform, platform_state),
             None => self.state.set_platform_state(platform, platform_state),
+        }
+    }
+
+    /// Record one platform's word, except that a recorded `failed`
+    /// is never overwritten by `closed`: a permanent intake exit
+    /// must not hide the failure it closed with.
+    fn report_word(&self, platform: &str, word: &str) {
+        if word == "closed" {
+            let current = match &self.home {
+                Some(home) => self.state.profile_platforms(home).get(platform).cloned(),
+                None => self.state.platforms().get(platform).cloned(),
+            };
+            if current.as_deref() == Some("failed") {
+                return;
+            }
+        }
+        self.report(platform, word);
+    }
+
+    /// Project every adapter's live word, if it reports one.
+    /// Legacy adapters (`None`) keep whatever earlier reporting
+    /// wrote.
+    fn report_live(&self) {
+        for adapter in &self.adapters {
+            if let Some(live) = adapter.live_state() {
+                self.report_word(adapter.platform(), live_word(live));
+            }
         }
     }
 
@@ -885,7 +933,7 @@ impl Admission {
         if self.open[index] {
             self.open[index] = false;
             let platform = self.platform(index).to_owned();
-            self.report(&platform, "closed");
+            self.report_word(&platform, "closed");
             self.closed_platforms.push(platform);
         }
     }
@@ -1162,6 +1210,7 @@ fn note_notify_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_gateway::messaging::LiveState;
     use hermes_gateway::{AdapterError, OutboundMessage, ReceiptId};
     use std::collections::VecDeque;
     use std::path::PathBuf;
@@ -1226,6 +1275,9 @@ mod tests {
         /// default so the existing exact-order assertions stay
         /// untouched; ordering tests share one log on purpose.
         settles: OrderLog,
+        /// Controllable [`LiveState`] seam: `None` is a legacy
+        /// adapter with no health word of its own.
+        live: Mutex<Option<LiveState>>,
     }
 
     impl FakeAdapter {
@@ -1241,7 +1293,13 @@ mod tests {
                 empty,
                 log,
                 settles: order_log(),
+                live: Mutex::new(None),
             }
+        }
+
+        /// Drive the word [`PlatformAdapter::live_state`] reports.
+        fn set_live(&self, live: Option<LiveState>) {
+            *self.live.lock().expect("live lock") = live;
         }
 
         fn with_settle_log(mut self, settles: OrderLog) -> Self {
@@ -1289,6 +1347,10 @@ mod tests {
                 .lock()
                 .expect("settle lock")
                 .push(format!("settled:{event_id}:{accepted}"));
+        }
+
+        fn live_state(&self) -> Option<LiveState> {
+            *self.live.lock().expect("live lock")
         }
     }
 
@@ -1549,6 +1611,74 @@ mod tests {
             "in-flight must complete before adapter shutdown"
         );
         assert_eq!(state.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn provider_health_tracks_reconnect_even_without_events() {
+        let log = order_log();
+        let fake = Arc::new(FakeAdapter::new(
+            "fake",
+            Vec::new(),
+            EmptyBehavior::Pending,
+            Arc::clone(&log),
+        ));
+        fake.set_live(Some(LiveState::Running));
+        let adapter: Arc<dyn PlatformAdapter> = fake.clone();
+        let handler: Arc<dyn InboundHandler> = Arc::new(AcceptingHandler::new(&log));
+        let state = Arc::new(RuntimeState::new(
+            7,
+            PathBuf::from("/tmp/hermes-sup-health-test"),
+        ));
+        let supervisor = Supervisor::shared(vec![adapter], handler, test_config());
+        let (stop, shutdown) = shutdown_pair();
+        let run = tokio::spawn(supervisor.run(Arc::clone(&state), shutdown));
+
+        // No event ever arrives: the boot word still marks the open adapter.
+        wait_until(
+            || {
+                state
+                    .platforms()
+                    .get("fake")
+                    .is_some_and(|word| word == "running")
+            },
+            "boot running",
+        )
+        .await;
+        assert_eq!(crate::state::platform_counts(&state.platforms()), (1, 1));
+
+        fake.set_live(Some(LiveState::Reconnecting));
+        wait_until(
+            || {
+                state
+                    .platforms()
+                    .get("fake")
+                    .is_some_and(|word| word == "reconnecting")
+            },
+            "reconnecting",
+        )
+        .await;
+        assert_eq!(crate::state::platform_counts(&state.platforms()), (1, 0));
+
+        fake.set_live(Some(LiveState::Failed));
+        wait_until(
+            || {
+                state
+                    .platforms()
+                    .get("fake")
+                    .is_some_and(|word| word == "failed")
+            },
+            "failed",
+        )
+        .await;
+        assert_eq!(crate::state::platform_counts(&state.platforms()), (1, 0));
+
+        let _ = stop.send_replace(true);
+        run.await.expect("supervisor finished");
+        assert_eq!(
+            state.platforms()["fake"],
+            "failed",
+            "Failed is sticky: shutdown must not reword it to closed"
+        );
     }
 
     #[tokio::test]
