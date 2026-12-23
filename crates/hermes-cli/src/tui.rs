@@ -15508,19 +15508,97 @@ fn curator_consolidation_stage(
         }
     };
     let scanner = hermes_security::RegexSecretScanner::new();
+    // Fence the turn's apply against concurrent cron writers (daemon
+    // `consolidation_stage` mirror): the wrapper takes the cron DB
+    // writer lock after the inner fork returns and before its
+    // protection reread, parking the guard in this shared slot
+    // through the synchronous apply inside
+    // `run_consolidation_fork`; the caller drops it on every path
+    // (apply or refusal). Dry-run takes no lock: the applier
+    // validates with zero live writes.
+    let home = ctx.profile_home.clone();
+    let known_now: Vec<String> = discovered.iter().map(|e| e.name.clone()).collect();
+    let pre_turn_protected: std::collections::HashSet<String> = if dry_run {
+        (*protected).clone()
+    } else {
+        match cron_referenced_skill_names(&home, &known_now) {
+            Ok(set) => set,
+            Err(error) => {
+                let msg = format!(
+                    "cron references unreadable at consolidation apply ({error}); consolidation refused"
+                );
+                return (
+                    vec![prune_only(&msg)],
+                    serde_json::json!({"requested": true, "error": msg.clone()}),
+                    Some(msg),
+                );
+            }
+        }
+    };
+    let consolidation_fence: Arc<std::sync::Mutex<Option<hermes_cron::WriterLockGuard>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let fence_for_wrap = consolidation_fence.clone();
+    let wrapped_runner: Arc<hermes_skills::ConsolidationForkRunner> = if dry_run {
+        runner
+    } else {
+        let inner_runner = runner;
+        let home_for_wrap = home.clone();
+        let known_for_wrap = known_now.clone();
+        let pre_turn_for_wrap = pre_turn_protected.clone();
+        Arc::new(move |req: &hermes_skills::ConsolidationForkRequest| {
+            inner_runner(req)?;
+            let guard = hermes_cron::try_acquire_writer_lock(&home_for_wrap.join("cron.db"))
+                .map_err(|error| {
+                    format!(
+                        "cron references unreadable at consolidation apply ({error}); consolidation refused"
+                    )
+                })?;
+            match cron_referenced_skill_names(&home_for_wrap, &known_for_wrap) {
+                Ok(set) => {
+                    let mut newly: Vec<&str> = set
+                        .difference(&pre_turn_for_wrap)
+                        .map(String::as_str)
+                        .collect();
+                    if newly.is_empty() {
+                        *fence_for_wrap
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner()) = Some(guard);
+                        Ok(())
+                    } else {
+                        newly.sort_unstable();
+                        drop(guard);
+                        Err(format!(
+                            "cron references changed during consolidation turn (newly protected: {}); consolidation refused",
+                            newly.join(", ")
+                        ))
+                    }
+                }
+                Err(error) => {
+                    drop(guard);
+                    Err(format!(
+                        "cron references unreadable at consolidation apply ({error}); consolidation refused"
+                    ))
+                }
+            }
+        })
+    };
     let fork = match hermes_skills::run_consolidation_fork(
         ledger,
         &discovered,
-        protected,
+        &pre_turn_protected,
         profile_skills,
         &staging,
-        &*runner,
+        &*wrapped_runner,
         now_epoch,
         dry_run,
         Some(&scanner),
     ) {
         Ok(fork) => fork,
         Err(e) => {
+            consolidation_fence
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take();
             return (
                 vec![prune_only(&e)],
                 serde_json::json!({"requested": true, "error": e}),
@@ -15528,6 +15606,10 @@ fn curator_consolidation_stage(
             );
         }
     };
+    consolidation_fence
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take();
     let outcome = fork.outcome;
     let mut lines = Vec::new();
     let mut applied_json = Vec::new();
@@ -15674,6 +15756,39 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
             }
         }
     }
+    // Fence automatic transitions against concurrent cron writers:
+    // the cron DB writer lock is taken first and the protected set
+    // is re-read under it, holding the guard through the transition
+    // call — a read alone could miss an uncommitted job. Snapshot
+    // and preflight stay outside the guard; it drops right after the
+    // apply, before the consolidation stage takes its own fence.
+    // Dry-run takes no lock (nothing mutates).
+    let _cron_writer_guard: Option<hermes_cron::WriterLockGuard> = if dry_run {
+        None
+    } else {
+        match hermes_cron::try_acquire_writer_lock(&home.join("cron.db")) {
+            Ok(guard) => Some(guard),
+            Err(e) => {
+                app.push_system(&[format!(
+                    "curator: cron references unreadable at apply ({e}); run aborted before any transition"
+                )]);
+                return;
+            }
+        }
+    };
+    let protected = if _cron_writer_guard.is_some() {
+        match cron_referenced_skill_names(home, &known_names) {
+            Ok(set) => set,
+            Err(e) => {
+                app.push_system(&[format!(
+                    "curator: cron references unreadable at apply ({e}); run aborted before any transition"
+                )]);
+                return;
+            }
+        }
+    } else {
+        protected
+    };
     let outcome = match hermes_skills::apply_automatic_transitions(
         &mut ledger,
         &discovered,
@@ -15692,6 +15807,7 @@ fn curator_run(app: &mut App, ctx: &ChatContext, rest: &str) {
             return;
         }
     };
+    drop(_cron_writer_guard);
     let counts = &outcome.counts;
     let consolidate_requested = consolidate_flag || consolidate_cfg;
     let (stage_lines, stage_json, stage_error) = curator_consolidation_stage(
@@ -16371,6 +16487,30 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                         entry.name
                     ));
                 }
+                // Fence the archive against concurrent cron writers:
+                // take the writer lock before checking references and
+                // hold it through the archive + ledger writes, so a
+                // concurrent commit cannot land a skill link between
+                // the check and the move. The guard drops on every
+                // path when this closure returns.
+                let _cron_writer_guard =
+                    match hermes_cron::try_acquire_writer_lock(&home.join("cron.db")) {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            return Err(format!(
+                                "curator: cron writer lock busy ({e}); nothing was changed."
+                            ));
+                        }
+                    };
+                let referenced =
+                    cron_referenced_skill_names(home, std::slice::from_ref(&entry.name))
+                    .map_err(|e| format!("curator: {e}. Nothing was changed."))?;
+                if referenced.contains(&entry.name) {
+                    return Err(format!(
+                        "Skill '{}' is referenced by a cron job; nothing was changed.",
+                        entry.name
+                    ));
+                }
                 let before = hermes_skills::capture_hashes(&entry.dir);
                 let dest = hermes_skills::archive_skill_dir(&entry, &skills, now_epoch_s() as i64)?;
                 let _ =
@@ -16456,20 +16596,61 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                     lines.push(format!("No skills idle for {days} day(s) to prune."));
                     return Ok(lines);
                 }
-                if dry_run || !confirm {
+                let candidate_names: Vec<String> =
+                    candidates.iter().map(|c| c.name.clone()).collect();
+                if dry_run {
+                    // Dry-run excludes currently protected candidates
+                    // without taking a writer lock (nothing mutates).
+                    let referenced = cron_referenced_skill_names(home, &candidate_names)
+                        .map_err(|e| format!("curator: {e}. Nothing was changed."))?;
+                    let mut shown = 0usize;
                     for c in &candidates {
-                        lines.push(format!(
-                            "{} would archive {}",
-                            if dry_run { "dry-run:" } else { "candidate:" },
-                            c.name
-                        ));
+                        if referenced.contains(&c.name) {
+                            lines.push(format!(
+                                "dry-run: {} is referenced by a cron job; excluded.",
+                                c.name
+                            ));
+                        } else {
+                            lines.push(format!("dry-run: would archive {}", c.name));
+                            shown += 1;
+                        }
                     }
-                    if !dry_run {
-                        lines.push("not run: pass -y to confirm. Nothing was changed.".to_owned());
+                    if shown == 0 {
+                        lines.push("dry-run: no unprotected candidates to archive.".to_owned());
                     }
                     return Ok(lines);
                 }
+                if !confirm {
+                    for c in &candidates {
+                        lines.push(format!("candidate: would archive {}", c.name));
+                    }
+                    lines.push("not run: pass -y to confirm. Nothing was changed.".to_owned());
+                    return Ok(lines);
+                }
+                // Fence confirmed prune against concurrent cron
+                // writers: take the writer lock before checking
+                // references and hold it through the archive +
+                // ledger writes. Protected candidates are skipped,
+                // never archived. The guard drops on every path.
+                let _cron_writer_guard =
+                    match hermes_cron::try_acquire_writer_lock(&home.join("cron.db")) {
+                        Ok(guard) => guard,
+                        Err(e) => {
+                            return Err(format!(
+                                "curator: cron writer lock busy ({e}); nothing was changed."
+                            ));
+                        }
+                    };
+                let referenced = cron_referenced_skill_names(home, &candidate_names)
+                    .map_err(|e| format!("curator: {e}. Nothing was changed."))?;
                 for entry in &candidates {
+                    if referenced.contains(&entry.name) {
+                        lines.push(format!(
+                            "Skipped {}: referenced by a cron job; left in place.",
+                            entry.name
+                        ));
+                        continue;
+                    }
                     let before = hermes_skills::capture_hashes(&entry.dir);
                     let dest =
                         hermes_skills::archive_skill_dir(entry, &skills, now_epoch_s() as i64)?;
@@ -16488,6 +16669,7 @@ fn curator_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                     )?;
                     lines.push(format!("Archived {}.", entry.name));
                 }
+                drop(_cron_writer_guard);
                 Ok(lines)
             })();
             match outcome {
@@ -32186,6 +32368,107 @@ mod tests {
         );
         assert!(skills2.join("src-a").exists(), "nothing transitioned");
         assert!(!skills2.join(".curator_state").exists(), "no state written");
+    }
+
+    #[test]
+    fn curator_archive_and_prune_preserve_cron_skill() {
+        // A stale skill with an explicit cron `skills` link is
+        // protected: manual archive refuses exactly, confirmed
+        // prune skips it, and a held store writer makes both
+        // commands refuse without touching the skill dir.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let skills = home.join("skills");
+        std::fs::create_dir_all(skills.join("old-skill")).expect("skill dir");
+        std::fs::write(skills.join("old-skill").join("SKILL.md"), "# old").expect("skill");
+        std::fs::write(
+            skills.join(".usage.json"),
+            "{\"old-skill\":{\"created_by\":\"agent\",\"use_count\":2,\"last_used_at\":\"2020-01-01T00:00:00Z\",\"state\":\"active\",\"created_at\":\"2019-01-01T00:00:00Z\"}}",
+        )
+        .expect("ledger");
+        let cron_db = home.join("cron.db");
+        {
+            let store = hermes_cron::CronStore::open(&cron_db).expect("cron store");
+            let mut job = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(30).expect("interval"),
+                "curator fence probe",
+            );
+            job.skills = vec!["old-skill".to_owned()];
+            let now = jiff::Timestamp::new(1_700_000_000, 0)
+                .expect("timestamp")
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC);
+            store.create_job(&job, &now).expect("seed job");
+        }
+        let mut ctx = test_ctx(home);
+        ctx.skills_roots = vec![skills.clone()];
+        let mut app = App::new("default");
+        // Manual archive refuses with the exact cron-guard line.
+        run_cmd(&mut app, &ctx, "/curator archive old-skill");
+        assert!(
+            joined(&app)
+                .contains("Skill 'old-skill' is referenced by a cron job; nothing was changed."),
+            "{}",
+            joined(&app)
+        );
+        assert!(
+            skills.join("old-skill").exists(),
+            "archive refused: dir untouched"
+        );
+        // Confirmed prune skips the protected skill, leaving it active.
+        run_cmd(&mut app, &ctx, "/curator prune --days 1 -y");
+        assert!(
+            !joined(&app).contains("Archived old-skill."),
+            "{}",
+            joined(&app)
+        );
+        assert!(
+            skills.join("old-skill").exists(),
+            "prune skipped: dir untouched"
+        );
+        let ledger_text = std::fs::read_to_string(skills.join(".usage.json")).expect("ledger");
+        assert!(
+            ledger_text.contains("\"state\":\"active\""),
+            "{ledger_text}"
+        );
+        // Dry-run excludes the protected candidate without taking a lock.
+        run_cmd(&mut app, &ctx, "/curator prune --days 1 --dry-run");
+        assert!(
+            !joined(&app).contains("would archive old-skill"),
+            "{}",
+            joined(&app)
+        );
+        // With the store writer held, both commands refuse on the
+        // busy lock instead of acting on a pre-commit snapshot.
+        let _held = hermes_cron::try_acquire_writer_lock(&cron_db).expect("hold writer lock");
+        run_cmd(&mut app, &ctx, "/curator archive old-skill");
+        let text = joined(&app);
+        assert!(text.contains("writer lock"), "{text}");
+        assert!(text.contains("nothing was changed"), "{text}");
+        assert!(!text.contains("Archived old-skill."), "{text}");
+        assert!(
+            skills.join("old-skill").exists(),
+            "busy archive: dir untouched"
+        );
+        run_cmd(&mut app, &ctx, "/curator prune --days 1 -y");
+        let text = joined(&app);
+        assert!(text.contains("writer lock"), "{text}");
+        assert!(text.contains("nothing was changed"), "{text}");
+        assert!(!text.contains("Archived old-skill."), "{text}");
+        assert!(
+            skills.join("old-skill").exists(),
+            "busy prune: dir untouched"
+        );
+        let ledger_text = std::fs::read_to_string(skills.join(".usage.json")).expect("ledger");
+        assert!(
+            ledger_text.contains("\"state\":\"active\""),
+            "{ledger_text}"
+        );
+        // Dry-run still succeeds under a held writer: it never takes the lock.
+        let mut dry_app = App::new("default");
+        run_cmd(&mut dry_app, &ctx, "/curator prune --days 1 --dry-run");
+        let text = joined(&dry_app);
+        assert!(!text.contains("would archive old-skill"), "{text}");
+        assert!(!text.contains("writer lock"), "{text}");
     }
 
     /// Fake fork runner staging one umbrella (`src-a` -> `umbrella`)
