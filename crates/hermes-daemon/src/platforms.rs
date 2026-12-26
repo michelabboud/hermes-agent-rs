@@ -1148,4 +1148,99 @@ mod tests {
         assert_eq!(bot.calls(), ["start", "shutdown"]);
         assert_eq!(state.platforms()["telegram"], "closed");
     }
+
+    #[test]
+    fn gateway_other_platform_catalog() {
+        const OTHER_IDS: &[&str] = &[
+            "a2a",
+            "bluebubbles",
+            "buzz",
+            "email",
+            "google_chat",
+            "irc",
+            "line",
+            "mattermost",
+            "ntfy",
+            "photon",
+            "raft",
+            "signal",
+            "simplex",
+            "sms",
+            "teams",
+            "whatsapp",
+            "whatsapp_cloud",
+        ];
+        const PRIMARY_IDS: &[&str] = &["discord", "matrix", "slack", "telegram"];
+
+        // Every Plan 03 id (17) and primary id (4) appears exactly once.
+        assert_eq!(OTHER_IDS.len(), 17);
+        assert_eq!(PRIMARY_IDS.len(), 4);
+        assert_eq!(FACTORIES.len(), OTHER_IDS.len() + PRIMARY_IDS.len());
+        let mut expected: Vec<&str> = OTHER_IDS.iter().chain(PRIMARY_IDS).copied().collect();
+        expected.sort_unstable();
+        let mut actual: Vec<&str> = FACTORIES.iter().map(|(id, _)| *id).collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        for id in OTHER_IDS.iter().chain(PRIMARY_IDS) {
+            assert_eq!(FACTORIES.iter().filter(|(key, _)| key == id).count(), 1);
+            assert!(registered(id), "{id} must be registered");
+        }
+
+        // Disabled known factory is omitted from the collected catalog.
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "platforms:\n  telegram:\n    enabled: false\n  sms:\n    enabled: false\n",
+        )
+        .expect("config.yaml");
+        let disabled = collect(
+            vec![profile("default", home.path())],
+            &process_env(),
+            FACTORIES,
+        )
+        .expect("collect with disabled factories");
+        assert!(!disabled[0].bindings.contains_key("telegram"));
+        assert!(!disabled[0].bindings.contains_key("sms"));
+
+        // Primary adapters still construct bindings (and webhook routes or workers)
+        // when configured; duplicate accounts across profiles fail validation.
+        let primary_a = tempfile::tempdir().expect("primary a");
+        let primary_b = tempfile::tempdir().expect("primary b");
+        std::fs::write(
+            primary_a.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=777:primary-a\n",
+        )
+        .expect("env a");
+        let primary_catalogs = collect(
+            vec![profile("default", primary_a.path())],
+            &ProcessEnvSnapshot::default(),
+            FACTORIES,
+        )
+        .expect("primary collect");
+        let tg = primary_catalogs[0]
+            .bindings
+            .get("telegram")
+            .expect("telegram binding present");
+        assert!(
+            tg.webhook.is_some() || primary_catalogs[0].registry.contains("telegram"),
+            "telegram must be registered with webhook or worker"
+        );
+
+        std::fs::write(
+            primary_b.path().join(".env"),
+            "TELEGRAM_BOT_TOKEN=777:primary-b\n",
+        )
+        .expect("env b");
+        let dup_err = collect(
+            vec![
+                profile("default", primary_a.path()),
+                profile("ops", primary_b.path()),
+            ],
+            &ProcessEnvSnapshot::default(),
+            FACTORIES,
+        )
+        .err()
+        .expect("duplicate account across profiles must fail");
+        assert_eq!(dup_err, ERR_DUPLICATE_ACCOUNT);
+    }
 }

@@ -38,12 +38,11 @@
 //! A home whose place is refused (it would open the Python database) is
 //! served for the dashboard alone: no bot, no scheduled job, no store.
 //!
-//! The Wave 11.3 adapters (WhatsApp, WhatsApp Cloud, Google Chat) are not
-//! platform factories yet. [`register_wave113_platforms`] builds them for
-//! the default profile and [`adopt_legacy`] puts them beside its other
-//! bots. The OpenAI-compatible api_server surface is mounted on the gateway
-//! listener behind the upstream config gate (see [`api_server_router`]).
-//! Both are absent-by-name in the boot log when unconfigured.
+//! Every messaging platform is a factory in [`crate::platforms::FACTORIES`];
+//! there is no second registration path. The OpenAI-compatible api_server
+//! surface is mounted on the gateway listener behind the upstream config
+//! gate (see [`api_server_router`]) and is absent-by-name in the boot log
+//! when unconfigured.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::IntoFuture;
@@ -55,20 +54,18 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hermes_cron::{CronDelivery, CronDeliveryRegistry, WEBHOOK_PLATFORM};
 use hermes_gateway::AdapterRegistry;
-use hermes_gateway::admission::{PlatformAdmission, parse_allowlist};
 use hermes_home::HomeResolver;
 use hermes_store::messaging::Mailbox;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::chat_access::{DmRule, ReplyMode};
 use crate::commands::OperatorAction;
 use crate::commands::operator::host_refusal;
 use crate::cron_ticker::{ProfileInfo, enumerate_profiles};
 use crate::delivery::Outbox;
 use crate::messaging::ChatHandler;
 use crate::messaging::approvals::Requests;
-use crate::platforms::{Binding, Catalog, Factory, PLATFORM_DEGRADED, Seat, close_all, start_all};
+use crate::platforms::{Catalog, Factory, PLATFORM_DEGRADED, Seat, close_all, start_all};
 use crate::supervisor::{Supervised, watchdog_tick};
 use crate::{
     BindConfig, DaemonError, DrainReport, PidLock, RuntimeState, ShutdownReceiver, ShutdownSender,
@@ -448,609 +445,6 @@ fn api_server_router(
     Some(hermes_gateway::api_server::build_router(state))
 }
 
-// ---- Wave 11.3: platform boot registration ----------------------------
-
-/// Supervisor poll shim for push-inbox adapters: the Wave 11.3
-/// adapters queue inbound messages in an inbox whose `pop` returns
-/// `None` whenever empty, which the supervisor reads as "closed".
-/// This shim waits (bounded by the supervisor's poll timeout) until
-/// a message is queued or the shim is shut down, so a registered
-/// webhook adapter stays honestly `running` instead of flipping to
-/// `closed` on the first tick. All rich verbs delegate unchanged.
-struct InboxPollAdapter {
-    inner: Box<dyn hermes_gateway::PlatformAdapter>,
-    closed: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait]
-impl hermes_gateway::PlatformAdapter for InboxPollAdapter {
-    fn platform(&self) -> &str {
-        self.inner.platform()
-    }
-    async fn send(
-        &self,
-        msg: &hermes_gateway::OutboundMessage,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        self.inner.send(msg).await
-    }
-    async fn next_inbound(&self) -> Option<hermes_gateway::InboundMessage> {
-        loop {
-            if let Some(msg) = self.inner.next_inbound().await {
-                return Some(msg);
-            }
-            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-    }
-    async fn shutdown(&self) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.inner.shutdown().await;
-    }
-    fn capabilities(&self) -> hermes_gateway::AdapterCapabilities {
-        self.inner.capabilities()
-    }
-    async fn send_media(
-        &self,
-        msg: &hermes_gateway::MediaMessage,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        self.inner.send_media(msg).await
-    }
-    async fn send_voice(
-        &self,
-        msg: &hermes_gateway::MediaMessage,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        self.inner.send_voice(msg).await
-    }
-    async fn edit_message(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-        content: &str,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        self.inner.edit_message(chat_id, message_id, content).await
-    }
-    async fn delete_message(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-    ) -> Result<(), hermes_gateway::AdapterError> {
-        self.inner.delete_message(chat_id, message_id).await
-    }
-    async fn send_typing(&self, chat_id: &str) -> Result<(), hermes_gateway::AdapterError> {
-        self.inner.send_typing(chat_id).await
-    }
-    async fn add_reaction(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-        emoji: &str,
-    ) -> Result<(), hermes_gateway::AdapterError> {
-        self.inner.add_reaction(chat_id, message_id, emoji).await
-    }
-    async fn remove_reaction(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-        emoji: &str,
-    ) -> Result<(), hermes_gateway::AdapterError> {
-        self.inner.remove_reaction(chat_id, message_id, emoji).await
-    }
-    async fn get_chat_info(
-        &self,
-        chat_id: &str,
-    ) -> Result<hermes_gateway::ChatInfo, hermes_gateway::AdapterError> {
-        self.inner.get_chat_info(chat_id).await
-    }
-}
-
-/// WhatsApp bridge shim: drains the operator-run Baileys bridge via
-/// `poll_once` (the adapter's real inbound path) before checking the
-/// inbox, so inbound bridge messages reach the supervisor without a
-/// webhook receiver. Poll failures log once per distinct error.
-struct WhatsAppBridgeAdapter {
-    inner: hermes_platforms::whatsapp::WhatsAppAdapter,
-    closed: std::sync::atomic::AtomicBool,
-    last_poll_error: std::sync::Mutex<Option<String>>,
-}
-
-#[async_trait]
-impl hermes_gateway::PlatformAdapter for WhatsAppBridgeAdapter {
-    fn platform(&self) -> &str {
-        hermes_platforms::whatsapp::PLATFORM
-    }
-    async fn send(
-        &self,
-        msg: &hermes_gateway::OutboundMessage,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::send(&self.inner, msg).await
-    }
-    async fn next_inbound(&self) -> Option<hermes_gateway::InboundMessage> {
-        loop {
-            match self.inner.poll_once().await {
-                Ok(_) => {}
-                Err(e) => {
-                    let text = e.to_string();
-                    let mut last = self
-                        .last_poll_error
-                        .lock()
-                        .expect("whatsapp poll error lock");
-                    if last.as_deref() != Some(text.as_str()) {
-                        eprintln!("hermes-agent gateway: whatsapp bridge poll error: {text}");
-                        *last = Some(text);
-                    }
-                }
-            }
-            if let Some(msg) = self.inner.next_inbound().await {
-                return Some(msg);
-            }
-            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-    }
-    async fn shutdown(&self) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        hermes_gateway::PlatformAdapter::shutdown(&self.inner).await;
-    }
-    fn capabilities(&self) -> hermes_gateway::AdapterCapabilities {
-        hermes_gateway::PlatformAdapter::capabilities(&self.inner)
-    }
-    async fn send_media(
-        &self,
-        msg: &hermes_gateway::MediaMessage,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::send_media(&self.inner, msg).await
-    }
-    async fn send_voice(
-        &self,
-        msg: &hermes_gateway::MediaMessage,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::send_voice(&self.inner, msg).await
-    }
-    async fn edit_message(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-        content: &str,
-    ) -> Result<hermes_gateway::ReceiptId, hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::edit_message(&self.inner, chat_id, message_id, content)
-            .await
-    }
-    async fn delete_message(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-    ) -> Result<(), hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::delete_message(&self.inner, chat_id, message_id).await
-    }
-    async fn send_typing(&self, chat_id: &str) -> Result<(), hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::send_typing(&self.inner, chat_id).await
-    }
-    async fn add_reaction(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-        emoji: &str,
-    ) -> Result<(), hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::add_reaction(&self.inner, chat_id, message_id, emoji).await
-    }
-    async fn remove_reaction(
-        &self,
-        chat_id: &str,
-        message_id: &str,
-        emoji: &str,
-    ) -> Result<(), hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::remove_reaction(&self.inner, chat_id, message_id, emoji)
-            .await
-    }
-    async fn get_chat_info(
-        &self,
-        chat_id: &str,
-    ) -> Result<hermes_gateway::ChatInfo, hermes_gateway::AdapterError> {
-        hermes_gateway::PlatformAdapter::get_chat_info(&self.inner, chat_id).await
-    }
-}
-
-/// One production transport for platform boot, or `None` (named in
-/// the caller's absent line) when the HTTP client cannot build.
-fn platform_transport(
-    platform: &str,
-) -> Option<Arc<dyn hermes_platforms::transport::HttpTransport>> {
-    match hermes_platforms::transport::ReqwestTransport::new() {
-        Ok(t) => Some(Arc::new(t)),
-        Err(e) => {
-            eprintln!(
-                "hermes-agent gateway: {platform} platform absent: cannot build HTTP \
-                 transport: {e}"
-            );
-            None
-        }
-    }
-}
-
-fn secret_or_cfg(
-    doc: &serde_json::Value,
-    cfg_path: &[&str],
-    secrets: &hermes_agent::turn_factory::ProfileSecrets,
-    env_key: &str,
-) -> Option<String> {
-    cfg_str(doc, cfg_path).or_else(|| {
-        secrets
-            .get(env_key)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    })
-}
-
-fn platform_enabled(doc: &serde_json::Value, platform: &str) -> bool {
-    cfg_bool(doc, &["platforms", platform, "enabled"]) != Some(false)
-}
-
-/// Whether `platform` is built by a factory in `factories`. A factory
-/// registration suppresses the legacy branch below outright: one
-/// provider never runs through both boot paths.
-fn factory_registered(factories: &[(&str, Factory)], platform: &str) -> bool {
-    factories.iter().any(|(key, _)| *key == platform)
-}
-
-fn named_refusal_for(platform: &str) -> Option<&'static str> {
-    hermes_platforms::pending_platform_registrations()
-        .into_iter()
-        .find(|r| r.platform == platform)
-        .and_then(|r| r.named_refusal)
-}
-
-/// Construct the Wave 11.3 platform adapters whose configuration is
-/// present in the default profile's `config.yaml`
-/// (`platforms.<id>.*`, upstream YAML shape) or profile secrets
-/// (upstream env names), for [`adopt_legacy`]. Missing config =
-/// platform absent, named on exactly one boot line per platform —
-/// never an error, never silent. Named ingestion limits stay on the
-/// registered lines: WhatsApp Cloud and Google Chat inbound arrive
-/// by webhook/HTTP callback, which this daemon does not mount in
-/// this wave (their inboxes stay empty until a receiver pushes);
-/// WhatsApp inbound is real via bridge polling
-/// ([`WhatsAppBridgeAdapter`]).
-///
-/// `factories` is passed explicitly so legacy tests can pass an
-/// empty slice: a platform listed there is built by its factory for
-/// every profile (the default included) and its legacy branch here
-/// is suppressed, so one provider never runs through both paths.
-/// Until a platform is listed, its branch stays available for the
-/// default profile exactly as before.
-fn register_wave113_platforms(
-    home: &std::path::Path,
-    python_root: Option<&std::path::Path>,
-    env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
-    factories: &[(&str, Factory)],
-) -> Vec<Box<dyn hermes_gateway::PlatformAdapter>> {
-    use hermes_platforms::{google_chat, whatsapp, whatsapp_cloud};
-    let doc = read_profile_doc(home);
-    let secrets = hermes_agent::turn_factory::ProfileSecrets::load(env, home, python_root);
-    let mut adapters: Vec<Box<dyn hermes_gateway::PlatformAdapter>> = Vec::new();
-
-    // whatsapp_cloud (Meta Graph API; webhook inbound not mounted here).
-    if factory_registered(factories, whatsapp_cloud::PLATFORM) {
-        eprintln!(
-            "hermes-agent gateway: whatsapp_cloud platform provided by factory \
-             registry; legacy registration suppressed"
-        );
-    } else if !platform_enabled(&doc, whatsapp_cloud::PLATFORM) {
-        eprintln!(
-            "hermes-agent gateway: whatsapp_cloud platform absent: \
-             platforms.whatsapp_cloud.enabled is false in config.yaml"
-        );
-    } else {
-        let cfg = whatsapp_cloud::WhatsAppCloudConfig {
-            phone_number_id: secret_or_cfg(
-                &doc,
-                &["platforms", "whatsapp_cloud", "extra", "phone_number_id"],
-                &secrets,
-                "WHATSAPP_CLOUD_PHONE_NUMBER_ID",
-            ),
-            access_token: secret_or_cfg(
-                &doc,
-                &["platforms", "whatsapp_cloud", "extra", "access_token"],
-                &secrets,
-                "WHATSAPP_CLOUD_ACCESS_TOKEN",
-            ),
-            app_id: secret_or_cfg(
-                &doc,
-                &["platforms", "whatsapp_cloud", "extra", "app_id"],
-                &secrets,
-                "WHATSAPP_CLOUD_APP_ID",
-            ),
-            app_secret: secret_or_cfg(
-                &doc,
-                &["platforms", "whatsapp_cloud", "extra", "app_secret"],
-                &secrets,
-                "WHATSAPP_CLOUD_APP_SECRET",
-            ),
-            waba_id: secret_or_cfg(
-                &doc,
-                &["platforms", "whatsapp_cloud", "extra", "waba_id"],
-                &secrets,
-                "WHATSAPP_CLOUD_WABA_ID",
-            ),
-            verify_token: secret_or_cfg(
-                &doc,
-                &["platforms", "whatsapp_cloud", "extra", "verify_token"],
-                &secrets,
-                "WHATSAPP_CLOUD_VERIFY_TOKEN",
-            ),
-            api_base: cfg_str(&doc, &["platforms", "whatsapp_cloud", "extra", "api_base"]),
-            api_version: cfg_str(
-                &doc,
-                &["platforms", "whatsapp_cloud", "extra", "api_version"],
-            ),
-        };
-        if cfg.phone_number_id.is_some() && cfg.access_token.is_some() {
-            if let Some(transport) = platform_transport(whatsapp_cloud::PLATFORM) {
-                adapters.push(Box::new(InboxPollAdapter {
-                    inner: Box::new(whatsapp_cloud::WhatsAppCloudAdapter::new(transport, cfg)),
-                    closed: std::sync::atomic::AtomicBool::new(false),
-                }));
-                eprintln!(
-                    "hermes-agent gateway: whatsapp_cloud platform registered (Meta Graph \
-                     API sender); named limit: inbound Meta webhooks are not mounted on \
-                     this listener in this wave, so inbound messages are not received \
-                     here{}",
-                    named_refusal_for(whatsapp_cloud::PLATFORM)
-                        .map(|r| format!("; also: {r}"))
-                        .unwrap_or_default()
-                );
-            }
-        } else {
-            eprintln!(
-                "hermes-agent gateway: whatsapp_cloud platform absent: configure \
-                 phone_number_id + access_token (platforms.whatsapp_cloud.extra.* in \
-                 config.yaml or WHATSAPP_CLOUD_PHONE_NUMBER_ID / \
-                 WHATSAPP_CLOUD_ACCESS_TOKEN in the profile .env)"
-            );
-        }
-    }
-
-    // google_chat (HTTP-callback inbound not mounted here; Pub/Sub
-    // pull is the adapter's named refusal).
-    if factory_registered(factories, google_chat::PLATFORM) {
-        eprintln!(
-            "hermes-agent gateway: google_chat platform provided by factory \
-             registry; legacy registration suppressed"
-        );
-    } else if !platform_enabled(&doc, google_chat::PLATFORM) {
-        eprintln!(
-            "hermes-agent gateway: google_chat platform absent: \
-             platforms.google_chat.enabled is false in config.yaml"
-        );
-    } else {
-        let cfg = google_chat::GoogleChatConfig {
-            api_base: cfg_str(&doc, &["platforms", "google_chat", "extra", "api_base"]),
-            access_token: secret_or_cfg(
-                &doc,
-                &["platforms", "google_chat", "extra", "access_token"],
-                &secrets,
-                "GOOGLE_CHAT_ACCESS_TOKEN",
-            ),
-            project_id: secret_or_cfg(
-                &doc,
-                &["platforms", "google_chat", "extra", "project_id"],
-                &secrets,
-                "GOOGLE_CHAT_PROJECT_ID",
-            ),
-            subscription_name: secret_or_cfg(
-                &doc,
-                &["platforms", "google_chat", "extra", "subscription_name"],
-                &secrets,
-                "GOOGLE_CHAT_SUBSCRIPTION_NAME",
-            ),
-            http_events_url: secret_or_cfg(
-                &doc,
-                &["platforms", "google_chat", "extra", "http_events_url"],
-                &secrets,
-                "GOOGLE_CHAT_HTTP_EVENTS_URL",
-            ),
-            http_events_audience: secret_or_cfg(
-                &doc,
-                &["platforms", "google_chat", "extra", "http_events_audience"],
-                &secrets,
-                "GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE",
-            ),
-            http_events_service_account_email: secret_or_cfg(
-                &doc,
-                &[
-                    "platforms",
-                    "google_chat",
-                    "extra",
-                    "http_events_service_account_email",
-                ],
-                &secrets,
-                "GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL",
-            ),
-        };
-        match cfg.validate_config() {
-            Ok(_) if cfg.access_token.is_some() => {
-                if let Some(transport) = platform_transport(google_chat::PLATFORM) {
-                    adapters.push(Box::new(InboxPollAdapter {
-                        inner: Box::new(google_chat::GoogleChatAdapter::new(transport, cfg)),
-                        closed: std::sync::atomic::AtomicBool::new(false),
-                    }));
-                    eprintln!(
-                        "hermes-agent gateway: google_chat platform registered (Chat API \
-                         sender); named limit: HTTP/Pub/Sub inbound callbacks are not \
-                         mounted on this listener in this wave, so inbound messages are \
-                         not received here{}",
-                        named_refusal_for(google_chat::PLATFORM)
-                            .map(|r| format!("; also: {r}"))
-                            .unwrap_or_default()
-                    );
-                }
-            }
-            Ok(_) => {
-                eprintln!(
-                    "hermes-agent gateway: google_chat platform absent: no access token \
-                     configured (platforms.google_chat.extra.access_token or \
-                     GOOGLE_CHAT_ACCESS_TOKEN in the profile .env)"
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "hermes-agent gateway: google_chat platform absent: {e} (configure \
-                     GOOGLE_CHAT_PROJECT_ID plus a subscription or HTTP events URL in the \
-                     profile .env)"
-                );
-            }
-        }
-    }
-
-    // whatsapp (Baileys bridge; inbound real via bridge polling).
-    if factory_registered(factories, whatsapp::PLATFORM) {
-        eprintln!(
-            "hermes-agent gateway: whatsapp platform provided by factory \
-             registry; legacy registration suppressed"
-        );
-    } else if !platform_enabled(&doc, whatsapp::PLATFORM) {
-        eprintln!(
-            "hermes-agent gateway: whatsapp platform absent: \
-             platforms.whatsapp.enabled is false in config.yaml"
-        );
-    } else if let Some(transport) = platform_transport(whatsapp::PLATFORM) {
-        let secret = |key: &str| secrets.get(key).map(str::to_owned);
-        match whatsapp::WhatsAppConfig::from_profile(home, &doc, &secret, transport) {
-            Ok(adapter) => {
-                adapters.push(Box::new(WhatsAppBridgeAdapter {
-                    inner: adapter,
-                    closed: std::sync::atomic::AtomicBool::new(false),
-                    last_poll_error: std::sync::Mutex::new(None),
-                }));
-                eprintln!(
-                    "hermes-agent gateway: whatsapp platform registered (Baileys bridge \
-                     polling every 500ms for inbound){}",
-                    named_refusal_for(whatsapp::PLATFORM)
-                        .map(|r| format!("; named refusal: {r}"))
-                        .unwrap_or_default()
-                );
-            }
-            Err(e) => {
-                eprintln!("hermes-agent gateway: whatsapp platform absent: {e}");
-            }
-        }
-    }
-
-    adapters
-}
-
-/// Account id of a Wave 11.3 adapter in the mailbox. These adapters do not
-/// say which account they serve, and the default profile has one of each.
-const LEGACY_ACCOUNT: &str = "legacy";
-
-/// Who the operator admitted on the Wave 11.3 platform `platform`, by name:
-/// `platforms.<id>.extra.allow_from` (a list or text), otherwise
-/// `<ID>_ALLOW_FROM` or `<ID>_ALLOWED_USERS`, and `<ID>_ALLOW_ALL_USERS`.
-/// `None` without any of these: a grant for every platform, such as
-/// `GATEWAY_ALLOW_ALL_USERS`, opens none of these adapters, which answered
-/// nobody before.
-fn legacy_admission(
-    platform: &str,
-    config: &serde_json::Value,
-    secrets: &hermes_agent::turn_factory::ProfileSecrets,
-) -> Option<PlatformAdmission> {
-    let extra = config
-        .get("platforms")
-        .and_then(|platforms| platforms.get(platform))
-        .and_then(|section| section.get("extra"));
-    let authored = extra.and_then(|extra| extra.get("allow_from").or(extra.get("allowFrom")));
-    let secret = |suffix: &str| {
-        let value = secrets.get(&format!("{}_{suffix}", platform.to_uppercase()));
-        value.map(str::trim).filter(|value| !value.is_empty())
-    };
-    let listed = match authored {
-        // An empty list in the settings admits nobody, as upstream.
-        Some(serde_json::Value::Array(ids)) => ids
-            .iter()
-            .filter_map(|id| match id {
-                serde_json::Value::String(id) => Some(id.trim().to_owned()),
-                serde_json::Value::Number(id) => Some(id.to_string()),
-                _ => None,
-            })
-            .filter(|id| !id.is_empty())
-            .collect(),
-        Some(serde_json::Value::String(ids)) => parse_allowlist(ids),
-        Some(serde_json::Value::Number(id)) => [id.to_string()].into(),
-        Some(_) => Default::default(),
-        None => secret("ALLOW_FROM")
-            .or_else(|| secret("ALLOWED_USERS"))
-            .map(parse_allowlist)
-            .unwrap_or_default(),
-    };
-    let mut admission = PlatformAdmission::allow_users(listed);
-    if platform == hermes_platforms::whatsapp::PLATFORM {
-        // Settings name a phone number, the bridge its address.
-        let addresses = admission.allowed_users.iter();
-        let addresses: Vec<String> = addresses
-            .map(|id| hermes_platforms::whatsapp::to_whatsapp_jid(id))
-            .collect();
-        admission.allowed_users.extend(addresses);
-    }
-    admission.allow_all_users = secret("ALLOW_ALL_USERS")
-        .is_some_and(|on| matches!(on.to_lowercase().as_str(), "1" | "true" | "yes" | "on"));
-    (admission.allow_all_users || !admission.allowed_users.is_empty()).then_some(admission)
-}
-
-/// Put the Wave 11.3 `adapters` of the default profile beside the bots of
-/// its `catalog`, in one registry.
-///
-/// Each of them is started, polled and can send. It becomes a binding, and
-/// so can talk to the agent, only with a grant of its own
-/// ([`legacy_admission`]); without one its messages are dropped. Nobody else
-/// is ever offered a pairing code.
-fn adopt_legacy(
-    catalog: &mut Catalog,
-    adapters: Vec<Box<dyn hermes_gateway::PlatformAdapter>>,
-    env: &hermes_agent::turn_factory::ProcessEnvSnapshot,
-) -> Result<(), &'static str> {
-    if adapters.is_empty() {
-        return Ok(());
-    }
-    let config = read_profile_doc_checked(&catalog.profile.home)?;
-    let secrets = crate::platforms::isolated_secrets(&catalog.profile, env);
-    let mut registry = registry_of(catalog.bindings.values().map(|binding| &binding.adapter))?;
-    for adapter in adapters {
-        let adapter: Arc<dyn hermes_gateway::PlatformAdapter> = Arc::from(adapter);
-        let platform = adapter.platform().to_owned();
-        registry
-            .register_shared(Arc::clone(&adapter))
-            .map_err(|_| crate::platforms::ERR_REGISTRY)?;
-        let Some(admission) = legacy_admission(&platform, &config, &secrets) else {
-            eprintln!(
-                "hermes-agent gateway: {platform}: messages are ignored until senders are \
-                 admitted by name ({}_ALLOWED_USERS in the profile .env)",
-                platform.to_uppercase()
-            );
-            continue;
-        };
-        let binding = Binding {
-            adapter,
-            account: LEGACY_ACCOUNT.to_owned(),
-            webhook: None,
-            admission,
-            home: None,
-            require_mention: false,
-            group_users: Default::default(),
-            dm: DmRule::Ignore,
-            reply: ReplyMode::Off,
-        };
-        catalog.bindings.insert(platform, binding);
-    }
-    catalog.registry = Arc::new(registry);
-    Ok(())
-}
-
 fn registry_of<'a>(
     adapters: impl Iterator<Item = &'a Arc<dyn hermes_gateway::PlatformAdapter>>,
 ) -> Result<AdapterRegistry, &'static str> {
@@ -1251,13 +645,6 @@ fn prepare_chats(
     }
     let collected =
         crate::platforms::collect(profiles.clone(), env, factories).and_then(|mut catalogs| {
-            let default = catalogs
-                .iter_mut()
-                .find(|catalog| catalog.profile.name == hermes_home::DEFAULT_PROFILE);
-            if let Some(catalog) = default {
-                let legacy = register_wave113_platforms(home, python_root, env, factories);
-                adopt_legacy(catalog, legacy, env)?;
-            }
             let webhooks = crate::http::webhook_router(binding_webhooks(&mut catalogs), closing)?;
             Ok((catalogs, webhooks))
         });
@@ -2248,6 +1635,74 @@ pub async fn serve_daemon_with(
     served
 }
 
+/// Running daemon handle returned by [`start_live_daemon`] for integration
+/// tests that drive the real production boot path (`serve_listening`,
+/// `FACTORIES`, `Supervisor`, `ChatHandler`, `Outbox`) without mutating
+/// the process environment.
+pub struct LiveDaemon {
+    pub state: Arc<RuntimeState>,
+    pub gateway: std::net::SocketAddr,
+    pub dashboard: std::net::SocketAddr,
+    shutdown: ShutdownSender,
+    task: tokio::task::JoinHandle<Result<crate::DrainReport, DaemonError>>,
+}
+
+impl LiveDaemon {
+    /// Request graceful shutdown and wait for the daemon task to drain.
+    pub async fn stop(self) -> Result<crate::DrainReport, DaemonError> {
+        let _ = self.shutdown.send(true);
+        self.task
+            .await
+            .map_err(|join| ended("live daemon".to_owned(), join))?
+    }
+}
+
+/// Boot the real daemon against `home` on ephemeral loopback listeners
+/// with an isolated `env` snapshot and the production [`crate::platforms::FACTORIES`]
+/// table. Waits until listeners are bound and routes are live.
+pub async fn start_live_daemon(
+    home: std::path::PathBuf,
+    env: Arc<hermes_agent::turn_factory::ProcessEnvSnapshot>,
+) -> Result<LiveDaemon, DaemonError> {
+    let ephemeral: std::net::SocketAddr = "127.0.0.1:0".parse().expect("literal loopback addr");
+    let binds = BindConfig::with_addrs(ephemeral, ephemeral);
+    let (shutdown, _) = crate::shutdown_pair();
+    let (_signal, signalled) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let host = Host {
+        env,
+        factories: crate::platforms::FACTORIES,
+        shutdown: shutdown.clone(),
+        signalled,
+        executable: std::env::current_exe(),
+        tui_warning: None,
+        ready: Box::new(move |ready| {
+            let _ = ready_tx.send(ready);
+        }),
+    };
+    let mut task = tokio::spawn(serve_home(home, binds, host));
+    let ready = tokio::select! {
+        res = ready_rx => res.map_err(|_| DaemonError::Serve {
+            listener: "daemon".to_owned(),
+            source: std::io::Error::other("daemon exited before becoming ready"),
+        })?,
+        joined = &mut task => {
+            let _ = joined.map_err(|join| ended("live daemon".to_owned(), join))??;
+            return Err(DaemonError::Serve {
+                listener: "daemon".to_owned(),
+                source: std::io::Error::other("daemon exited before becoming ready"),
+            });
+        }
+    };
+    Ok(LiveDaemon {
+        state: ready.state,
+        gateway: ready.gateway,
+        dashboard: ready.dashboard,
+        shutdown,
+        task,
+    })
+}
+
 /// SIGINT or SIGTERM flips `signal`, then the shared shutdown flag.
 async fn watch_signals(shutdown: watch::Sender<bool>, signal: watch::Sender<bool>) {
     #[cfg(unix)]
@@ -2481,6 +1936,12 @@ async fn serve_listening(
     // provisioned-token, and OAuth auth all activate; the OAuth
     // round trip and renewal ride the D7 exchange.
     let dashboard_auth = crate::dashboard_auth::load_dashboard_auth(&home)?;
+    // Desktop operator credentials resolve in the same place: a present
+    // but malformed `HERMES_DESKTOP_OPERATOR_TOKEN` or
+    // `HERMES_DESKTOP_BRIDGE_KEY` refuses startup instead of silently
+    // leaving screen-control attach unconfigured.
+    let desktop_credentials =
+        crate::state::DesktopCredentials::from_env().map_err(DaemonError::DashboardAuthConfig)?;
 
     // Ownership: refuse a second instance before binding. The
     // PID record itself publishes only once the routes are served
@@ -2500,7 +1961,9 @@ async fn serve_listening(
         eprintln!("{warning}");
     }
     let state = Arc::new(
-        RuntimeState::new(std::process::id(), home.clone()).with_dashboard_auth(dashboard_auth),
+        RuntimeState::new(std::process::id(), home.clone())
+            .with_dashboard_auth(dashboard_auth)
+            .with_desktop_credentials(desktop_credentials),
     );
     state.set_python_root(python_root.clone());
     state.set_env_snapshot(env.clone());
@@ -2805,6 +2268,9 @@ async fn serve_listening(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat_access::{DmRule, ReplyMode};
+    use crate::platforms::Binding;
+    use hermes_gateway::admission::PlatformAdmission;
 
     #[test]
     fn port_registry_failure_is_config_exit_code() {
@@ -3138,75 +2604,46 @@ mod tests {
         server.abort();
     }
 
-    #[test]
-    fn platform_registration_empty_config_boots_clean() {
-        let home = tempfile::TempDir::new().expect("temp home");
+    /// Boot every profile under a temp home written with `dotenv`, with an
+    /// empty factory table, and count the adapters that came up. There is
+    /// no second, legacy registration path: only a factory builds a bot.
+    fn adapters_booted_without_factories(dotenv: &str) -> usize {
+        let dir = tempfile::tempdir().expect("temp home");
+        std::fs::write(dir.path().join(".env"), dotenv).expect("write .env");
         let env = empty_env();
-        let adapters = register_wave113_platforms(home.path(), None, env.as_ref(), &[]);
-        assert!(adapters.is_empty(), "nothing configured: no adapters");
-    }
-
-    #[test]
-    fn platform_registration_constructs_configured_adapters() {
-        let home = tempfile::TempDir::new().expect("temp home");
-        std::fs::write(
-            home.path().join(".env"),
-            "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1234567890\n\
-             WHATSAPP_CLOUD_ACCESS_TOKEN=test-token\n\
-             WHATSAPP_BRIDGE_URL=http://127.0.0.1:3000\n\
-             WHATSAPP_BRIDGE_TOKEN=bridge-token-test\n",
-        )
-        .expect("write .env");
-        let env = empty_env();
-        let adapters = register_wave113_platforms(home.path(), None, env.as_ref(), &[]);
-        let ids: Vec<&str> = adapters
+        let profiles = enumerate_profiles(dir.path(), None);
+        let catalogs = crate::platforms::collect(profiles, env.as_ref(), &[]).expect("collect");
+        catalogs
             .iter()
-            .map(|a| hermes_gateway::PlatformAdapter::platform(a.as_ref()))
-            .collect();
-        assert_eq!(ids, ["whatsapp_cloud", "whatsapp"], "{ids:?}");
-    }
-
-    /// A factory that builds nothing: its registration alone must
-    /// suppress the legacy branch for that platform.
-    fn absent_factory(_boot: &crate::platforms::Boot<'_>) -> Result<Option<Binding>, &'static str> {
-        Ok(None)
+            .map(|catalog| catalog.registry.platforms().len())
+            .sum()
     }
 
     #[test]
-    fn factory_registration_suppresses_legacy_branch() {
-        let home = tempfile::TempDir::new().expect("temp home");
-        std::fs::write(
-            home.path().join(".env"),
-            "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1234567890\n\
-             WHATSAPP_CLOUD_ACCESS_TOKEN=test-token\n\
-             WHATSAPP_BRIDGE_URL=http://127.0.0.1:3000\n\
-             WHATSAPP_BRIDGE_TOKEN=bridge-token-test\n",
-        )
-        .expect("write .env");
-        let env = empty_env();
-        let ids_of = |factories: &[(&str, Factory)]| {
-            register_wave113_platforms(home.path(), None, env.as_ref(), factories)
-                .iter()
-                .map(|a| hermes_gateway::PlatformAdapter::platform(a.as_ref()).to_owned())
-                .collect::<Vec<String>>()
-        };
-        // Unlisted: both legacy branches still build (default profile).
-        assert_eq!(ids_of(&[]), ["whatsapp_cloud", "whatsapp"]);
-        // Listed in FACTORIES: the legacy branch never runs for it.
-        assert_eq!(
-            ids_of(&[("whatsapp_cloud", absent_factory as Factory)]),
-            ["whatsapp"],
-            "factory-registered platform is not built twice"
-        );
-        assert!(
-            ids_of(&[
-                ("whatsapp_cloud", absent_factory as Factory),
-                ("whatsapp", absent_factory as Factory),
-                ("google_chat", absent_factory as Factory),
-            ])
-            .is_empty(),
-            "every listed platform is suppressed"
-        );
+    fn legacy_boot_omits_whatsapp_bridge() {
+        let valid_bridge = "WHATSAPP_BRIDGE_URL=http://127.0.0.1:3000\n\
+                            WHATSAPP_BRIDGE_TOKEN=bridge-token-test\n";
+        assert_eq!(adapters_booted_without_factories(valid_bridge), 0);
+    }
+
+    #[test]
+    fn legacy_boot_omits_google_chat() {
+        let valid_chat = "GOOGLE_CHAT_PROJECT_ID=project-test\n\
+                          GOOGLE_CHAT_ACCESS_TOKEN=token-test\n\
+                          GOOGLE_CHAT_SUBSCRIPTION_NAME=projects/p/subscriptions/s\n";
+        assert_eq!(adapters_booted_without_factories(valid_chat), 0);
+    }
+
+    #[test]
+    fn legacy_boot_omits_whatsapp_cloud() {
+        let valid_cloud = "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1234567890\n\
+                           WHATSAPP_CLOUD_ACCESS_TOKEN=test-token\n";
+        assert_eq!(adapters_booted_without_factories(valid_cloud), 0);
+    }
+
+    #[test]
+    fn empty_config_boots_no_adapter() {
+        assert_eq!(adapters_booted_without_factories(""), 0);
     }
 
     #[tokio::test]
@@ -4197,50 +3634,6 @@ mod boot_tests {
         until("the scheduler", || daemon.state.scheduler_active()).await;
         assert!(daemon.stop().await.drained_clean);
         assert!(bots.iter().all(|bot| bot.log().is_empty()));
-    }
-
-    #[test]
-    fn boot_legacy_adapter_needs_a_grant_of_its_own() {
-        let cloud = "WHATSAPP_CLOUD_PHONE_NUMBER_ID=1\nWHATSAPP_CLOUD_ACCESS_TOKEN=test\n";
-        let admitted = |dotenv: &str, config: &str| {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(".env"), format!("{cloud}{dotenv}")).unwrap();
-            std::fs::write(dir.path().join("config.yaml"), config).unwrap();
-            let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
-            let profiles = enumerate_profiles(dir.path(), None);
-            let catalogs = crate::platforms::collect(profiles, &env, &[]).unwrap();
-            let mut catalog = catalogs.into_iter().next().unwrap();
-            let legacy = register_wave113_platforms(dir.path(), None, &env, &[]);
-            assert_eq!(legacy.len(), 1);
-            adopt_legacy(&mut catalog, legacy, &env).unwrap();
-            // It runs and sends in any case.
-            assert!(catalog.registry.contains("whatsapp_cloud"));
-            let binding = catalog.bindings.remove("whatsapp_cloud")?;
-            assert_eq!(binding.dm, DmRule::Ignore);
-            assert!(binding.webhook.is_none());
-            Some(binding.admission)
-        };
-        let listed = |ids: &[&str]| Some(PlatformAdmission::allow_users(ids.iter().copied()));
-        let extra = |allow: &str| {
-            format!("platforms:\n  whatsapp_cloud:\n    extra:\n      allow_from: {allow}\n")
-        };
-
-        // No grant, and no grant that names this platform.
-        assert_eq!(admitted("", ""), None);
-        for global in ["GATEWAY_ALLOW_ALL_USERS=true", "GATEWAY_ALLOWED_USERS=5"] {
-            assert_eq!(admitted(global, ""), None, "{global}");
-        }
-        assert_eq!(admitted("WHATSAPP_CLOUD_ALLOWED_USERS=", ""), None);
-        assert_eq!(admitted("WHATSAPP_CLOUD_ALLOW_ALL_USERS=no", ""), None);
-
-        let users = "WHATSAPP_CLOUD_ALLOWED_USERS='5, 6'";
-        assert_eq!(admitted(users, ""), listed(&["5", "6"]));
-        assert_eq!(admitted("", &extra("[7, '8']")), listed(&["7", "8"]));
-        // The settings win, also when they admit nobody.
-        assert_eq!(admitted(users, &extra("'9'")), listed(&["9"]));
-        assert_eq!(admitted(users, &extra("[]")), None);
-        let everyone = admitted("WHATSAPP_CLOUD_ALLOW_ALL_USERS=true", "").unwrap();
-        assert!(everyone.allow_all_users && everyone.allowed_users.is_empty());
     }
 
     #[tokio::test]
