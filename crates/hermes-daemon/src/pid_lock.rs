@@ -108,34 +108,113 @@ pub fn pid_is_live(pid: u32) -> bool {
     }
 }
 
-/// Windows existence probe: `OpenProcess` succeeds for a live
-/// process; `ERROR_ACCESS_DENIED` also means the process exists
-/// (protected or another user's), mirroring the Unix `EPERM` case.
+/// Private Windows process probes over `windows-sys`: an owned
+/// handle that always closes, plus the liveness, creation-time and
+/// image-path reads built on it.
+#[cfg(windows)]
+mod win {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError, HANDLE, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW, WaitForSingleObject,
+    };
+
+    /// UTF-16 units reserved for an image path: the extended-length
+    /// path ceiling, so no valid path is truncated.
+    const IMAGE_PATH_UNITS: usize = 32_768;
+
+    /// Owned process handle, closed on drop.
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from a successful OpenProcess
+            // and is closed exactly once, here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Open `pid` with query-limited and synchronize access. `Err`
+    /// carries the Win32 error code.
+    fn open(pid: u32) -> Result<Handle, u32> {
+        // SAFETY: plain OpenProcess call with no inheritance.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            // SAFETY: GetLastError has no preconditions.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(Handle(handle))
+        }
+    }
+
+    /// Liveness without signalling anything. A refused open
+    /// (protected or another user's process) still proves existence,
+    /// as `EPERM` does on Unix, but not identity.
+    pub(super) fn pid_is_live(pid: u32) -> bool {
+        match open(pid) {
+            Err(code) => code == ERROR_ACCESS_DENIED,
+            Ok(handle) => {
+                // SAFETY: the handle is open and owned by `handle`.
+                match unsafe { WaitForSingleObject(handle.0, 0) } {
+                    WAIT_TIMEOUT => true,
+                    WAIT_OBJECT_0 => false,
+                    // A failed wait cannot prove the process exited.
+                    _ => true,
+                }
+            }
+        }
+    }
+
+    /// Creation time as the unsigned 64-bit FILETIME, or `None` when
+    /// the process cannot be opened or queried.
+    pub(super) fn creation_time(pid: u32) -> Option<u64> {
+        let handle = open(pid).ok()?;
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: all four out-pointers reference live FILETIMEs.
+        let ok =
+            unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) };
+        (ok != 0)
+            .then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+
+    /// Full image path of `pid`, or `None` when it cannot be read.
+    pub(super) fn image_path(pid: u32) -> Option<PathBuf> {
+        let handle = open(pid).ok()?;
+        let mut buffer = vec![0u16; IMAGE_PATH_UNITS];
+        let mut length = IMAGE_PATH_UNITS as u32;
+        // SAFETY: `buffer` holds `length` writable units; the call
+        // updates `length` to the number written.
+        let ok =
+            unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut length) };
+        if ok == 0 || length == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(
+            &buffer[..length as usize],
+        )))
+    }
+}
+
 #[cfg(windows)]
 fn windows_pid_is_live(pid: u32) -> bool {
-    unsafe extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> *mut std::ffi::c_void;
-        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
-        fn GetLastError() -> u32;
-    }
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const ERROR_ACCESS_DENIED: u32 = 5;
-    // SAFETY: plain probe with no access beyond query-limited; the
-    // returned handle is closed immediately on success.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        // SAFETY: GetLastError has no preconditions.
-        let error = unsafe { GetLastError() };
-        error == ERROR_ACCESS_DENIED
-    } else {
-        // SAFETY: handle came from OpenProcess just above.
-        unsafe { CloseHandle(handle) };
-        true
-    }
+    win::pid_is_live(pid)
 }
 
 /// True when a `/proc/<pid>/stat` line's state field (first token
@@ -153,8 +232,8 @@ fn proc_state_is_dead(stat: &str) -> bool {
 }
 
 /// Start-time fingerprint for `pid` (PID-reuse guard). On Linux this
-/// is field 22 of `/proc/<pid>/stat` (clock ticks since boot). On
-/// other platforms returns `None`; callers treat unknown as
+/// is field 22 of `/proc/<pid>/stat` (clock ticks since boot); on
+/// Windows it is the unsigned creation FILETIME. Elsewhere `None`; callers treat unknown as
 /// "cannot distinguish", never as proof of reuse.
 pub fn process_start_time(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
@@ -169,7 +248,11 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
         // rest[0] is field 3 (state); field 22 is rest[19].
         fields.get(19)?.parse::<u64>().ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        win::creation_time(pid)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         None
@@ -286,9 +369,17 @@ pub fn read_proc_argv(pid: u32) -> Option<Vec<String>> {
 /// executable path; a replaced binary reports a ` (deleted)` suffix,
 /// stripped before canonicalising). `None` when unreadable.
 pub fn proc_exe(pid: u32) -> Option<PathBuf> {
-    let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let path = without_deleted_marker(&target);
-    Some(path.canonicalize().unwrap_or(path))
+    #[cfg(windows)]
+    {
+        let path = win::image_path(pid)?;
+        Some(path.canonicalize().unwrap_or(path))
+    }
+    #[cfg(not(windows))]
+    {
+        let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let path = without_deleted_marker(&target);
+        Some(path.canonicalize().unwrap_or(path))
+    }
 }
 
 /// Identity tuple for one process: `(pid, canonical exe, argv[1],
@@ -395,8 +486,8 @@ pub enum SignalDelivery {
 /// when pidfd is unavailable (old kernel, non-Linux) it falls
 /// back to `kill(2)` immediately after verification (see
 /// [`SignalDelivery::KillFallback`] for the residual).
-/// Windows has no SIGTERM/SIGKILL equivalent, so both terminate
-/// the verified process unconditionally via `TerminateProcess`.
+/// Windows has no SIGTERM/SIGKILL equivalent and never terminates a
+/// PID taken from a record: it always returns `None`.
 /// Returns `None` — signalling nothing — when the tuple does
 /// not re-verify or delivery fails.
 pub fn signal_verified(identity: &ProcIdentity, signal: i32) -> Option<SignalDelivery> {
@@ -414,43 +505,14 @@ pub fn signal_verified(identity: &ProcIdentity, signal: i32) -> Option<SignalDel
         let rc = unsafe { libc::kill(identity.pid as libc::pid_t, signal) };
         (rc == 0).then_some(SignalDelivery::KillFallback)
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        windows_terminate(identity.pid, signal).then_some(SignalDelivery::KillFallback)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
+        // Windows has no signal to deliver and a PID taken from a
+        // record is never terminated: service management goes
+        // through the service manager instead.
         let _ = signal;
         None
     }
-}
-
-/// Windows delivery for [`signal_verified`]: terminate the
-/// re-verified process. `signal` becomes the exit code; Windows
-/// has no graceful/forced signal distinction to preserve.
-#[cfg(windows)]
-fn windows_terminate(pid: u32, signal: i32) -> bool {
-    unsafe extern "system" {
-        fn OpenProcess(
-            dw_desired_access: u32,
-            b_inherit_handle: i32,
-            dw_process_id: u32,
-        ) -> *mut std::ffi::c_void;
-        fn TerminateProcess(h_process: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
-        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
-    }
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    // SAFETY: pid is the caller-re-verified identity's pid; the
-    // handle is closed on every path after a successful open.
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-    if handle.is_null() {
-        return false;
-    }
-    // SAFETY: handle came from OpenProcess just above.
-    let terminated = unsafe { TerminateProcess(handle, signal as u32) } != 0;
-    // SAFETY: handle came from OpenProcess just above.
-    unsafe { CloseHandle(handle) };
-    terminated
 }
 
 /// Linux pidfd delivery: `Some(Some(Pidfd))` on delivery,
@@ -865,6 +927,52 @@ pub fn is_lock_active(home: &Path) -> bool {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_probe_reads_current_image_and_creation_time() {
+        let pid = std::process::id();
+        assert!(pid_is_live(pid), "own process is live");
+        assert!(!pid_is_live(0), "PID 0 is never a live gateway");
+        let image = proc_exe(pid).expect("own image path");
+        let current = std::env::current_exe()
+            .expect("current exe")
+            .canonicalize()
+            .expect("canonical current exe");
+        assert_eq!(image, current);
+        let created = process_start_time(pid).expect("own creation time");
+        assert!(created > 0);
+        let record = PidRecord {
+            pid,
+            kind: GATEWAY_KIND.to_owned(),
+            start_time: Some(created),
+            hermes_home: String::new(),
+            argv: Vec::new(),
+        };
+        assert!(record_pid_is_live(&record));
+        let wrong = PidRecord {
+            start_time: Some(created + 1),
+            ..record
+        };
+        assert!(
+            !record_pid_is_live(&wrong),
+            "a wrong start time is PID reuse"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_signal_does_not_claim_delivery() {
+        let pid = std::process::id();
+        let identity = ProcIdentity {
+            pid,
+            exe: proc_exe(pid).expect("own image path"),
+            argv1: "gateway".to_owned(),
+            argv: vec!["hermes-agent".to_owned(), "gateway".to_owned()],
+            start_time: process_start_time(pid),
+        };
+        assert_eq!(signal_verified(&identity, 0), None);
+    }
 
     #[test]
     fn acquire_writes_pid_record_and_holds_lock() {

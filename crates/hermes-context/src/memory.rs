@@ -683,14 +683,10 @@ fn try_lock_memory_file(file: &std::fs::File) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn try_lock_memory_file(file: &std::fs::File) -> std::io::Result<()> {
-    file.try_lock().map_err(|e| {
-        // std reports contention as AlreadyExists; normalize to
-        // WouldBlock so the retry loop reads one kind.
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            std::io::Error::from(std::io::ErrorKind::WouldBlock)
-        } else {
-            e
-        }
+    file.try_lock().map_err(|e| match e {
+        // Contention reads as WouldBlock for the shared retry loop.
+        std::fs::TryLockError::WouldBlock => std::io::Error::from(std::io::ErrorKind::WouldBlock),
+        std::fs::TryLockError::Error(error) => error,
     })
 }
 
