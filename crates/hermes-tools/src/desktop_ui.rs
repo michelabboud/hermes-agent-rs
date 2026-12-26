@@ -1,13 +1,15 @@
-//! Base desktop UI event and read-only pane tools (plan 10 D08a).
+//! Base desktop UI event, read-only pane, and reaction tools (plan 10 D08a, D08e).
 //!
 //! Ports the desktop-only bridge helpers from Python `tools/desktop_ui.py`
 //! (`user_enabled`, `passthrough_json`) together with the five base
 //! `desktop_ui` tool schemas, validations, and error messages:
 //! `focus_pane`, `show_tip`, `close_terminal`, `read_terminal`, and
-//! `read_window_below`.
+//! `read_window_below`, plus the opt-in `react_to_message` tool from
+//! `tools/react_to_message_tool.py`.
 //!
 //! Registration runs exclusively through
-//! [`HermesToolRegistry::register_desktop_ui_base`] after the gateway has
+//! [`HermesToolRegistry::register_desktop_ui_base`] and
+//! [`HermesToolRegistry::register_desktop_reaction`] after the gateway has
 //! authenticated a desktop-capable peer. Tools route window events and
 //! server requests through the caller-supplied [`DesktopUi`] seam; this
 //! module never spawns processes or inspects OS windows directly.
@@ -30,6 +32,8 @@ pub const CLOSE_TERMINAL_NAME: &str = "close_terminal";
 pub const READ_TERMINAL_NAME: &str = "read_terminal";
 /// Canonical tool name for identifying the OS window underneath Hermes.
 pub const READ_WINDOW_BELOW_NAME: &str = "read_window_below";
+/// Canonical tool name for reacting to a message in the desktop app.
+pub const REACT_TO_MESSAGE_NAME: &str = "react_to_message";
 
 /// Supported desktop panes for `focus_pane` (Python `PANES`).
 pub const PANES: &[&str] = &["chat", "files", "terminal", "review", "sessions"];
@@ -68,6 +72,28 @@ pub trait DesktopUi: Send + Sync {
     fn owns_terminal(&self, process_id: &str) -> bool;
 }
 
+/// Persisted outcome returned by [`DesktopReactionWriter::set_reaction`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReactionWriteResult {
+    pub row_id: i64,
+    pub role: String,
+    pub reactions: Vec<Value>,
+}
+
+/// Session-bound durable writer for agent message reactions (plan 10 D08e).
+#[async_trait::async_trait]
+pub trait DesktopReactionWriter: Send + Sync {
+    /// Persist an agent reaction in the session's durable store.
+    /// `Ok(None)` means no matching visible message row exists.
+    /// `Err(msg)` is a storage or validation error.
+    async fn set_reaction(
+        &self,
+        row_id: Option<i64>,
+        messages_back: u64,
+        emoji: &str,
+    ) -> Result<Option<ReactionWriteResult>, String>;
+}
+
 impl HermesToolRegistry {
     /// Register the base `desktop_ui` tools bound to `ui` and gated by
     /// `config` (`display.in_app_tips`, default `true`). When
@@ -89,6 +115,24 @@ impl HermesToolRegistry {
         self.register_with_handler(read_terminal_spec(), read_terminal_handler(Arc::clone(&ui)))?;
         self.register_with_handler(read_window_below_spec(), read_window_below_handler(ui))?;
         Ok(())
+    }
+
+    /// Register `react_to_message` bound to `ui` and `writer` when
+    /// `display.message_reactions` evaluates to `true` (default `false`).
+    /// When false or absent, the schema is omitted completely.
+    pub fn register_desktop_reaction(
+        &self,
+        ui: Arc<dyn DesktopUi>,
+        writer: Arc<dyn DesktopReactionWriter>,
+        config: &Value,
+    ) -> ContractsResult<()> {
+        if !user_enabled(config, "message_reactions", false) {
+            return Ok(());
+        }
+        self.register_with_handler(
+            react_to_message_spec(),
+            react_to_message_handler(ui, writer),
+        )
     }
 }
 
@@ -464,4 +508,460 @@ fn read_window_below_handler(ui: Arc<dyn DesktopUi>) -> ToolHandler {
             .await
         }
     })
+}
+
+fn reaction_error(message: impl AsRef<str>) -> Value {
+    json!({
+        "success": false,
+        "error": bound_error_text(message.as_ref()),
+    })
+}
+
+fn parse_positive_row_id(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(num) => num.as_i64().filter(|&id| id > 0),
+        Value::String(text) => text.trim().parse::<i64>().ok().filter(|&id| id > 0),
+        _ => None,
+    }
+}
+
+fn parse_messages_back(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                Some(u64::try_from(i.max(0)).unwrap_or(0))
+            } else {
+                num.as_u64()
+            }
+        }
+        Value::String(text) => text
+            .trim()
+            .parse::<i128>()
+            .ok()
+            .map(|i| u64::try_from(i.max(0)).unwrap_or(u64::MAX)),
+        _ => None,
+    }
+}
+
+fn react_to_message_spec() -> ToolSpec {
+    ToolSpec {
+        name: REACT_TO_MESSAGE_NAME.to_string(),
+        description: "React to a message with a single emoji, the way you'd tapback in iMessage. Reach for it when a reaction is what a person would do: something funny gets a 😂, warmth gets a ❤️, a plan you're on board with gets a 👍 — then just carry on with whatever the message actually needs. If a reaction says it all, it can BE the reply (skip the redundant 'sounds good!' turn). Use it like a person would: occasionally, when felt — not on every message, and never as a status signal. NEVER narrate or explain a reaction ('I reacted with...', 'Reacting now') — the emoji appearing on the bubble is the whole point, and commentary kills it. Defaults to the user's most recent message. One reaction per message: a different emoji replaces yours, an empty string retracts it.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "emoji": {
+                    "type": "string",
+                    "description": "The emoji to react with (e.g. '❤️', '😂', '👍'). Pass an empty string to remove your reaction.",
+                },
+                "message_row_id": {
+                    "type": "integer",
+                    "description": "Optional. The specific message to react to. Omit to react to the user's latest message, which is almost always what you want.",
+                },
+                "messages_back": {
+                    "type": "integer",
+                    "description": "Optional. React to an EARLIER user message: 1 = the one before the latest, 2 = two before, and so on. For when something lands late — the joke you only got after answering.",
+                },
+            },
+            "required": ["emoji"],
+        }),
+    }
+}
+
+async fn react_to_message_call(
+    ui: &dyn DesktopUi,
+    writer: &dyn DesktopReactionWriter,
+    args: &Value,
+) -> Value {
+    let emoji = args
+        .get("emoji")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let row_id = if let Some(raw) = args.get("message_row_id")
+        && !raw.is_null()
+    {
+        let Some(id) = parse_positive_row_id(raw) else {
+            return reaction_error("message_row_id must be a positive integer.");
+        };
+        Some(id)
+    } else {
+        None
+    };
+
+    let messages_back = if row_id.is_some() {
+        0
+    } else if let Some(raw) = args.get("messages_back")
+        && !raw.is_null()
+    {
+        let Some(back) = parse_messages_back(raw) else {
+            return reaction_error("messages_back must be an integer.");
+        };
+        back
+    } else {
+        0
+    };
+
+    match writer.set_reaction(row_id, messages_back, emoji).await {
+        Err(err) => reaction_error(format!("Failed to set the reaction: {err}")),
+        Ok(None) => {
+            if let Some(id) = row_id {
+                reaction_error(format!("Message {id} is not part of this conversation."))
+            } else if messages_back > 0 {
+                reaction_error(format!("No user message found {messages_back} back."))
+            } else {
+                reaction_error("No user message to react to yet.")
+            }
+        }
+        Ok(Some(res)) => {
+            let _ = ui.emit(
+                "message.reaction",
+                json!({
+                    "row_id": res.row_id,
+                    "reactions": res.reactions,
+                    "role": res.role,
+                }),
+            );
+            json!({
+                "success": true,
+                "row_id": res.row_id,
+                "reactions": res.reactions,
+            })
+        }
+    }
+}
+
+fn react_to_message_handler(
+    ui: Arc<dyn DesktopUi>,
+    writer: Arc<dyn DesktopReactionWriter>,
+) -> ToolHandler {
+    handler_fn(move |args: Value| {
+        let ui = Arc::clone(&ui);
+        let writer = Arc::clone(&writer);
+        async move { Ok(react_to_message_call(ui.as_ref(), writer.as_ref(), &args).await) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use hermes_contracts::{ToolCall, ToolRegistry};
+
+    use super::*;
+
+    struct FakeUi {
+        emit_ok: Mutex<bool>,
+        log: Arc<Mutex<Vec<String>>>,
+        emitted: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl FakeUi {
+        fn new(log: Arc<Mutex<Vec<String>>>, emit_ok: bool) -> Arc<Self> {
+            Arc::new(Self {
+                emit_ok: Mutex::new(emit_ok),
+                log,
+                emitted: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set_emit_ok(&self, ok: bool) {
+            *self.emit_ok.lock().unwrap() = ok;
+        }
+
+        fn take_emitted(&self) -> Vec<(String, Value)> {
+            std::mem::take(&mut *self.emitted.lock().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DesktopUi for FakeUi {
+        fn emit(&self, event: &str, payload: Value) -> bool {
+            self.log.lock().unwrap().push("emit".to_string());
+            self.emitted
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+            *self.emit_ok.lock().unwrap()
+        }
+
+        async fn ask(
+            &self,
+            _method: &str,
+            _payload: Value,
+            _timeout: Duration,
+        ) -> Result<Value, String> {
+            Err("unexpected ask".to_string())
+        }
+
+        fn owns_terminal(&self, _process_id: &str) -> bool {
+            false
+        }
+    }
+
+    struct FakeWriter {
+        log: Arc<Mutex<Vec<String>>>,
+        calls: Mutex<Vec<(Option<i64>, u64, String)>>,
+        replies: Mutex<VecDeque<Result<Option<ReactionWriteResult>, String>>>,
+    }
+
+    impl FakeWriter {
+        fn new(log: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+            Arc::new(Self {
+                log,
+                calls: Mutex::new(Vec::new()),
+                replies: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn push_reply(&self, reply: Result<Option<ReactionWriteResult>, String>) {
+            self.replies.lock().unwrap().push_back(reply);
+        }
+
+        fn take_calls(&self) -> Vec<(Option<i64>, u64, String)> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DesktopReactionWriter for FakeWriter {
+        async fn set_reaction(
+            &self,
+            row_id: Option<i64>,
+            messages_back: u64,
+            emoji: &str,
+        ) -> Result<Option<ReactionWriteResult>, String> {
+            self.log.lock().unwrap().push("write".to_string());
+            self.calls
+                .lock()
+                .unwrap()
+                .push((row_id, messages_back, emoji.to_string()));
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err("no queued reply".to_string()))
+        }
+    }
+
+    fn call(arguments: Value) -> ToolCall {
+        ToolCall {
+            name: REACT_TO_MESSAGE_NAME.to_string(),
+            arguments,
+        }
+    }
+
+    #[tokio::test]
+    async fn reaction_is_opt_in_and_emits_after_write() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let ui = FakeUi::new(Arc::clone(&log), true);
+        let writer = FakeWriter::new(Arc::clone(&log));
+
+        // Default and disabled configs omit the schema completely.
+        for cfg in [
+            json!({}),
+            json!({"display": {"message_reactions": false}}),
+            json!({"display": {"message_reactions": 0}}),
+            json!({"display": {"message_reactions": null}}),
+        ] {
+            let disabled = HermesToolRegistry::new();
+            disabled
+                .register_desktop_reaction(
+                    Arc::clone(&ui) as Arc<dyn DesktopUi>,
+                    Arc::clone(&writer) as Arc<dyn DesktopReactionWriter>,
+                    &cfg,
+                )
+                .unwrap();
+            assert!(disabled.describe(REACT_TO_MESSAGE_NAME).is_none(), "{cfg}");
+            let unknown = disabled
+                .dispatch(call(json!({"emoji": "👍"})))
+                .await
+                .unwrap();
+            assert_eq!(unknown["is_error"], json!(true), "{unknown}");
+            assert_eq!(unknown["error"], json!("Unknown tool: react_to_message"));
+        }
+        assert!(writer.take_calls().is_empty());
+        assert!(ui.take_emitted().is_empty());
+
+        // Enabled config registers the exact schema.
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_desktop_reaction(
+                Arc::clone(&ui) as Arc<dyn DesktopUi>,
+                Arc::clone(&writer) as Arc<dyn DesktopReactionWriter>,
+                &json!({"display": {"message_reactions": true}}),
+            )
+            .unwrap();
+        let spec = registry
+            .describe(REACT_TO_MESSAGE_NAME)
+            .expect("react_to_message registered");
+        assert_eq!(spec.parameters["required"], json!(["emoji"]));
+        let props = spec.parameters["properties"].as_object().unwrap();
+        assert!(props.contains_key("emoji"));
+        assert!(props.contains_key("message_row_id"));
+        assert!(props.contains_key("messages_back"));
+        assert_eq!(props.len(), 3);
+
+        // Missing default row returns Python's no-message error and emits nothing.
+        writer.push_reply(Ok(None));
+        let none_latest = registry
+            .dispatch(call(json!({"emoji": "❤️"})))
+            .await
+            .unwrap();
+        assert_eq!(none_latest["is_error"], json!(true), "{none_latest}");
+        assert_eq!(none_latest["success"], json!(false));
+        assert_eq!(
+            none_latest["error"],
+            json!("No user message to react to yet.")
+        );
+        assert_eq!(writer.take_calls(), vec![(None, 0, "❤️".to_string())]);
+        assert!(ui.take_emitted().is_empty());
+
+        // Negative messages_back floors at 0; positive reports offset.
+        writer.push_reply(Ok(None));
+        let none_neg = registry
+            .dispatch(call(json!({"emoji": "❤️", "messages_back": -4})))
+            .await
+            .unwrap();
+        assert_eq!(none_neg["error"], json!("No user message to react to yet."));
+        assert_eq!(writer.take_calls(), vec![(None, 0, "❤️".to_string())]);
+
+        writer.push_reply(Ok(None));
+        let none_back = registry
+            .dispatch(call(json!({"emoji": "❤️", "messages_back": 2})))
+            .await
+            .unwrap();
+        assert_eq!(none_back["error"], json!("No user message found 2 back."));
+        assert_eq!(writer.take_calls(), vec![(None, 2, "❤️".to_string())]);
+
+        writer.push_reply(Ok(None));
+        let none_id = registry
+            .dispatch(call(json!({"emoji": "❤️", "message_row_id": 99})))
+            .await
+            .unwrap();
+        assert_eq!(
+            none_id["error"],
+            json!("Message 99 is not part of this conversation.")
+        );
+        assert_eq!(writer.take_calls(), vec![(Some(99), 0, "❤️".to_string())]);
+        assert!(ui.take_emitted().is_empty());
+
+        // Malformed row IDs and messages_back refuse without calling writer or emitting.
+        for bad_id in [json!("abc"), json!(-1), json!(0), json!(1.5), json!(true)] {
+            let err = registry
+                .dispatch(call(json!({"emoji": "😂", "message_row_id": bad_id})))
+                .await
+                .unwrap();
+            assert_eq!(err["is_error"], json!(true), "{err}");
+            assert_eq!(err["success"], json!(false));
+            assert_eq!(
+                err["error"],
+                json!("message_row_id must be a positive integer.")
+            );
+        }
+        let bad_back = registry
+            .dispatch(call(json!({"emoji": "😂", "messages_back": "nope"})))
+            .await
+            .unwrap();
+        assert_eq!(bad_back["is_error"], json!(true), "{bad_back}");
+        assert_eq!(bad_back["success"], json!(false));
+        assert_eq!(
+            bad_back["error"],
+            json!("messages_back must be an integer.")
+        );
+        assert!(writer.take_calls().is_empty());
+        assert!(ui.take_emitted().is_empty());
+
+        // Storage error returns {"success": false, "error": ...} and emits nothing.
+        writer.push_reply(Err("disk full".to_string()));
+        let storage_err = registry
+            .dispatch(call(json!({"emoji": "👍"})))
+            .await
+            .unwrap();
+        assert_eq!(storage_err["is_error"], json!(true), "{storage_err}");
+        assert_eq!(storage_err["success"], json!(false));
+        assert_eq!(
+            storage_err["error"],
+            json!("Failed to set the reaction: disk full")
+        );
+        let _ = writer.take_calls();
+        assert!(ui.take_emitted().is_empty());
+
+        // Explicit row_id wins over messages_back, emoji is trimmed, write runs before emit.
+        log.lock().unwrap().clear();
+        let reactions = vec![json!({"emoji": "😂", "author": "agent", "at": 1700})];
+        writer.push_reply(Ok(Some(ReactionWriteResult {
+            row_id: 42,
+            role: "assistant".to_string(),
+            reactions: reactions.clone(),
+        })));
+        let ok = registry
+            .dispatch(call(json!({
+                "emoji": "  😂  ",
+                "message_row_id": 42,
+                "messages_back": 3,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(ok["is_error"], json!(false), "{ok}");
+        assert_eq!(
+            ok["content"],
+            json!({
+                "success": true,
+                "row_id": 42,
+                "reactions": reactions,
+            })
+        );
+        assert_eq!(writer.take_calls(), vec![(Some(42), 0, "😂".to_string())]);
+        assert_eq!(*log.lock().unwrap(), vec!["write", "emit"]);
+        assert_eq!(
+            ui.take_emitted(),
+            vec![(
+                "message.reaction".to_string(),
+                json!({
+                    "row_id": 42,
+                    "reactions": reactions,
+                    "role": "assistant",
+                }),
+            )]
+        );
+
+        // Retracting with whitespace-only emoji passes empty string and still succeeds
+        // even when ui.emit returns false (renderer disconnected after write).
+        ui.set_emit_ok(false);
+        log.lock().unwrap().clear();
+        writer.push_reply(Ok(Some(ReactionWriteResult {
+            row_id: 42,
+            role: "user".to_string(),
+            reactions: Vec::new(),
+        })));
+        let disconnected = registry
+            .dispatch(call(json!({"emoji": "   ", "message_row_id": 42})))
+            .await
+            .unwrap();
+        assert_eq!(disconnected["is_error"], json!(false), "{disconnected}");
+        assert_eq!(
+            disconnected["content"],
+            json!({
+                "success": true,
+                "row_id": 42,
+                "reactions": [],
+            })
+        );
+        assert_eq!(writer.take_calls(), vec![(Some(42), 0, String::new())]);
+        assert_eq!(*log.lock().unwrap(), vec!["write", "emit"]);
+        assert_eq!(
+            ui.take_emitted(),
+            vec![(
+                "message.reaction".to_string(),
+                json!({
+                    "row_id": 42,
+                    "reactions": [],
+                    "role": "user",
+                }),
+            )]
+        );
+    }
 }
