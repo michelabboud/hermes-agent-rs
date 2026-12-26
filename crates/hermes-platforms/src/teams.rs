@@ -10,13 +10,17 @@
 //! are allowlist-validated and conversation ids charset-checked exactly
 //! like Python (SSRF / path-traversal guards).
 
+use crate::common::intake::{IntakeError, WebhookIntake};
 use crate::common::{
     Inbox, form_encode, json_str, json_str_nonempty, malformed, now_unix_secs, platform_error,
     resolve_setting, trim_base_url,
 };
 use crate::transport::{HttpRequest, HttpTransport, ensure_success, transport_error};
+use base64::Engine as _;
+use hermes_gateway::messaging::{Event, Kind, Route};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -29,11 +33,51 @@ pub const DEFAULT_SERVICE_URL: &str = "https://smba.trafficmanager.net/teams/";
 /// OAuth scope for the Bot Framework token.
 pub const BF_TOKEN_SCOPE: &str = "https://api.botframework.com/.default";
 
+/// Fixed commercial Bot Framework OIDC discovery URL.
+pub const BF_OIDC_CONFIG_URL: &str =
+    "https://login.botframework.com/v1/.well-known/openidconfiguration";
+
+/// Fixed commercial Bot Framework JWT issuer.
+pub const BF_ISSUER: &str = "https://api.botframework.com";
+
+/// Fixed commercial Bot Framework JWKS endpoint.
+pub const BF_JWKS_URL: &str = "https://login.botframework.com/v1/.well-known/keys";
+
+/// Expected Bot Framework channel id for Microsoft Teams.
+pub const BF_CHANNEL_MSTEAMS: &str = "msteams";
+
+/// Fixed rejection diagnostic for Bot Framework token failures.
+pub const BF_TOKEN_INVALID: &str = "teams bot framework token invalid";
+
 /// Hosts a Teams service URL may point at (Python allowlist).
 pub const ALLOWED_SERVICE_HOSTS: &[&str] = &[
     "smba.trafficmanager.net",
     "smba.infra.gov.teams.microsoft.us",
 ];
+
+const JWKS_TTL_SECS: u64 = 300;
+const HTTP_INTAKE_CAPACITY: usize = 64;
+const DEDUP_CAPACITY: usize = 5000;
+const SENT_IDS_CAPACITY: usize = 1000;
+const SERVICE_URL_CAPACITY: usize = 4096;
+const MAX_TENANT_ID_LEN: usize = 128;
+
+fn now_secs() -> u64 {
+    let secs = now_unix_secs();
+    if secs <= 0.0 { 0 } else { secs as u64 }
+}
+
+/// True when `tenant_id` is a valid GUID / alphanumeric-and-dash Azure
+/// tenant identifier (no slashes, dots, whitespace, or traversal).
+pub fn is_valid_tenant_id(tenant_id: &str) -> bool {
+    !tenant_id.is_empty()
+        && tenant_id.len() <= MAX_TENANT_ID_LEN
+        && tenant_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !tenant_id.starts_with('-')
+        && !tenant_id.ends_with('-')
+}
 
 /// True when `chat_id` uses only the Bot Framework conversation-id
 /// charset (`^[A-Za-z0-9:@\-_.]+$` in Python).
@@ -44,22 +88,44 @@ pub fn is_valid_conversation_id(chat_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '@' | '-' | '_' | '.'))
 }
 
-/// Validate and normalise a Teams service URL: must be https on an
-/// allowlisted host; returns it with a trailing slash, or `None`.
+/// Validate and normalise a Teams service URL: parsed HTTPS origin on an
+/// allowlisted host, standard port 443 (or absent), no credentials, no
+/// query, no fragment, and no backslashes/control/traversal sequences.
+/// Returns the normalised URL with a trailing slash, or `None`.
 pub fn validate_service_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix("https://")?;
-    let host = rest.split('/').next()?;
-    let host = host.split(':').next()?;
-    if !ALLOWED_SERVICE_HOSTS.contains(&host) {
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return None;
     }
-    let with_slash = if trimmed.ends_with('/') {
-        trimmed.to_owned()
-    } else {
-        format!("{trimmed}/")
-    };
-    Some(with_slash)
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%5c") {
+        return None;
+    }
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port_or_known_default() != Some(443)
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !ALLOWED_SERVICE_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+    let mut normalized = url.to_string();
+    if !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    Some(normalized)
 }
 
 /// Build the `(token_url, form_fields)` for a client-credentials token
@@ -83,6 +149,282 @@ pub fn token_request(
 /// Build the activity POST body (Python standalone shape).
 pub fn build_activity(text: &str) -> Value {
     json!({ "type": "message", "text": text, "textFormat": "markdown" })
+}
+
+/// Build the activity POST body with an optional native `replyToId`.
+pub fn build_activity_with_reply(text: &str, reply_to: Option<&str>) -> Value {
+    let mut body = build_activity(text);
+    if let Some(reply_to) = reply_to.map(str::trim).filter(|s| !s.is_empty()) {
+        body["replyToId"] = json!(reply_to);
+    }
+    body
+}
+
+/// True when a `mention` entity points at one of `bot_ids`. When the
+/// activity carries no `mention` entities at all, falls back to the
+/// rendered `<at>` tag; an activity that mentions only other users
+/// returns `false`.
+pub fn activity_mentions_bot(activity: &Value, bot_ids: &[String], text: &str) -> bool {
+    let mentions: Vec<&Value> = activity
+        .get("entities")
+        .and_then(Value::as_array)
+        .map(|entities| {
+            entities
+                .iter()
+                .filter(|e| e.get("type").and_then(Value::as_str) == Some("mention"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if mentions.is_empty() {
+        return text.contains("<at>");
+    }
+    mentions.iter().any(|e| {
+        e.get("mentioned")
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| bot_ids.iter().any(|b| b == id))
+    })
+}
+
+struct CachedBotFrameworkKeys {
+    jwks: Value,
+    fetched_at: u64,
+}
+
+/// Commercial Bot Framework inbound JWT verifier: fetches OIDC discovery
+/// from [`BF_OIDC_CONFIG_URL`], enforces exact issuer [`BF_ISSUER`] and
+/// exact JWKS endpoint [`BF_JWKS_URL`], caches keys for 300 s behind a
+/// Tokio mutex, verifies RS256 signatures and standard claims via
+/// [`crate::google_chat::auth::verified_rs256`], and requires the
+/// `"msteams"` endorsement when the matched JWK includes `endorsements`.
+pub struct BotFrameworkTokens {
+    http: Arc<dyn HttpTransport>,
+    cache: tokio::sync::Mutex<Option<CachedBotFrameworkKeys>>,
+}
+
+impl BotFrameworkTokens {
+    /// Verifier over the given transport (production:
+    /// [`crate::transport::ReqwestTransport`]).
+    pub fn new(http: Arc<dyn HttpTransport>) -> Self {
+        Self {
+            http,
+            cache: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Verify a Bot Framework bearer JWT for `client_id` and return its
+    /// claims on success. Never accepts emulator or Azure user JWTs.
+    pub async fn verify(&self, jwt: &str, client_id: &str) -> Result<Value, &'static str> {
+        let audience = client_id.trim();
+        if audience.is_empty() {
+            return Err(BF_TOKEN_INVALID);
+        }
+        let now = now_secs();
+        let mut guard = self.cache.lock().await;
+        let fresh = guard
+            .as_ref()
+            .is_some_and(|cached| now < cached.fetched_at.saturating_add(JWKS_TTL_SECS));
+        if !fresh {
+            let jwks = self.fetch_jwks().await?;
+            *guard = Some(CachedBotFrameworkKeys {
+                jwks,
+                fetched_at: now_secs(),
+            });
+        }
+        let cached = guard.as_ref().ok_or(BF_TOKEN_INVALID)?;
+        let claims = crate::google_chat::auth::verified_rs256(
+            jwt,
+            &cached.jwks,
+            &[BF_ISSUER],
+            audience,
+            now,
+        )
+        .map_err(|_| BF_TOKEN_INVALID)?;
+        check_key_endorsement(&cached.jwks, jwt, BF_CHANNEL_MSTEAMS)?;
+        Ok(claims)
+    }
+
+    async fn fetch_jwks(&self) -> Result<Value, &'static str> {
+        let discovery_resp = self
+            .http
+            .request(HttpRequest::new("GET", BF_OIDC_CONFIG_URL))
+            .await
+            .map_err(|_| BF_TOKEN_INVALID)?;
+        if !(200..300).contains(&discovery_resp.status) {
+            return Err(BF_TOKEN_INVALID);
+        }
+        let discovery =
+            serde_json::from_slice::<Value>(&discovery_resp.body).map_err(|_| BF_TOKEN_INVALID)?;
+        if discovery.get("issuer").and_then(Value::as_str) != Some(BF_ISSUER)
+            || discovery.get("jwks_uri").and_then(Value::as_str) != Some(BF_JWKS_URL)
+        {
+            return Err(BF_TOKEN_INVALID);
+        }
+        let jwks_resp = self
+            .http
+            .request(HttpRequest::new("GET", BF_JWKS_URL))
+            .await
+            .map_err(|_| BF_TOKEN_INVALID)?;
+        if !(200..300).contains(&jwks_resp.status) {
+            return Err(BF_TOKEN_INVALID);
+        }
+        let jwks =
+            serde_json::from_slice::<Value>(&jwks_resp.body).map_err(|_| BF_TOKEN_INVALID)?;
+        let keys = jwks
+            .get("keys")
+            .and_then(Value::as_array)
+            .ok_or(BF_TOKEN_INVALID)?;
+        if keys.is_empty() {
+            return Err(BF_TOKEN_INVALID);
+        }
+        Ok(jwks)
+    }
+}
+
+fn check_key_endorsement(jwks: &Value, jwt: &str, channel: &str) -> Result<(), &'static str> {
+    let header_seg = jwt.split('.').next().ok_or(BF_TOKEN_INVALID)?;
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(header_seg)
+        .map_err(|_| BF_TOKEN_INVALID)?;
+    let header = serde_json::from_slice::<Value>(&header_bytes).map_err(|_| BF_TOKEN_INVALID)?;
+    let kid = header
+        .get("kid")
+        .and_then(Value::as_str)
+        .ok_or(BF_TOKEN_INVALID)?;
+    let keys = jwks
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or(BF_TOKEN_INVALID)?;
+    let key = keys
+        .iter()
+        .find(|k| {
+            k.get("kty").and_then(Value::as_str) == Some("RSA")
+                && k.get("kid").and_then(Value::as_str) == Some(kid)
+        })
+        .ok_or(BF_TOKEN_INVALID)?;
+    if let Some(endorsements) = key.get("endorsements") {
+        let Some(items) = endorsements.as_array() else {
+            return Err(BF_TOKEN_INVALID);
+        };
+        if !items.iter().any(|item| item.as_str() == Some(channel)) {
+            return Err(BF_TOKEN_INVALID);
+        }
+    }
+    Ok(())
+}
+
+/// Bind a verified Bot Framework JWT (`claims`) to an inbound `activity`:
+/// - `activity.channelId` must be `"msteams"`.
+/// - `activity.recipient.id` must equal `client_id` or `28:{client_id}`.
+/// - Every supplied tenant field (`conversation.tenantId`,
+///   `channelData.tenant.id`, and JWT `tid` if present) must match
+///   `tenant_id`, and at least one activity tenant field must be present.
+/// - Signed JWT `serviceurl` claim and `activity.serviceUrl` must both
+///   pass [`validate_service_url`] and agree after normalisation.
+///
+/// Returns the normalised validated service URL.
+pub fn validate_activity_and_service_url(
+    claims: &Value,
+    activity: &Value,
+    client_id: &str,
+    tenant_id: &str,
+) -> Result<String, &'static str> {
+    if !activity.is_object() {
+        return Err("teams activity must be an object");
+    }
+    let expected_app = client_id.trim();
+    if expected_app.is_empty() {
+        return Err("teams client id is empty");
+    }
+    let expected_tenant = tenant_id.trim();
+    if !is_valid_tenant_id(expected_tenant) {
+        return Err("teams tenant id is invalid");
+    }
+    if activity.get("channelId").and_then(Value::as_str) != Some(BF_CHANNEL_MSTEAMS) {
+        return Err("teams activity channelId mismatch");
+    }
+    let recipient_id = activity
+        .get("recipient")
+        .and_then(|r| r.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let prefixed_app = format!("28:{expected_app}");
+    if recipient_id != expected_app && recipient_id != prefixed_app {
+        return Err("teams activity recipient mismatch");
+    }
+
+    let mut saw_activity_tenant = false;
+    if let Some(conv) = activity.get("conversation") {
+        if !conv.is_null() && !conv.is_object() {
+            return Err("teams activity conversation invalid");
+        }
+        if let Some(tid_val) = conv.get("tenantId")
+            && !tid_val.is_null()
+        {
+            let tid = tid_val
+                .as_str()
+                .map(str::trim)
+                .ok_or("teams activity tenant invalid")?;
+            if tid != expected_tenant {
+                return Err("teams activity tenant mismatch");
+            }
+            saw_activity_tenant = true;
+        }
+    }
+    if let Some(channel_data) = activity.get("channelData") {
+        if !channel_data.is_null() && !channel_data.is_object() {
+            return Err("teams activity channelData invalid");
+        }
+        if let Some(tenant_obj) = channel_data.get("tenant") {
+            if !tenant_obj.is_null() && !tenant_obj.is_object() {
+                return Err("teams activity channelData.tenant invalid");
+            }
+            if let Some(tid_val) = tenant_obj.get("id")
+                && !tid_val.is_null()
+            {
+                let tid = tid_val
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or("teams activity tenant invalid")?;
+                if tid != expected_tenant {
+                    return Err("teams activity tenant mismatch");
+                }
+                saw_activity_tenant = true;
+            }
+        }
+    }
+    if !saw_activity_tenant {
+        return Err("teams activity missing tenant id");
+    }
+    if let Some(claim_tid_val) = claims.get("tid")
+        && !claim_tid_val.is_null()
+    {
+        let claim_tid = claim_tid_val
+            .as_str()
+            .map(str::trim)
+            .ok_or("teams token tenant invalid")?;
+        if claim_tid != expected_tenant {
+            return Err("teams token tenant mismatch");
+        }
+    }
+
+    let claim_service_raw = claims
+        .get("serviceurl")
+        .and_then(Value::as_str)
+        .ok_or("teams token missing serviceurl claim")?;
+    let activity_service_raw = activity
+        .get("serviceUrl")
+        .and_then(Value::as_str)
+        .ok_or("teams activity missing serviceUrl")?;
+    let claim_service =
+        validate_service_url(claim_service_raw).ok_or("teams token serviceurl invalid")?;
+    let activity_service =
+        validate_service_url(activity_service_raw).ok_or("teams activity serviceUrl invalid")?;
+    if claim_service != activity_service {
+        return Err("teams serviceUrl mismatch");
+    }
+    Ok(activity_service)
 }
 
 /// Strip `<at>BotName</at>` mention tags Teams prepends (Python `_on_message`).
@@ -168,6 +510,9 @@ impl TeamsConfig {
                 missing.join(", ")
             ));
         }
+        if !is_valid_tenant_id(&self.tenant_id()) {
+            return Some("TEAMS_TENANT_ID contains invalid characters".to_owned());
+        }
         if validate_service_url(&self.service_url_raw()).is_none() {
             return Some("TEAMS_SERVICE_URL host is not on the Bot Framework allowlist".to_owned());
         }
@@ -220,13 +565,140 @@ pub fn parse_activity(
     }))
 }
 
+/// Normalise one Bot Framework inbound message activity into a rich Plan 01
+/// [`Event`], preserving `personal` ([`Kind::Dm`]), `groupChat`
+/// ([`Kind::Group`]), and `channel` ([`Kind::Channel`] or [`Kind::Thread`]
+/// when `replyToId` is present), Azure object id (`from.aadObjectId`), and
+/// native activity id as stable `event_id`. Applies `require_mention` for
+/// non-personal conversations using [`activity_mentions_bot`] or membership
+/// in `sent_ids`.
+pub fn parse_activity_event(
+    activity: &Value,
+    bot_ids: &[String],
+    require_mention: bool,
+    sent_ids: &[String],
+    fallback_tenant: Option<&str>,
+) -> Result<Option<Event>, AdapterError> {
+    let Some(msg) = parse_activity(activity, bot_ids)? else {
+        return Ok(None);
+    };
+    let conversation = activity.get("conversation").unwrap_or(&Value::Null);
+    let conv_type = json_str(conversation, "conversationType");
+    let reply_to_id = json_str_nonempty(activity, "replyToId");
+    let raw_text = json_str(activity, "text");
+
+    if require_mention && conv_type != "personal" {
+        let mentioned = activity_mentions_bot(activity, bot_ids, raw_text);
+        let is_reply_to_bot = reply_to_id
+            .as_deref()
+            .is_some_and(|rid| sent_ids.iter().any(|s| s == rid));
+        if !mentioned && !is_reply_to_bot {
+            return Ok(None);
+        }
+    }
+
+    let kind = match conv_type {
+        "" | "personal" => Kind::Dm,
+        "groupChat" => Kind::Group,
+        "channel" if reply_to_id.is_some() => Kind::Thread,
+        "channel" => Kind::Channel,
+        _ => Kind::Group,
+    };
+    let thread = if kind == Kind::Thread {
+        reply_to_id
+    } else {
+        None
+    };
+    let scope = json_str_nonempty(conversation, "tenantId")
+        .or_else(|| {
+            activity
+                .get("channelData")
+                .and_then(|c| c.get("tenant"))
+                .and_then(|t| json_str_nonempty(t, "id"))
+        })
+        .or_else(|| {
+            fallback_tenant
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    let is_bot_sender = activity
+        .get("from")
+        .and_then(|f| f.get("role"))
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("bot"));
+    let mut event = Event::legacy(msg);
+    event.route.kind = kind;
+    event.route.thread = thread;
+    event.route.scope = scope;
+    event.addressed = true;
+    event.bot = is_bot_sender;
+    Ok(Some(event))
+}
+
+/// Error returned by [`TeamsAdapter::submit_activity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivitySubmitError {
+    /// Activity JSON failed structural validation (HTTP 400).
+    Malformed,
+    /// Bounded acknowledged intake refused or timed out (HTTP 503).
+    Unavailable(IntakeError),
+}
+
+struct ServiceUrlCache {
+    urls: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ServiceUrlCache {
+    fn new() -> Self {
+        Self {
+            urls: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, conv_id: &str, url: &str) {
+        if let Some(existing) = self.urls.get_mut(conv_id) {
+            existing.clear();
+            existing.push_str(url);
+            return;
+        }
+        while self.urls.len() >= SERVICE_URL_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.urls.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.urls.insert(conv_id.to_owned(), url.to_owned());
+        self.order.push_back(conv_id.to_owned());
+    }
+
+    fn get(&self, conv_id: &str) -> Option<String> {
+        self.urls.get(conv_id).cloned()
+    }
+
+    fn clear(&mut self) {
+        self.urls.clear();
+        self.order.clear();
+    }
+}
+
 /// Teams adapter implementing the frozen F3a contract via the Bot
-/// Framework REST contract, with a cached bearer token.
+/// Framework REST contract, with a cached bearer token, acknowledged
+/// webhook intake, bounded activity dedup, and per-conversation
+/// validated service URLs.
 pub struct TeamsAdapter {
     transport: Arc<dyn HttpTransport>,
     config: TeamsConfig,
+    require_mention: bool,
     inbox: Arc<Inbox>,
+    intake: WebhookIntake,
     token_cache: Mutex<Option<(String, f64)>>, // (token, expires_at_unix)
+    seen_activity_ids: Mutex<VecDeque<String>>,
+    sent_ids: Mutex<VecDeque<String>>,
+    service_urls: Mutex<ServiceUrlCache>,
     closed: AtomicBool,
 }
 
@@ -236,10 +708,27 @@ impl TeamsAdapter {
         Self {
             transport,
             config,
+            require_mention: false,
             inbox: Arc::new(Inbox::default()),
+            intake: WebhookIntake::new(HTTP_INTAKE_CAPACITY),
             token_cache: Mutex::new(None),
+            seen_activity_ids: Mutex::new(VecDeque::new()),
+            sent_ids: Mutex::new(VecDeque::new()),
+            service_urls: Mutex::new(ServiceUrlCache::new()),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Override the configured Azure tenant id.
+    pub fn with_tenant_id(mut self, tenant_id: impl Into<String>) -> Self {
+        self.config.tenant_id = Some(tenant_id.into());
+        self
+    }
+
+    /// Enable or disable the mention gate in non-personal chats.
+    pub fn with_require_mention(mut self, require_mention: bool) -> Self {
+        self.require_mention = require_mention;
+        self
     }
 
     /// Shared inbox handle.
@@ -270,6 +759,118 @@ impl TeamsAdapter {
         Ok(parsed)
     }
 
+    fn is_activity_seen(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let seen = self.seen_activity_ids.lock().expect("dedup lock");
+        seen.iter().any(|existing| existing == id)
+    }
+
+    fn record_activity_id(&self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let mut seen = self.seen_activity_ids.lock().expect("dedup lock");
+        if seen.iter().any(|existing| existing == id) {
+            return;
+        }
+        seen.push_back(id.to_owned());
+        while seen.len() > DEDUP_CAPACITY {
+            seen.pop_front();
+        }
+    }
+
+    fn sent_ids_snapshot(&self) -> Vec<String> {
+        self.sent_ids
+            .lock()
+            .expect("sent_ids lock")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn record_sent_id(&self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let mut sent = self.sent_ids.lock().expect("sent_ids lock");
+        if sent.iter().any(|existing| existing == id) {
+            return;
+        }
+        sent.push_back(id.to_owned());
+        while sent.len() > SENT_IDS_CAPACITY {
+            sent.pop_front();
+        }
+    }
+
+    fn record_service_url(&self, conv_id: &str, validated_service_url: &str) {
+        if !is_valid_conversation_id(conv_id) {
+            return;
+        }
+        if let Some(normalized) = validate_service_url(validated_service_url) {
+            self.service_urls
+                .lock()
+                .expect("service_urls lock")
+                .insert(conv_id, &normalized);
+        }
+    }
+
+    fn service_url_for_conversation(&self, conv_id: &str) -> Option<String> {
+        self.service_urls
+            .lock()
+            .expect("service_urls lock")
+            .get(conv_id)
+    }
+
+    /// Submit one authenticated inbound activity through acknowledged
+    /// [`WebhookIntake`]. Non-message lifecycle activities, bot echoes,
+    /// duplicate activity ids, and mention-gated messages return `Ok(false)`.
+    /// Records dedup id and the per-conversation validated service URL only
+    /// after durable admission succeeds.
+    pub async fn submit_activity(
+        &self,
+        activity: &Value,
+        validated_service_url: Option<&str>,
+    ) -> Result<bool, ActivitySubmitError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(ActivitySubmitError::Unavailable(IntakeError::Closed));
+        }
+        let bot_ids = self.bot_ids();
+        let sent_ids = self.sent_ids_snapshot();
+        let tenant = self.config.tenant_id();
+        let fallback_tenant = (!tenant.is_empty()).then_some(tenant.as_str());
+        let Some(event) = parse_activity_event(
+            activity,
+            &bot_ids,
+            self.require_mention,
+            &sent_ids,
+            fallback_tenant,
+        )
+        .map_err(|_| ActivitySubmitError::Malformed)?
+        else {
+            return Ok(false);
+        };
+        let native_id = event.msg.message_id.clone();
+        if let Some(id) = native_id.as_deref()
+            && self.is_activity_seen(id)
+        {
+            return Ok(false);
+        }
+        let conv_id = event.route.chat.clone();
+        self.intake
+            .submit(vec![event])
+            .await
+            .map_err(ActivitySubmitError::Unavailable)?;
+        if let Some(id) = native_id.as_deref() {
+            self.record_activity_id(id);
+        }
+        if let Some(url) = validated_service_url {
+            self.record_service_url(&conv_id, url);
+        }
+        Ok(true)
+    }
+
     async fn access_token(&self) -> Result<String, AdapterError> {
         {
             let cache = self.token_cache.lock().expect("lock");
@@ -279,8 +880,15 @@ impl TeamsAdapter {
                 return Ok(token.clone());
             }
         }
+        let tenant_id = self.config.tenant_id();
+        if !is_valid_tenant_id(&tenant_id) {
+            return Err(platform_error(
+                PLATFORM,
+                "TEAMS_TENANT_ID contains invalid characters",
+            ));
+        }
         let (url, form) = token_request(
-            &self.config.tenant_id(),
+            &tenant_id,
             &self.config.client_id(),
             &self.config.client_secret(),
         );
@@ -309,15 +917,14 @@ impl TeamsAdapter {
         *self.token_cache.lock().expect("lock") = Some((token.clone(), expires));
         Ok(token)
     }
-}
 
-#[async_trait::async_trait]
-impl PlatformAdapter for TeamsAdapter {
-    fn platform(&self) -> &str {
-        PLATFORM
-    }
-
-    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+    async fn send_with_service_url(
+        &self,
+        chat_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        service_url_raw: &str,
+    ) -> Result<ReceiptId, AdapterError> {
         if self.closed.load(Ordering::Relaxed) {
             return Err(AdapterError::Unavailable(
                 "teams adapter shut down".to_owned(),
@@ -326,23 +933,23 @@ impl PlatformAdapter for TeamsAdapter {
         if let Some(reason) = self.config.unavailable_reason() {
             return Err(AdapterError::Unavailable(reason));
         }
-        if msg.chat_id.is_empty() {
+        if chat_id.is_empty() {
             return Err(malformed(PLATFORM, "chat_id (conversation ID) is required"));
         }
-        if !is_valid_conversation_id(&msg.chat_id) {
+        if !is_valid_conversation_id(chat_id) {
             return Err(malformed(
                 PLATFORM,
                 "chat_id contains characters outside the Bot Framework conversation ID set",
             ));
         }
-        let service_url = validate_service_url(&self.config.service_url_raw())
+        let service_url = validate_service_url(service_url_raw)
             .ok_or_else(|| platform_error(PLATFORM, "TEAMS_SERVICE_URL not on allowlist"))?;
         let base = trim_base_url(&service_url);
         let token = self.access_token().await?;
-        let url = format!("{base}/v3/conversations/{}/activities", msg.chat_id);
+        let url = format!("{base}/v3/conversations/{chat_id}/activities");
         let req = HttpRequest::new("POST", &url)
             .header("Authorization", crate::common::bearer_header(&token))
-            .json(&build_activity(&msg.text));
+            .json(&build_activity_with_reply(text, reply_to));
         let resp = self
             .transport
             .request(req)
@@ -352,22 +959,87 @@ impl PlatformAdapter for TeamsAdapter {
         let data: Value = resp
             .json_value()
             .map_err(|e| malformed(PLATFORM, format!("invalid activity response: {e}")))?;
-        Ok(data
+        let receipt = data
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_owned())
+            .to_owned();
+        if !receipt.is_empty() {
+            self.record_sent_id(&receipt);
+        }
+        Ok(receipt)
+    }
+}
+
+#[async_trait::async_trait]
+impl PlatformAdapter for TeamsAdapter {
+    fn platform(&self) -> &str {
+        PLATFORM
+    }
+
+    async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
+        let configured = self.config.service_url_raw();
+        self.send_with_service_url(
+            &msg.chat_id,
+            &msg.text,
+            msg.reply_to.as_deref(),
+            &configured,
+        )
+        .await
+    }
+
+    async fn send_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        if route.chat != msg.chat_id {
+            return Err(AdapterError::unsupported(PLATFORM, "send_to"));
+        }
+        let service_url = self
+            .service_url_for_conversation(&route.chat)
+            .unwrap_or_else(|| self.config.service_url_raw());
+        let reply_to = msg
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (route.kind == Kind::Thread)
+                    .then_some(route.thread.as_deref())
+                    .flatten()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        self.send_with_service_url(&msg.chat_id, &msg.text, reply_to, &service_url)
+            .await
     }
 
     async fn next_inbound(&self) -> Option<InboundMessage> {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        self.intake.next().await
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.intake.settled(event_id, accepted);
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
         self.inbox.close();
         self.inbox.clear();
         self.token_cache.lock().expect("lock").take();
+        self.service_urls.lock().expect("service_urls lock").clear();
     }
 }
 

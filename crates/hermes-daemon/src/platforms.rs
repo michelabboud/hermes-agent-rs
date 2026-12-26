@@ -67,6 +67,7 @@ pub mod other;
 pub mod signal;
 pub mod slack;
 pub mod sms;
+pub mod teams;
 pub mod telegram;
 pub mod whatsapp;
 pub mod whatsapp_cloud;
@@ -120,6 +121,7 @@ pub const FACTORIES: &[(&str, Factory)] = &[
     ("signal", signal::build),
     ("slack", slack::build),
     ("sms", sms::build),
+    ("teams", teams::build),
     ("telegram", telegram::build),
     ("whatsapp", whatsapp::build),
     ("whatsapp_cloud", whatsapp_cloud::build),
