@@ -125,12 +125,6 @@ pub async fn ssh_unavailable() -> Response {
     not_implemented(SSH_UNAVAILABLE)
 }
 
-const UI_PREFERENCES_UNAVAILABLE: &str = "ui-preferences is not available in this build";
-/// `/api/ui-preferences` — upstream `web_routers/ui_preferences.py`.
-pub async fn ui_preferences_unavailable() -> Response {
-    not_implemented(UI_PREFERENCES_UNAVAILABLE)
-}
-
 const WEBAPP_UNAVAILABLE: &str = "webapp is not available in this build";
 /// `/api/webapp/*` — upstream `web_routers/webapp.py` ticket routes.
 /// Page routes under `/webapp/*` are not API routes and stay with
@@ -482,11 +476,6 @@ pub fn routes() -> axum::Router<DashboardState> {
         .route("/api/linear/{*path}", any(linear_unavailable))
         .route("/api/ssh", any(ssh_unavailable))
         .route("/api/ssh/{*path}", any(ssh_unavailable))
-        .route("/api/ui-preferences", any(ui_preferences_unavailable))
-        .route(
-            "/api/ui-preferences/{*path}",
-            any(ui_preferences_unavailable),
-        )
         .route("/api/webapp", any(webapp_unavailable))
         .route("/api/webapp/{*path}", any(webapp_unavailable))
         .route("/api/webapp-access", any(webapp_access_unavailable))
@@ -721,7 +710,6 @@ mod tests {
             ("learning", learning_unavailable().await),
             ("linear", linear_unavailable().await),
             ("ssh", ssh_unavailable().await),
-            ("ui-preferences", ui_preferences_unavailable().await),
             ("webapp", webapp_unavailable().await),
             ("webapp-access", webapp_access_unavailable().await),
             (
@@ -785,7 +773,7 @@ mod tests {
             ("ops debug-share", ops_debug_share_unavailable().await),
             ("ops config-migrate", ops_config_migrate_unavailable().await),
         ];
-        assert_eq!(cases.len(), 43, "one direct case per stub handler");
+        assert_eq!(cases.len(), 42, "one direct case per stub handler");
         for (group, resp) in cases {
             let (status, body) = body_json(resp).await;
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{group}");
@@ -843,8 +831,6 @@ mod tests {
             ("GET", "/api/learning/graph".into(), "learning"),
             ("GET", "/api/linear/issue".into(), "linear"),
             ("GET", "/api/ssh/ownership".into(), "ssh"),
-            ("GET", "/api/ui-preferences".into(), "ui-preferences"),
-            ("PATCH", "/api/ui-preferences".into(), "ui-preferences"),
             ("POST", "/api/webapp/socket-ticket".into(), "webapp"),
             ("GET", "/api/webapp-access/status".into(), "webapp-access"),
             // GET /api/sessions/search is deliberately NOT in

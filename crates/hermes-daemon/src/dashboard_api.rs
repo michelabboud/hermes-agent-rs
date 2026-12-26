@@ -5810,6 +5810,11 @@ pub fn dashboard_api_routes() -> axum::Router<DashboardState> {
             "/api/profiles/sessions/pull-requests",
             post(post_profiles_sessions_pull_requests),
         )
+        .route(
+            "/api/ui-preferences",
+            get(crate::dashboard_api_desktop_prefs::get_ui_preferences)
+                .patch(crate::dashboard_api_desktop_prefs::patch_ui_preferences),
+        )
 }
 
 #[cfg(test)]
