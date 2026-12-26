@@ -57,6 +57,7 @@ pub mod computer_use_capture;
 pub mod computer_use_input;
 pub mod computer_use_output;
 mod connections;
+pub mod desktop_preview;
 pub mod desktop_ui;
 mod discord;
 mod execute_code;
