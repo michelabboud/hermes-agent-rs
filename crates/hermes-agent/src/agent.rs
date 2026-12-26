@@ -140,6 +140,11 @@ pub struct AgentConfig {
     /// advertises the bridge schemas instead and routes
     /// `tool_search`/`tool_describe`/`tool_call` through the agent.
     pub tool_search: hermes_tools::ToolSearchConfig,
+    /// Whether the live model transport accepts native image content
+    /// blocks inside `role: "tool"` messages (trusted `computer_use`
+    /// capture envelopes). Defaults to `false` (fail-closed text summary)
+    /// unless the turn builder confirms support for the active route.
+    pub supports_tool_result_images: bool,
 }
 
 impl AgentConfig {
@@ -162,6 +167,7 @@ impl AgentConfig {
             reasoning_effort: None,
             service_tier: None,
             tool_search: hermes_tools::ToolSearchConfig::from_raw(None),
+            supports_tool_result_images: false,
         }
     }
 }
@@ -806,6 +812,10 @@ impl Agent {
         let mut stop_gate_holds = 0usize;
         let mut fragments: Vec<(String, bool)> = Vec::new();
         let mut pending_candidate: Option<String> = None;
+        // Turn-local `tool_call_id -> text_summary` map for live
+        // `computer_use` capture messages so compaction restores the
+        // exact summary when evicting image blocks.
+        let mut capture_summaries: HashMap<String, String> = HashMap::new();
         // Visible text already shown by unconfirmed-tool attempts:
         // a retry re-streams it, so the next attempt suppresses
         // the exact common prefix. Extended only on that retry;
@@ -994,11 +1004,13 @@ impl Agent {
                                 compression_attempts += 1;
                                 let before_len = messages.len();
                                 let before_bytes = serialized_bytes(&messages);
+                                let evicted =
+                                    evict_capture_images(&mut messages, &capture_summaries);
                                 let shrank = compact_transcript(
                                     &mut messages,
                                     self.config.compact_head,
                                     self.config.compact_tail,
-                                );
+                                ) || evicted;
                                 if !shrank || !made_progress(before_len, before_bytes, &messages) {
                                     return Ok(TurnResult::failed(
                                         error.to_string(),
@@ -1325,12 +1337,12 @@ impl Agent {
             }
 
             for call in &response.tool_calls {
-                let (content, is_error) = self
+                let output = self
                     .dispatch_tool_call(call, &deferred_catalog, bridge_active)
                     .await;
                 let record = MessageRecord {
                     role: "tool".to_owned(),
-                    content: Some(content.clone()),
+                    content: Some(output.persisted.clone()),
                     tool_name: Some(call.name.clone()),
                     tool_calls: None,
                     tool_call_id: Some(call.id.clone()),
@@ -1350,17 +1362,24 @@ impl Agent {
                 if let Some(observer) = &self.observer {
                     observer.on_tool_result_full(
                         &call.name,
-                        is_error,
-                        &preview_text(&content),
-                        &content,
+                        output.is_error,
+                        &preview_text(&output.persisted),
+                        &output.persisted,
                         &call.arguments,
                     );
                 }
+                let live_content = match output.live_content {
+                    Some(parts) => {
+                        capture_summaries.insert(call.id.clone(), output.persisted);
+                        parts
+                    }
+                    None => serde_json::Value::String(output.persisted),
+                };
                 messages.push(serde_json::json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": call.name,
-                    "content": content,
+                    "content": live_content,
                 }));
                 if self.cancel.is_cancelled() {
                     break;
@@ -1403,10 +1422,10 @@ impl Agent {
         call: &ToolCallReq,
         scoped: &[hermes_tools::CatalogEntry],
         bridge_active: bool,
-    ) -> (String, bool) {
+    ) -> ToolDispatchOutput {
         if bridge_active && call.name == hermes_tools::TOOL_CALL_NAME {
             return match hermes_tools::resolve_tool_bridge_calls(&call.arguments, scoped) {
-                Err(message) => (message, true),
+                Err(message) => ToolDispatchOutput::text(message, true),
                 Ok(nested) => {
                     let mut results = Vec::with_capacity(nested.len());
                     let mut any_error = false;
@@ -1421,7 +1440,11 @@ impl Agent {
                         {
                             Ok(value) => {
                                 let is_error = hermes_tools::tool_result_is_error(&value);
-                                (value_to_content(&value), is_error)
+                                let content = match parse_capture_envelope(&inner.name, &value) {
+                                    Some((summary, _)) => summary,
+                                    None => value_to_content(&value),
+                                };
+                                (content, is_error)
                             }
                             Err(err) => (err.to_string(), true),
                         };
@@ -1432,7 +1455,7 @@ impl Agent {
                             "is_error": is_error,
                         }));
                     }
-                    (
+                    ToolDispatchOutput::text(
                         serde_json::to_string(&serde_json::Value::Array(results))
                             .unwrap_or_default(),
                         any_error,
@@ -1480,9 +1503,9 @@ impl Agent {
                 return match outcome {
                     Ok(payload) => {
                         let is_error = hermes_tools::tool_result_is_error(&payload);
-                        (value_to_content(&payload), is_error)
+                        ToolDispatchOutput::text(value_to_content(&payload), is_error)
                     }
-                    Err(message) => (message, true),
+                    Err(message) => ToolDispatchOutput::text(message, true),
                 };
             }
             if let Some(outcome) = hermes_tools::read_tool_bridge(
@@ -1494,9 +1517,9 @@ impl Agent {
                 return match outcome {
                     Ok(payload) => {
                         let is_error = hermes_tools::tool_result_is_error(&payload);
-                        (value_to_content(&payload), is_error)
+                        ToolDispatchOutput::text(value_to_content(&payload), is_error)
                     }
-                    Err(message) => (message, true),
+                    Err(message) => ToolDispatchOutput::text(message, true),
                 };
             }
         }
@@ -1513,9 +1536,20 @@ impl Agent {
                     .get("is_error")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
-                (value_to_content(&value), is_error)
+                match parse_capture_envelope(&call.name, &value) {
+                    Some((summary, live)) => ToolDispatchOutput {
+                        persisted: summary,
+                        live_content: if self.config.supports_tool_result_images && !is_error {
+                            live
+                        } else {
+                            None
+                        },
+                        is_error,
+                    },
+                    None => ToolDispatchOutput::text(value_to_content(&value), is_error),
+                }
             }
-            Err(err) => (err.to_string(), true),
+            Err(err) => ToolDispatchOutput::text(err.to_string(), true),
         }
     }
 
@@ -2027,6 +2061,263 @@ fn replay_to_json(message: &ReplayMessage) -> serde_json::Value {
         }
     }
     serde_json::Value::Object(obj)
+}
+
+/// Exact tool name trusted to return D03c multimodal capture envelopes.
+const COMPUTER_USE_TOOL_NAME: &str = "computer_use";
+/// Maximum validated image blocks allowed in one `computer_use` capture envelope.
+pub const MAX_CAPTURE_IMAGE_BLOCKS: usize = 2;
+/// Maximum content parts allowed in one `computer_use` capture envelope.
+const MAX_CAPTURE_CONTENT_PARTS: usize = 16;
+/// Maximum canonical base64 character length matching [`IMAGE_ATTACH_MAX_BYTES`].
+const MAX_CAPTURE_IMAGE_BASE64_LEN: usize = (IMAGE_ATTACH_MAX_BYTES as usize).div_ceil(3) * 4;
+
+struct ToolDispatchOutput {
+    /// Text persisted to `SessionPort` and emitted to observers.
+    /// For trusted `computer_use` multimodal envelopes this is
+    /// `text_summary` only (never raw `data:image/` URLs).
+    persisted: String,
+    /// Validated multimodal content array for the live working
+    /// transcript when the active transport supports tool-result
+    /// images; `None` sends `persisted` as plain text.
+    live_content: Option<serde_json::Value>,
+    is_error: bool,
+}
+
+impl ToolDispatchOutput {
+    fn text(persisted: String, is_error: bool) -> Self {
+        Self {
+            persisted,
+            live_content: None,
+            is_error,
+        }
+    }
+}
+
+/// Extract and validate a trusted D03c multimodal capture envelope from
+/// `computer_use`. Returns `None` for every other tool name or for
+/// non-envelope values so arbitrary tool outputs are never promoted.
+/// When a `computer_use` object declares `"_multimodal": true`, this
+/// always returns `Some((summary, validated_live_parts))` so invalid
+/// envelopes fall back to `text_summary` instead of stringifying raw
+/// `data:image/` URLs into history, observers, or model requests.
+fn parse_capture_envelope(
+    tool_name: &str,
+    value: &serde_json::Value,
+) -> Option<(String, Option<serde_json::Value>)> {
+    if tool_name != COMPUTER_USE_TOOL_NAME {
+        return None;
+    }
+    let obj = value.as_object()?;
+    if obj.get("_multimodal") != Some(&serde_json::Value::Bool(true)) {
+        return None;
+    }
+    let Some(text_summary) = obj.get("text_summary").and_then(serde_json::Value::as_str) else {
+        return Some((
+            "[computer_use multimodal result rejected: missing text_summary]".to_owned(),
+            None,
+        ));
+    };
+    let is_error = obj
+        .get("is_error")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if is_error {
+        return Some((text_summary.to_owned(), None));
+    }
+    let live = obj
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .and_then(validate_capture_content_parts)
+        .map(serde_json::Value::Array);
+    Some((text_summary.to_owned(), live))
+}
+
+fn validate_capture_content_parts(parts: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
+    if parts.is_empty() || parts.len() > MAX_CAPTURE_CONTENT_PARTS {
+        return None;
+    }
+    let mut validated = Vec::with_capacity(parts.len());
+    let mut image_count = 0usize;
+    let mut total_decoded_bytes = 0usize;
+    for part in parts {
+        let obj = part.as_object()?;
+        match obj.get("type").and_then(serde_json::Value::as_str)? {
+            "text" => {
+                let text = obj.get("text").and_then(serde_json::Value::as_str)?;
+                validated.push(serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                }));
+            }
+            "image_url" => {
+                image_count += 1;
+                if image_count > MAX_CAPTURE_IMAGE_BLOCKS {
+                    return None;
+                }
+                let image_obj = obj
+                    .get("image_url")
+                    .and_then(serde_json::Value::as_object)?;
+                let url = image_obj.get("url").and_then(serde_json::Value::as_str)?;
+                let decoded_len = validate_capture_image_url(url)?;
+                total_decoded_bytes = total_decoded_bytes.checked_add(decoded_len)?;
+                if total_decoded_bytes > IMAGE_ATTACH_MAX_BYTES as usize {
+                    return None;
+                }
+                let mut out_image = serde_json::Map::new();
+                out_image.insert("url".to_owned(), serde_json::Value::String(url.to_owned()));
+                if let Some(detail) = image_obj.get("detail") {
+                    let detail_str = detail.as_str()?;
+                    if !matches!(detail_str, "auto" | "low" | "high") {
+                        return None;
+                    }
+                    out_image.insert(
+                        "detail".to_owned(),
+                        serde_json::Value::String(detail_str.to_owned()),
+                    );
+                }
+                validated.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": serde_json::Value::Object(out_image),
+                }));
+            }
+            _ => return None,
+        }
+    }
+    (image_count > 0).then_some(validated)
+}
+
+fn validate_capture_image_url(url: &str) -> Option<usize> {
+    let (header, payload) = url.strip_prefix("data:")?.split_once(',')?;
+    let mime = match header {
+        "image/png;base64" => "image/png",
+        "image/jpeg;base64" => "image/jpeg",
+        _ => return None,
+    };
+    let decoded = base64_decode_strict(payload)?;
+    let magic_ok = match mime {
+        "image/png" => decoded.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => decoded.starts_with(b"\xff\xd8\xff"),
+        _ => false,
+    };
+    magic_ok.then_some(decoded.len())
+}
+
+fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CAPTURE_IMAGE_BASE64_LEN {
+        return None;
+    }
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let padding = match bytes {
+        [.., b'=', b'='] => 2,
+        [.., b'='] => 1,
+        _ => 0,
+    };
+    let out_len = chunks.len().checked_mul(3)?.checked_sub(padding)?;
+    if out_len == 0 || out_len > IMAGE_ATTACH_MAX_BYTES as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(out_len);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        let c_pad = is_last && chunk[2] == b'=';
+        let d_pad = is_last && chunk[3] == b'=';
+        if c_pad && !d_pad {
+            return None;
+        }
+        let c = if c_pad { 0 } else { b64_val(chunk[2])? };
+        let d = if d_pad { 0 } else { b64_val(chunk[3])? };
+        if (c_pad && (b & 0x0f) != 0) || (d_pad && !c_pad && (c & 0x03) != 0) {
+            return None;
+        }
+        let triple = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.push((triple >> 16) as u8);
+        if !c_pad {
+            out.push((triple >> 8) as u8);
+        }
+        if !d_pad {
+            out.push(triple as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Strip live `image_url` blocks from `computer_use` tool messages in
+/// the working transcript, restoring each message's plain text summary.
+/// Returns `true` if at least one capture message was rewritten.
+pub fn evict_capture_images(
+    messages: &mut [serde_json::Value],
+    summaries: &HashMap<String, String>,
+) -> bool {
+    let mut evicted = false;
+    for message in messages {
+        if message.get("role").and_then(serde_json::Value::as_str) != Some("tool")
+            || message.get("name").and_then(serde_json::Value::as_str)
+                != Some(COMPUTER_USE_TOOL_NAME)
+        {
+            continue;
+        }
+        let has_image = message
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("type").and_then(serde_json::Value::as_str) == Some("image_url")
+                })
+            });
+        if !has_image {
+            continue;
+        }
+        let call_id = message
+            .get("tool_call_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let summary = summaries
+            .get(call_id)
+            .cloned()
+            .unwrap_or_else(|| fallback_text_from_parts(&message["content"]));
+        message["content"] = serde_json::Value::String(summary);
+        evicted = true;
+    }
+    evicted
+}
+
+fn fallback_text_from_parts(content: &serde_json::Value) -> String {
+    let joined = content
+        .as_array()
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if joined.is_empty() {
+        "[screenshot evicted for context]".to_owned()
+    } else {
+        joined
+    }
 }
 
 /// Tool result value → tool-row content text (strings verbatim, else JSON).

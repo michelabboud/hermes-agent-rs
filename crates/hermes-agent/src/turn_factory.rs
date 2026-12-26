@@ -8996,6 +8996,73 @@ const CODEX_CONTEXT_SUFFIX: &str = "-900k";
 /// Digits of a model id's date suffix.
 const MODEL_DATE_DIGITS: usize = 8;
 
+/// Whether `computer_use.allow_aux_vision` is explicitly enabled in
+/// `profile_home`'s config (strict bool, default `false`).
+pub fn computer_use_allow_aux_vision_at(profile_home: &Path, secrets: &ProfileSecrets) -> bool {
+    let Some(config) = profile_config_value_with_secrets_at(profile_home, secrets) else {
+        return false;
+    };
+    config
+        .get("computer_use")
+        .and_then(|section| section.get("allow_aux_vision"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether the resolved route's live transport can accept native
+/// image content blocks inside `role: "tool"` messages (plan 10 D07c).
+///
+/// Fails closed (`false`) whenever:
+/// - the route cannot be resolved,
+/// - the effective provider profile sets
+///   `supports_vision_tool_messages = false`,
+/// - the wire is `JudgeWire::OpenAi` (this build's
+///   `OpenAiChatTransport::chat_messages` stringifies non-text tool
+///   result arrays instead of sending image blocks), or
+/// - the endpoint is not the provider's native endpoint (relays and
+///   proxies cannot be assumed to preserve tool-result images).
+pub fn chat_tool_result_images_supported(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) -> bool {
+    let pin = secrets.provider_pin.as_deref();
+    let Ok(route) = chat_route_at(model, profile_home, secrets, pin) else {
+        return false;
+    };
+    let configured = profile_config_value_with_secrets_at(profile_home, secrets)
+        .and_then(|cfg| cfg["model"]["provider"].as_str().map(str::to_owned));
+    if let Some(selector) = effective_provider_selector(pin, model, configured.as_deref())
+        && let Some(profile) = hermes_providers::ProviderRegistry::new().resolve_provider(selector)
+        && !profile.supports_vision_tool_messages
+    {
+        return false;
+    }
+    if !is_native_model_endpoint(&route.base_url, route.wire.label()) {
+        return false;
+    }
+    matches!(route.wire, JudgeWire::Anthropic | JudgeWire::Codex)
+}
+
+fn effective_provider_selector<'a>(
+    explicit_provider: Option<&'a str>,
+    model: &'a str,
+    configured_provider: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(name) = explicit_provider
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("auto"))
+    {
+        return Some(name);
+    }
+    if let Some((head, _)) = split_model_prefix(model) {
+        return Some(head);
+    }
+    configured_provider
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("auto"))
+}
+
 /// Whether the route a chat turn with `model` takes offers the service
 /// tier `tier` ([`TIER_PRIORITY`] or [`TIER_ULTRAFAST`]). Only the
 /// provider's own endpoint does: a relay may refuse the field or charge
@@ -10082,7 +10149,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         source,
     )
     .await?;
-    let config = turn_agent_config(
+    let mut config = turn_agent_config(
         profile_home,
         secrets,
         &model,
@@ -10090,6 +10157,10 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         reasoning_effort,
         preferences,
     );
+    if desktop.is_some() {
+        config.supports_tool_result_images =
+            chat_tool_result_images_supported(&model, profile_home, secrets);
+    }
     let mut agent = crate::Agent::new(transport, store.clone(), registry, config)
         .with_usage_store(store)
         .with_cancel_token(cancel);
