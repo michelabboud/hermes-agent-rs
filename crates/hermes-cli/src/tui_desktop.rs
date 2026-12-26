@@ -42,18 +42,10 @@ pub const DESKTOP_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Choices offered on a desktop approval card. `always` is never
 /// offered: a permanent screen grant across users or seats is
 /// refused (`allow_permanent: false`).
-#[allow(
-    dead_code,
-    reason = "used by GatewayApprovalPrompt, which computer use (plan task D04) registers"
-)]
 const APPROVAL_CHOICES: [&str; 3] = ["once", "session", "deny"];
 
 /// Cap, in characters, on the command and description shown on a
 /// desktop approval card.
-#[allow(
-    dead_code,
-    reason = "used by GatewayApprovalPrompt, which computer use (plan task D04) registers"
-)]
 pub const APPROVAL_TEXT_MAX_CHARS: usize = 2_000;
 
 /// Cap, in characters, on a published tool completion summary.
@@ -94,10 +86,6 @@ pub fn capped_timeout(requested: Duration) -> Duration {
 /// command, the reasons as the description, the smart-denied flag,
 /// the request id and the offered choices. The trusted `session_id`
 /// is added by the gateway, never by this payload.
-#[allow(
-    dead_code,
-    reason = "used by GatewayApprovalPrompt, which computer use (plan task D04) registers"
-)]
 pub fn approval_payload(request: &ApprovalRequest, request_id: &str) -> Value {
     json!({
         "command": cap_chars(&request.command, APPROVAL_TEXT_MAX_CHARS),
@@ -114,10 +102,6 @@ pub fn approval_payload(request: &ApprovalRequest, request_id: &str) -> Value {
 /// `once`. `deny` carries its optional reason, trimmed and capped.
 /// Every other field (typed values included) is ignored, and every
 /// other shape is a plain denial.
-#[allow(
-    dead_code,
-    reason = "used by GatewayApprovalPrompt, which computer use (plan task D04) registers"
-)]
 pub fn parse_approval_answer(result: &Value, smart_denied: bool) -> ApprovalChoice {
     let Some(answer) = result.as_object() else {
         return ApprovalChoice::Deny(None);
@@ -138,20 +122,12 @@ pub fn parse_approval_answer(result: &Value, smart_denied: bool) -> ApprovalChoi
 
 /// [`ApprovalPrompt`] answered by the desktop window that owns the
 /// turn's session, through its `approval` renderer request.
-#[allow(
-    dead_code,
-    reason = "computer use (plan task D04) hands this prompt to its host; it is not registered in this build yet"
-)]
 pub struct GatewayApprovalPrompt {
     io: DesktopTurnIo,
     timeout: Duration,
     next_request: AtomicU64,
 }
 
-#[allow(
-    dead_code,
-    reason = "computer use (plan task D04) builds this prompt per desktop turn"
-)]
 impl GatewayApprovalPrompt {
     pub fn new(io: DesktopTurnIo) -> Self {
         Self::with_timeout(io, DESKTOP_APPROVAL_TIMEOUT)
@@ -590,14 +566,100 @@ impl GatewayDesktopSetup {
     }
 }
 
+struct GatewayDesktopUi {
+    io: DesktopTurnIo,
+    host: Arc<DesktopSessionHost>,
+}
+
+#[async_trait::async_trait]
+impl hermes_tools::desktop_ui::DesktopUi for GatewayDesktopUi {
+    fn emit(&self, event: &str, payload: Value) -> bool {
+        self.io.emit(event, payload)
+    }
+
+    async fn ask(&self, method: &str, payload: Value, timeout: Duration) -> Result<Value, String> {
+        self.io
+            .ask(method, payload, timeout)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    fn owns_terminal(&self, process_id: &str) -> bool {
+        self.host.owns_open_view(process_id)
+    }
+}
+
+struct GatewayComputerUseHost {
+    host: Arc<DesktopSessionHost>,
+    seat_id: String,
+    prompt: GatewayApprovalPrompt,
+}
+
+#[async_trait::async_trait]
+impl hermes_tools::computer_use::ComputerUseHost for GatewayComputerUseHost {
+    fn profile_home(&self) -> &Path {
+        self.host.profile_home()
+    }
+
+    fn session_id(&self) -> &str {
+        self.host.session_id()
+    }
+
+    fn seat_id(&self) -> &str {
+        &self.seat_id
+    }
+
+    fn agent_lease_epoch(&self) -> Result<u64, String> {
+        self.host.agent_lease_epoch()
+    }
+
+    fn prompt(&self) -> &dyn ApprovalPrompt {
+        &self.prompt
+    }
+}
+
+struct GatewayReactionWriter {
+    profile_home: PathBuf,
+    session_id: String,
+}
+
+#[async_trait::async_trait]
+impl hermes_tools::desktop_ui::DesktopReactionWriter for GatewayReactionWriter {
+    async fn set_reaction(
+        &self,
+        row_id: Option<i64>,
+        messages_back: u64,
+        emoji: &str,
+    ) -> Result<Option<hermes_tools::desktop_ui::ReactionWriteResult>, String> {
+        let home = self.profile_home.clone();
+        let session_id = self.session_id.clone();
+        let emoji = emoji.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let holder =
+                hermes_store::StoreHolder::open_own_db(&home).map_err(|e| e.to_string())?;
+            let sid = hermes_contracts::SessionId::new(session_id);
+            let outcome = holder
+                .set_desktop_agent_reaction(&sid, row_id, messages_back, &emoji)
+                .map_err(|e| e.to_string())?;
+            Ok(outcome.map(|(row_id, role, reactions)| {
+                hermes_tools::desktop_ui::ReactionWriteResult {
+                    row_id,
+                    role,
+                    reactions,
+                }
+            }))
+        })
+        .await
+        .map_err(|e| format!("reaction write task failed: {e}"))?
+    }
+}
+
 impl DesktopTurnSetup for GatewayDesktopSetup {
-    /// Install this turn's desktop tools and attach the session's
-    /// terminal output sink. Computer use (plan task D04, on a
-    /// verified seat only) and the desktop UI suite (D08) register
-    /// here on this turn's registry; this build has neither registrar,
-    /// so a desktop turn adds no tools yet. A host that expired before
-    /// the turn started refuses it.
-    fn install(&self, _registry: &HermesToolRegistry) -> Result<(), String> {
+    /// Install this turn's desktop tools (base UI, preview, appearance,
+    /// opt-in reactions, and computer use on verified seats only) and
+    /// attach the session's terminal output sink. A host that expired
+    /// before the turn started refuses it.
+    fn install(&self, registry: &HermesToolRegistry) -> Result<(), String> {
         if self.host.is_expired() {
             self.host.clear_output_sink();
             return Err(
@@ -606,6 +668,41 @@ impl DesktopTurnSetup for GatewayDesktopSetup {
             );
         }
         self.host.attach_output_sink(self.io.clone());
+
+        let config = hermes_agent::policy::read_profile_config(self.host.profile_home()).value;
+        let ui: Arc<dyn hermes_tools::desktop_ui::DesktopUi> = Arc::new(GatewayDesktopUi {
+            io: self.io.clone(),
+            host: self.host.clone(),
+        });
+        registry
+            .register_desktop_ui_base(ui.clone(), &config)
+            .map_err(|e| format!("register desktop_ui_base failed: {e}"))?;
+        registry
+            .register_desktop_preview(ui.clone(), None)
+            .map_err(|e| format!("register desktop_preview failed: {e}"))?;
+        registry
+            .register_desktop_appearance(ui.clone(), &config)
+            .map_err(|e| format!("register desktop_appearance failed: {e}"))?;
+        let reaction_writer: Arc<dyn hermes_tools::desktop_ui::DesktopReactionWriter> =
+            Arc::new(GatewayReactionWriter {
+                profile_home: self.host.profile_home().to_path_buf(),
+                session_id: self.host.session_id().to_owned(),
+            });
+        registry
+            .register_desktop_reaction(ui, reaction_writer, &config)
+            .map_err(|e| format!("register desktop_reaction failed: {e}"))?;
+        if let Ok(seat) = self.host.computer_use_readiness() {
+            let cua_host: Arc<dyn hermes_tools::computer_use::ComputerUseHost> =
+                Arc::new(GatewayComputerUseHost {
+                    host: self.host.clone(),
+                    seat_id: seat.id().to_owned(),
+                    prompt: GatewayApprovalPrompt::new(self.io.clone()),
+                });
+            let cua_config = hermes_tools::computer_use::CuaConfig::from_config(&config);
+            registry
+                .register_computer_use(cua_host, cua_config)
+                .map_err(|e| format!("register computer_use failed: {e}"))?;
+        }
         Ok(())
     }
 
