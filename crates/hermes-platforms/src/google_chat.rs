@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod auth;
+pub mod pull;
 
 /// Platform id for this adapter (upstream plugin name).
 pub const PLATFORM: &str = "google_chat";
@@ -503,6 +504,7 @@ pub struct GoogleChatAdapter {
     transport: Arc<dyn HttpTransport>,
     config: GoogleChatConfig,
     tokens: Option<Arc<auth::ServiceAccountTokens>>,
+    pull: Option<Arc<pull::PullState>>,
     inbox: Arc<Inbox>,
     intake: WebhookIntake,
     closed: AtomicBool,
@@ -519,6 +521,7 @@ impl GoogleChatAdapter {
             transport,
             config,
             tokens: None,
+            pull: None,
             inbox: Arc::new(Inbox::default()),
             intake: WebhookIntake::new(HTTP_INTAKE_CAPACITY),
             closed: AtomicBool::new(false),
@@ -530,6 +533,15 @@ impl GoogleChatAdapter {
     /// bearer resolution when no static `access_token` is configured.
     pub fn with_tokens(mut self, tokens: Arc<auth::ServiceAccountTokens>) -> Self {
         self.tokens = Some(tokens);
+        self
+    }
+
+    /// Attach a Pub/Sub [`pull::PullState`] so [`PlatformAdapter::next_event`],
+    /// [`PlatformAdapter::settled`], [`PlatformAdapter::quiesce`], and
+    /// [`PlatformAdapter::shutdown`] operate on the pull queue instead of
+    /// HTTP [`WebhookIntake`].
+    pub fn with_pull(mut self, pull: Arc<pull::PullState>) -> Self {
+        self.pull = Some(pull);
         self
     }
 
@@ -744,21 +756,35 @@ impl PlatformAdapter for GoogleChatAdapter {
     }
 
     async fn next_event(&self) -> Option<Event> {
-        self.intake.next().await
+        if let Some(pull) = self.pull.as_ref() {
+            pull.next().await
+        } else {
+            self.intake.next().await
+        }
     }
 
     async fn settled(&self, event_id: &str, accepted: bool) {
-        self.intake.settled(event_id, accepted);
+        if let Some(pull) = self.pull.as_ref() {
+            pull.settled(event_id, accepted);
+        } else {
+            self.intake.settled(event_id, accepted);
+        }
     }
 
     async fn quiesce(&self) -> Result<(), AdapterError> {
         self.closed.store(true, Ordering::Relaxed);
+        if let Some(pull) = self.pull.as_ref() {
+            pull.close();
+        }
         self.intake.close();
         Ok(())
     }
 
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        if let Some(pull) = self.pull.as_ref() {
+            pull.close();
+        }
         self.intake.close();
         self.inbox.close();
         self.inbox.clear();

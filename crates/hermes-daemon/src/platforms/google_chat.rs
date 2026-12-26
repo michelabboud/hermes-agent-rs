@@ -1,4 +1,4 @@
-//! Google Chat platform factory (HTTP events callback and OAuth replies).
+//! Google Chat platform factory (HTTP events callback, Pub/Sub pull, and OAuth replies).
 //!
 //! **Inputs.** Only the profile's `config.yaml` (`platforms.google_chat`)
 //! and its isolated secrets are read — never the process environment or
@@ -29,12 +29,14 @@ use hermes_gateway::PlatformAdapter;
 use hermes_gateway::admission::{PlatformAdmission, parse_allowlist};
 use hermes_platforms::google_chat::auth::{GoogleIdTokens, ServiceAccountTokens};
 use hermes_platforms::google_chat::{
-    GoogleChatAdapter, GoogleChatConfig, PLATFORM, parse_pubsub_push_event,
+    GoogleChatAdapter, GoogleChatConfig, PLATFORM, parse_pubsub_push_event, pull,
 };
 use hermes_platforms::transport::HttpTransport;
 use serde_json::{Value, json};
 
-use super::other::{DEFAULT_BODY_LIMIT, enabled, guard_routes, hook_path, setting, transport};
+use super::other::{
+    DEFAULT_BODY_LIMIT, WorkerAdapter, enabled, guard_routes, hook_path, setting, transport,
+};
 use super::{Binding, Boot, ReplyMode, dm_rule};
 
 /// The profile name is not a valid literal segment.
@@ -44,9 +46,10 @@ pub const ERR_NOT_CONFIGURED: &str =
     "google_chat: configure http_events_url, http_events_service_account_email, and credentials";
 /// Service-account JSON or file path was refused.
 pub const ERR_CREDENTIALS: &str = "google_chat: service account credential is invalid";
-/// Pub/Sub pull mode is not wired in this step (enabled by P03-05a).
-pub const ERR_PULL_NOT_YET: &str =
-    "google_chat: Pub/Sub pull subscription mode is not yet enabled; configure http_events_url";
+/// Pub/Sub pull subscription name is malformed or does not match `project_id`.
+pub const ERR_SUBSCRIPTION: &str = "google_chat: subscription_name must match projects/<project>/subscriptions/<sub> and match project_id";
+/// Pub/Sub pull mode requires service-account OAuth credentials.
+pub const ERR_PULL_CREDENTIALS: &str = "google_chat: Pub/Sub pull mode requires service_account_json or GOOGLE_APPLICATION_CREDENTIALS";
 /// `allow_all_users` / `GOOGLE_CHAT_ALLOW_ALL_USERS` is not a boolean.
 pub const ERR_ALLOW_ALL: &str =
     "google_chat: allow_all_users or GOOGLE_CHAT_ALLOW_ALL_USERS must be true or false";
@@ -165,8 +168,69 @@ fn build_inner(
         };
     }
 
-    if subscription_name.is_some() && http_events_url.is_none() {
-        return Err(ERR_PULL_NOT_YET);
+    if let Some(sub_raw) = subscription_name.as_deref()
+        && http_events_url.is_none()
+    {
+        let (resolved_project, normalized_sub) =
+            pull::validate_subscription(sub_raw, project_id.as_deref())
+                .map_err(|_| ERR_SUBSCRIPTION)?;
+        let sa_value = sa_setting.as_deref().ok_or(ERR_PULL_CREDENTIALS)?;
+        let http = match injected_http {
+            Some(http) => http,
+            None => transport()?,
+        };
+        let tokens = Arc::new(
+            ServiceAccountTokens::from_setting(sa_value, Arc::clone(&http))
+                .map_err(|_| ERR_CREDENTIALS)?,
+        );
+        let config = GoogleChatConfig {
+            api_base,
+            access_token,
+            project_id: Some(resolved_project.clone()),
+            subscription_name: Some(normalized_sub.clone()),
+            http_events_url: None,
+            http_events_audience: None,
+            http_events_service_account_email: None,
+        };
+        let pull_handle = pull::PullHandle::new();
+        let pull_state = pull_handle.state();
+        let adapter = Arc::new(
+            GoogleChatAdapter::new(Arc::clone(&http), config)
+                .with_tokens(Arc::clone(&tokens))
+                .with_pull(Arc::clone(&pull_state)),
+        );
+        let pull_config = pull::PullConfig::new(normalized_sub, tokens);
+        let worker = Arc::new(WorkerAdapter::new(Arc::clone(&adapter), move |_inner| {
+            Box::pin(async move {
+                pull::run_pull_loop(pull_config, http, pull_state).await;
+            })
+        }));
+
+        let allowed_users = allowlist(boot);
+        let allow_all_users = allow_all(boot)?;
+        let has_allowlist = !allowed_users.is_empty()
+            || allow_all_users
+            || boot
+                .secrets
+                .get("GATEWAY_ALLOWED_USERS")
+                .is_some_and(|v| !v.trim().is_empty());
+        let dm = dm_rule(boot.config, PLATFORM, has_allowlist)?;
+
+        return Ok(Some(Binding {
+            adapter: worker as Arc<dyn PlatformAdapter>,
+            account: resolved_project,
+            webhook: None,
+            admission: PlatformAdmission {
+                allowed_users,
+                allowed_chats: HashSet::new(),
+                allow_all_users,
+            },
+            home: None,
+            require_mention: false,
+            group_users: HashSet::new(),
+            dm,
+            reply: ReplyMode::First,
+        }));
     }
 
     let config = GoogleChatConfig {
@@ -392,7 +456,7 @@ mod tests {
     use ring::signature::RsaKeyPair;
     use serde_json::{Value, json};
 
-    use super::build_with_transport;
+    use super::{ERR_PULL_CREDENTIALS, ERR_SUBSCRIPTION, build_with_transport};
     use crate::cron_ticker::ProfileInfo;
     use crate::platforms::Boot;
 
@@ -653,5 +717,161 @@ mod tests {
             })
         );
         server.abort();
+    }
+
+    fn fixture_sa_json() -> String {
+        let b64 = FIXTURE_PKCS8_B64.concat();
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        let mut i = 0;
+        while i < b64.len() {
+            let end = (i + 64).min(b64.len());
+            pem.push_str(&b64[i..end]);
+            pem.push('\n');
+            i = end;
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        json!({
+            "type": "service_account",
+            "project_id": "proj-1",
+            "private_key_id": KID,
+            "private_key": pem,
+            "client_email": EXPECTED_EMAIL,
+            "client_id": "1234567890",
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn pull_mode_validates_subscription_and_requires_sa_credentials() {
+        let issued: String = ["tok", "en-pull-oauth"].concat();
+        let issued_handler = issued.clone();
+        let fake = Arc::new(FakeTransport::with_handler(move |req| {
+            if req.url == "https://oauth2.googleapis.com/token" {
+                HttpResponse::json(
+                    200,
+                    &json!({
+                        "access_token": issued_handler,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }),
+                )
+            } else {
+                HttpResponse::json(200, &json!({ "receivedMessages": [] }))
+            }
+        }));
+        let home = tempfile::tempdir().expect("tempdir");
+        let prof = profile(home.path());
+        let secrets = ProfileSecrets::load(&ProcessEnvSnapshot::default(), home.path(), None);
+
+        // Invalid subscription format refused.
+        let bad_sub_cfg = json!({
+            "platforms": {
+                "google_chat": {
+                    "extra": {
+                        "subscription_name": "projects/../subscriptions/bad",
+                        "service_account_json": fixture_sa_json(),
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            build_with_transport(
+                &Boot {
+                    profile: &prof,
+                    config: &bad_sub_cfg,
+                    secrets: &secrets,
+                },
+                fake.clone(),
+            )
+            .err(),
+            Some(ERR_SUBSCRIPTION)
+        );
+
+        // Project mismatch refused.
+        let mismatch_cfg = json!({
+            "platforms": {
+                "google_chat": {
+                    "extra": {
+                        "project_id": "other-proj",
+                        "subscription_name": "projects/proj-1/subscriptions/sub-1",
+                        "service_account_json": fixture_sa_json(),
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            build_with_transport(
+                &Boot {
+                    profile: &prof,
+                    config: &mismatch_cfg,
+                    secrets: &secrets,
+                },
+                fake.clone(),
+            )
+            .err(),
+            Some(ERR_SUBSCRIPTION)
+        );
+
+        // Static access_token alone does not satisfy pull mode OAuth requirement.
+        let static_only: String = ["tok", "en-static-only"].concat();
+        let no_sa_cfg = json!({
+            "platforms": {
+                "google_chat": {
+                    "extra": {
+                        "subscription_name": "projects/proj-1/subscriptions/sub-1",
+                        "access_token": static_only,
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            build_with_transport(
+                &Boot {
+                    profile: &prof,
+                    config: &no_sa_cfg,
+                    secrets: &secrets,
+                },
+                fake.clone(),
+            )
+            .err(),
+            Some(ERR_PULL_CREDENTIALS)
+        );
+
+        // Valid subscription + service account builds a worker binding without webhook.
+        let ok_cfg = json!({
+            "platforms": {
+                "google_chat": {
+                    "extra": {
+                        "subscription_name": "projects/proj-1/subscriptions/sub-1",
+                        "service_account_json": fixture_sa_json(),
+                    }
+                }
+            }
+        });
+        let binding = build_with_transport(
+            &Boot {
+                profile: &prof,
+                config: &ok_cfg,
+                secrets: &secrets,
+            },
+            fake.clone(),
+        )
+        .expect("pull factory ok")
+        .expect("pull binding present");
+        assert!(binding.webhook.is_none());
+        assert_eq!(binding.account, "proj-1");
+
+        binding.adapter.start().await.expect("worker starts");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        binding.adapter.quiesce().await.expect("quiesce ok");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), binding.adapter.next_event())
+                .await
+                .expect("next_event finishes after quiesce")
+                .is_none()
+        );
+        binding.adapter.shutdown().await;
     }
 }
