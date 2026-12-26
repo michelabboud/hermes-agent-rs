@@ -13,7 +13,10 @@
 //! params normalise through [`extract_text`], outbound `send`
 //! fulfils the oldest pending reply for a context.
 
+pub mod peer;
+
 use crate::common::{Inbox, json_str, malformed, now_iso8601, now_unix_secs};
+use hermes_gateway::messaging::{Event, Kind, Limits};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -417,6 +420,7 @@ pub struct A2aAdapter {
     config: A2aConfig,
     inbox: Arc<Inbox>,
     pending: Mutex<PendingReplies>,
+    peer_state: Arc<peer::PeerState>,
     closed: AtomicBool,
 }
 
@@ -427,6 +431,7 @@ impl A2aAdapter {
             config,
             inbox: Arc::new(Inbox::default()),
             pending: Mutex::new(PendingReplies::new()),
+            peer_state: Arc::new(peer::PeerState::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -532,6 +537,27 @@ impl PlatformAdapter for A2aAdapter {
                 "a2a adapter shut down".to_owned(),
             ));
         }
+        if peer::is_managed_chat(&msg.chat_id) {
+            let reply_to = msg
+                .reply_to
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(peer::stale_error)?;
+            if msg.text.len() > peer::MAX_REPLY_TEXT_BYTES {
+                self.peer_state
+                    .fail_active(&msg.chat_id, reply_to, peer::OVERSIZE_TEXT);
+                return Err(peer::oversize_error());
+            }
+            return match self
+                .peer_state
+                .complete(&msg.chat_id, reply_to, msg.text.clone())
+            {
+                peer::CompleteKind::Completed => Ok(crate::common::now_millis_string()),
+                peer::CompleteKind::Already | peer::CompleteKind::Missing => {
+                    Err(peer::stale_error())
+                }
+            };
+        }
         // Python records the reply against the context's oldest waiter
         // and always reports success with an ms-timestamp message id.
         self.pending
@@ -541,12 +567,40 @@ impl PlatformAdapter for A2aAdapter {
         Ok(crate::common::now_millis_string())
     }
 
+    fn limits(&self) -> Limits {
+        Limits {
+            text: peer::MAX_REPLY_TEXT_BYTES,
+            caption: 0,
+            utf16: false,
+            max_parts: Some(1),
+        }
+    }
+
     async fn next_inbound(&self) -> Option<InboundMessage> {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        while let Some(msg) = self.inbox.next().await {
+            if !msg.timestamp.is_finite() {
+                continue;
+            }
+            let mut event = Event::legacy(msg);
+            event.route.kind = Kind::Dm;
+            return Some(event);
+        }
+        None
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.peer_state.close_all();
+        self.inbox.close();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.peer_state.close_all();
         self.inbox.close();
         self.inbox.clear();
         self.pending.lock().expect("lock").by_context.clear();
