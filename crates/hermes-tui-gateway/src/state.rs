@@ -8,6 +8,8 @@
 //! flags truncated replays, and a per-process replay epoch. This crate
 //! owns no database file; all state is in memory (hard constraint 1).
 
+pub mod connection_ops;
+
 use crate::inventory::SERVER_REQUEST_METHODS;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,8 +23,16 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// Published to clients by `client.capabilities` and
 /// `gateway.capabilities`; anything else is refused before a frame is
 /// sent ([`DesktopUnavailable::MethodNotAllowed`]).
-pub const DESKTOP_REQUEST_METHODS: &[&str] =
-    &["approval", "preview.read", "terminal.read", "window.read"];
+pub const DESKTOP_REQUEST_METHODS: &[&str] = &[
+    "approval",
+    "preview.act",
+    "preview.read",
+    "terminal.read",
+    "theme.apply",
+    "theme.pick",
+    "tour",
+    "window.read",
+];
 
 /// Process-wide bound on desktop requests awaiting an answer. A turn
 /// raises them one at a time, so this only trips on a runaway caller;
@@ -748,6 +758,8 @@ struct Inner {
     desktop_sessions: HashSet<String>,
     /// Desktop request id -> the waiting caller.
     desktop_waiters: HashMap<String, oneshot::Sender<DesktopOutcome>>,
+    /// Session id -> live (or last settled) interactive connection operation.
+    connection_ops: HashMap<String, connection_ops::ConnectionOp>,
 }
 
 /// Admitted turn waiting to run on a blocking worker.
@@ -1034,6 +1046,7 @@ impl AppState {
                 e.session_id == session_id && e.owner != Some(peer)
             });
             Self::withdraw_desktop(inner, stale, DesktopUnavailable::Superseded);
+            connection_ops::cancel_session_op_locked(inner, session_id, true, false);
         }
         moved
     }
@@ -1299,6 +1312,7 @@ impl AppState {
         inner.desktop_sessions.remove(session_id);
         let open = Self::desktop_ids_for_session(&inner, session_id);
         Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::SessionClosed);
+        connection_ops::cancel_session_op_locked(&mut inner, session_id, true, false);
         drop(inner);
         self.responder.desktop_session_ended(session_id);
         Ok(Some(session.messages))
@@ -1577,6 +1591,7 @@ impl AppState {
             // earlier turn: new calls need fresh approval.
             let stale = Self::desktop_ids_for_session(&inner, session_id);
             Self::withdraw_desktop(&mut inner, stale, DesktopUnavailable::Superseded);
+            connection_ops::cancel_session_op_locked(&mut inner, session_id, false, emit_live);
             let stamped = Self::stamp_event(
                 &mut inner,
                 &self.config,
@@ -1744,6 +1759,7 @@ impl AppState {
                 .unwrap_or_default();
             let open = Self::desktop_ids_for_session(&inner, session_id);
             Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::Cancelled);
+            connection_ops::cancel_session_op_locked(&mut inner, session_id, false, true);
             (resolved, emit_live)
         };
         self.responder.cancel(session_id);
@@ -2023,6 +2039,7 @@ impl AppState {
             inner.owners.retain(|_, owner| *owner != peer);
             let open = Self::desktop_ids_where(&inner, |e| e.owner == Some(peer));
             Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::OwnerDisconnected);
+            connection_ops::cancel_peer_ops_locked(&mut inner, peer);
             ended
         };
         // Outside the lock: the responder may tear down hosts.

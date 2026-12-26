@@ -223,6 +223,9 @@ fn dispatch_method(
         "clarify.lock" => clarify_lock(method, params, state),
         "clarify.respond" => clarify_respond(method, params, state),
         "approval.respond" => approval_respond(method, params, state, caller),
+        "connection.respond" => connection_respond(method, params, state, caller),
+        "connectors.operation.status" => connectors_operation_status(method, params, state, caller),
+        "connectors.operation.wake" => connectors_operation_wake(method, params, state, caller),
         _ if method.starts_with("plugin.") => Err(not_implemented(method)),
         _ if is_inventoried(method) => Err(not_implemented(method)),
         _ => Err(unknown_method(method)),
@@ -1049,6 +1052,39 @@ fn approval_respond(
         return Ok(json!({"ok": true, "status": "answered"}));
     }
     Err(RpcError::session_not_found())
+}
+
+fn connection_respond(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(method, params, &["owner", "op_id", "result", "profile"])?;
+    state.check_profile(params.get("profile"))?;
+    state.respond_connection_op(caller, params)
+}
+
+fn connectors_operation_status(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(method, params, &["owner", "op_id", "profile"])?;
+    state.check_profile(params.get("profile"))?;
+    state.connection_op_status(caller, params)
+}
+
+fn connectors_operation_wake(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(method, params, &["owner", "op_id", "profile"])?;
+    state.check_profile(params.get("profile"))?;
+    state.wake_connection_op(caller, params)
 }
 
 #[cfg(test)]

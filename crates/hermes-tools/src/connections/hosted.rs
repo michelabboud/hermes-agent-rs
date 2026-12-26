@@ -14,7 +14,9 @@
 //! the model-visible result.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hermes_contracts::ContractsResult;
 use serde_json::{Map, Value, json};
@@ -31,6 +33,151 @@ use crate::registry::{HermesToolRegistry, ToolHandler, handler_fn};
 /// [`HermesToolRegistry::register_manage_connections`] registration
 /// proves the grant once, at registration.
 pub type ConnectorScope = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Result of polling one vendor account during an interactive
+/// connection operation (`managed._status_for`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountPollStatus {
+    /// Authorization is still in progress.
+    Pending,
+    /// Vendor account is active; target settles `connected`.
+    Active,
+    /// Vendor authorization failed, was revoked, or went inactive.
+    Failed { reason: String },
+    /// The connect link TTL expired (`Actor::clock`).
+    Expired,
+}
+
+/// Error returned while polling one vendor account.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccountPollError {
+    /// Principal-wide HTTP 429: park every live target for at least
+    /// `retry_after`.
+    RateLimited { retry_after: Duration },
+    /// Transient or route error; retried on a later tick.
+    Unavailable(String),
+}
+
+/// Outcome of one interactive card-host wait tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardWaitOutcome {
+    /// Tick elapsed normally; poll live targets again.
+    Tick,
+    /// Browser return (`connectors.operation.wake`) fired; poll now.
+    Woken,
+    /// Operation settled externally (`continue`, `all_resolved`,
+    /// `deadline`, or `interrupt`).
+    Settled {
+        reason: String,
+        /// Optional composer text entered on a `display` card.
+        said: Option<String>,
+        /// Target states decided by the card (e.g. `skipped`).
+        target_states: HashMap<String, String>,
+    },
+}
+
+/// Per-target snapshot sent to the interactive card transport only.
+/// `connect_url` rides here and never reaches the model transcript.
+#[derive(Clone)]
+pub struct CardTargetSnapshot {
+    pub name: String,
+    pub kind: String,
+    pub action: String,
+    pub state: String,
+    pub alias: Option<String>,
+    pub detail: String,
+    pub connect_url: Option<String>,
+}
+
+impl fmt::Debug for CardTargetSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CardTargetSnapshot")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("action", &self.action)
+            .field("state", &self.state)
+            .field("alias", &self.alias)
+            .field("detail", &self.detail)
+            .field(
+                "connect_url",
+                &self.connect_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Initial `connection.request` payload sent only to the owning card peer.
+#[derive(Debug, Clone)]
+pub struct CardRequestPayload {
+    pub op_id: String,
+    pub seq: u64,
+    pub deadline_at: f64,
+    pub timeout_seconds: f64,
+    pub targets: Vec<CardTargetSnapshot>,
+    pub tool_call_id: Option<String>,
+    /// Present on `display` operations, which have no targets.
+    pub display_suggested: Option<Vec<String>>,
+}
+
+/// `connection.update` frame sent only to the owning card peer.
+#[derive(Debug, Clone)]
+pub struct CardUpdatePayload {
+    pub op_id: String,
+    pub seq: u64,
+    pub deadline_at: f64,
+    pub settled: bool,
+    pub settled_at: Option<f64>,
+    pub settled_by: Option<String>,
+    pub targets: Vec<CardTargetSnapshot>,
+    pub target: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub actor: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Interactive desktop/TUI card host for hosted `manage_connections`
+/// calls (plan 08 C3b).
+///
+/// When `Some`, connect/reconnect send links strictly to this card
+/// transport and return only settled target states (no `connect_url`,
+/// no `connection_id`) to the model transcript; `display` opens the
+/// 300-second directory card when [`Self::supports_display`] is true.
+/// When `None`, `manage_connections` keeps detached C3 mode unchanged.
+#[async_trait::async_trait]
+pub trait ConnectionCardHost: Send + Sync {
+    /// Optional originating tool call id so the card binds to its row.
+    fn tool_call_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether this surface renders the `display` directory card.
+    fn supports_display(&self) -> bool {
+        false
+    }
+
+    /// Emit `connection.request` directly to the owning card peer.
+    async fn emit_request(&self, payload: CardRequestPayload) -> Result<(), String>;
+
+    /// Emit `connection.update` directly to the owning card peer.
+    async fn emit_update(&self, payload: CardUpdatePayload) -> Result<(), String>;
+
+    /// Wait up to `tick` (bounded by `deadline_at`) for a wake or settle.
+    async fn wait_tick(&self, op_id: &str, deadline_at: f64, tick: Duration) -> CardWaitOutcome;
+
+    /// Release operation state and waiters once settled or aborted.
+    async fn close_operation(&self, _op_id: &str) {}
+
+    /// Optional per-account status reader for the 1-second watcher.
+    /// `Ok(None)` falls back to reading `gateway.accounts()`.
+    async fn read_account_status(
+        &self,
+        _connection_id: &str,
+        _timeout: Duration,
+    ) -> Result<Option<AccountPollStatus>, AccountPollError> {
+        Ok(None)
+    }
+}
 
 impl HermesToolRegistry {
     /// Register `manage_connections` over a hosted connector
@@ -54,18 +201,45 @@ impl HermesToolRegistry {
         gateway: Arc<ConnectorGateway>,
         available: ConnectorScope,
     ) -> ContractsResult<()> {
+        self.register_manage_connections_with_card_host(gateway, available, None)
+    }
+
+    /// [`Self::register_manage_connections_with_scope`] with an
+    /// optional interactive [`ConnectionCardHost`] (plan 08 C3b).
+    /// `Some(card_host)` routes connect/reconnect links only to the
+    /// card transport and omits `connect_url` from the model result;
+    /// `None` preserves detached C3 behavior verbatim.
+    pub fn register_manage_connections_with_card_host(
+        &self,
+        gateway: Arc<ConnectorGateway>,
+        available: ConnectorScope,
+        card_host: Option<Arc<dyn ConnectionCardHost>>,
+    ) -> ContractsResult<()> {
         self.register_with_handler(
             super::manage_connections_spec(),
-            hosted_handler(gateway, available),
+            hosted_handler_with_card_host(gateway, available, card_host),
         )
     }
 }
 
-fn hosted_handler(gateway: Arc<ConnectorGateway>, available: ConnectorScope) -> ToolHandler {
+fn hosted_handler_with_card_host(
+    gateway: Arc<ConnectorGateway>,
+    available: ConnectorScope,
+    card_host: Option<Arc<dyn ConnectionCardHost>>,
+) -> ToolHandler {
     handler_fn(move |args: Value| {
         let gateway = gateway.clone();
         let available = available.clone();
-        async move { manage_connections_payload(args, &gateway, &available).await }
+        let card_host = card_host.clone();
+        async move {
+            manage_connections_payload_with_card_host(
+                args,
+                &gateway,
+                &available,
+                card_host.as_deref(),
+            )
+            .await
+        }
     })
 }
 
@@ -75,6 +249,8 @@ const STATUS_HINT: &str = "connected=false means calls to that connector will re
 const OFF_DESKTOP_NOTE: &str = "The connector card shows only in the Hermes desktop app. Tell the user to connect apps from the desktop app or the portal.";
 /// Exact upstream no-card note (`managed._no_card_result`).
 const NO_CARD_NOTE: &str = "Show each connect_url to the user; they open it in a browser to authorize. Ask them to tell you when they are done, then check with action 'status'. Do not call connect again for the same app.";
+/// Exact upstream interactive-card note (`managed.NOTE`).
+const INTERACTIVE_CARD_NOTE: &str = "Settled once. connected → use the app now; skipped → the user chose Not now, do not connect it or route around it; not_connected → ask the user what to do, never re-mint on your own. A later request from the USER for that same app is not a re-ask — run it. If you named an account, tell the user its name and that they can rename it.";
 /// Appended to the no-card note when the call named an account.
 const NO_CARD_NAMED_SUFFIX: &str =
     " You named this account: tell the user its name and that they can rename it.";
@@ -83,6 +259,13 @@ const SESSION_UNAVAILABLE: &str = "Connectors are not available in this session.
 /// Connect-link lifetime (`operation.OPERATION_DEADLINE_SECONDS`): a
 /// link lives ten minutes, so the operation deadline does too.
 const OPERATION_LIFETIME_SECONDS: f64 = 600.0;
+/// Desktop connector directory card wait (`manage_connections` `display`).
+const DISPLAY_LIFETIME_SECONDS: f64 = 300.0;
+/// Watcher tick cadence (`managed.WATCH_TICK_SECONDS`).
+const WATCH_TICK_SECONDS: f64 = 1.0;
+/// Per-read timeout bounds (`managed._MIN_READ_SECONDS` / `_MAX_READ_SECONDS`).
+const MIN_READ_SECONDS: f64 = 1.0;
+const MAX_READ_SECONDS: f64 = 10.0;
 
 /// Upstream's catch-all wrapper for a gateway failure
 /// (`managed.run_managed_action`): the C2 client's errors are
@@ -98,10 +281,11 @@ fn gateway_failed(error: &str) -> String {
 /// unavailable error (the backend lands with C5), recheck the
 /// hosted scope, then run the hosted action. Failures are
 /// `{error}` payloads — upstream `tool_error` semantics.
-async fn manage_connections_payload(
+async fn manage_connections_payload_with_card_host(
     args: Value,
     gateway: &ConnectorGateway,
     available: &ConnectorScope,
+    card_host: Option<&dyn ConnectionCardHost>,
 ) -> Result<Value, Value> {
     let request = parse_connection_request(&args).map_err(|error| json!({"error": error}))?;
     if matches!(
@@ -122,15 +306,28 @@ async fn manage_connections_payload(
         return Err(json!({"error": SESSION_UNAVAILABLE}));
     }
     let outcome = match request.action {
-        ConnectionAction::Display => match status_result(gateway, &[]).await {
-            Ok(mut result) => {
-                if let Value::Object(map) = &mut result {
-                    map.insert("note".to_string(), json!(OFF_DESKTOP_NOTE));
+        ConnectionAction::Display => {
+            if let Some(host) = card_host
+                && host.supports_display()
+            {
+                let suggested: Vec<String> = request
+                    .hosted
+                    .iter()
+                    .map(|target| target.name.clone())
+                    .collect();
+                interactive_display_result(gateway, &suggested, host).await
+            } else {
+                match status_result(gateway, &[]).await {
+                    Ok(mut result) => {
+                        if let Value::Object(map) = &mut result {
+                            map.insert("note".to_string(), json!(OFF_DESKTOP_NOTE));
+                        }
+                        Ok(result)
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(result)
             }
-            Err(error) => Err(error),
-        },
+        }
         ConnectionAction::Status => {
             let slugs: Vec<String> = request
                 .hosted
@@ -144,7 +341,11 @@ async fn manage_connections_payload(
             None => Err(rename_shape_error()),
         },
         ConnectionAction::Connect | ConnectionAction::Reconnect => {
-            no_card_result(gateway, &request).await
+            if let Some(host) = card_host {
+                interactive_card_result(gateway, &request, host).await
+            } else {
+                no_card_result(gateway, &request).await
+            }
         }
         ConnectionAction::Enable | ConnectionAction::Authorize => unreachable!("routed above"),
     };
@@ -406,6 +607,7 @@ struct OpTarget {
     state: String,
     detail: String,
     connect_url: Option<String>,
+    next_read_at: f64,
 }
 
 /// The detached operation (`operation.ConnectionOperation`): minted
@@ -493,6 +695,7 @@ async fn no_card_result(
                 state: "pending".to_string(),
                 detail: String::new(),
                 connect_url: None,
+                next_read_at: 0.0,
             })
             .collect(),
     };
@@ -525,6 +728,483 @@ async fn no_card_result(
             .collect::<Vec<_>>(),
         "note": note,
     }))
+}
+
+fn target_is_resolved(state: &str) -> bool {
+    matches!(state, "connected" | "skipped")
+}
+
+fn target_is_live(state: &str) -> bool {
+    matches!(state, "pending" | "initiated")
+}
+
+fn all_targets_resolved(operation: &Operation) -> bool {
+    !operation.targets.is_empty()
+        && operation
+            .targets
+            .iter()
+            .all(|target| target_is_resolved(&target.state))
+}
+
+fn card_target_snapshots(operation: &Operation, action: &str) -> Vec<CardTargetSnapshot> {
+    operation
+        .targets
+        .iter()
+        .map(|target| CardTargetSnapshot {
+            name: target.name.clone(),
+            kind: "connector".to_string(),
+            action: action.to_string(),
+            state: target.state.clone(),
+            alias: target.alias.clone().filter(|text| !text.is_empty()),
+            detail: target.detail.clone(),
+            connect_url: target.connect_url.clone(),
+        })
+        .collect()
+}
+
+fn op_target_snapshot_model(target: &OpTarget, action: &str) -> Value {
+    let mut row = json!({
+        "name": target.name,
+        "kind": "connector",
+        "action": action,
+        "state": target.state,
+    });
+    if let Value::Object(map) = &mut row {
+        if let Some(alias) = target.alias.as_deref().filter(|text| !text.is_empty()) {
+            map.insert("alias".to_string(), json!(alias));
+        }
+        if !target.detail.is_empty() {
+            map.insert("detail".to_string(), json!(target.detail));
+        }
+    }
+    row
+}
+
+fn settle_operation(operation: &mut Operation, reason: &str) -> (f64, String) {
+    for target in &mut operation.targets {
+        if !target_is_resolved(&target.state) {
+            target.state = "not_connected".to_string();
+        }
+        target.connect_url = None;
+    }
+    operation.seq += 1;
+    (now_seconds(), reason.to_string())
+}
+
+fn make_update_payload(
+    operation: &Operation,
+    action: &str,
+    settled_at: Option<f64>,
+    settled_by: Option<&str>,
+    change: Option<(&str, &str, &str, &str, &str)>,
+) -> CardUpdatePayload {
+    let (target, from, to, actor, detail) = match change {
+        Some((t, f, to_s, a, d)) => (
+            Some(t.to_string()),
+            Some(f.to_string()),
+            Some(to_s.to_string()),
+            Some(a.to_string()),
+            Some(d.to_string()),
+        ),
+        None => (None, None, None, None, None),
+    };
+    CardUpdatePayload {
+        op_id: operation.op_id.clone(),
+        seq: operation.seq,
+        deadline_at: operation.deadline_at,
+        settled: settled_at.is_some(),
+        settled_at,
+        settled_by: settled_by.map(str::to_string),
+        targets: card_target_snapshots(operation, action),
+        target,
+        from,
+        to,
+        actor,
+        detail,
+    }
+}
+
+async fn poll_account_status(
+    gateway: &ConnectorGateway,
+    card_host: &dyn ConnectionCardHost,
+    connection_id: &str,
+    timeout: Duration,
+) -> Result<AccountPollStatus, AccountPollError> {
+    match card_host.read_account_status(connection_id, timeout).await {
+        Ok(Some(status)) => Ok(status),
+        Err(error) => Err(error),
+        Ok(None) => {
+            let rows = gateway.accounts().await.map_err(|error| {
+                if error.contains("HTTP 429") {
+                    AccountPollError::RateLimited {
+                        retry_after: Duration::from_secs(5),
+                    }
+                } else {
+                    AccountPollError::Unavailable(error)
+                }
+            })?;
+            let found = rows.as_array().and_then(|arr| {
+                arr.iter().find(|row| {
+                    row.get("connectionId").and_then(Value::as_str) == Some(connection_id)
+                })
+            });
+            let Some(row) = found else {
+                return Ok(AccountPollStatus::Pending);
+            };
+            let status = row
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase();
+            let reason = row
+                .get("statusReason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Ok(match status.as_str() {
+                "active" => AccountPollStatus::Active,
+                "failed" | "revoked" | "inactive" => AccountPollStatus::Failed { reason },
+                "expired" => AccountPollStatus::Expired,
+                _ => AccountPollStatus::Pending,
+            })
+        }
+    }
+}
+
+/// Interactive card connect/reconnect flow (plan 08 C3b):
+/// - Connect URLs ride only on `card_host.emit_request` / `emit_update`.
+/// - Polls accounts at 1-second cadence with `[1s, 10s]` bounded read
+///   timeouts and respects principal-wide 429 `Retry-After`.
+/// - Returns only settled target states to the model transcript, never
+///   `connect_url` or `connection_id`.
+async fn interactive_card_result(
+    gateway: &ConnectorGateway,
+    request: &super::ConnectionRequest,
+    card_host: &dyn ConnectionCardHost,
+) -> Result<Value, String> {
+    let action = action_word(request.action);
+    if request.hosted.is_empty() {
+        return Err(format!(
+            "'{action}' requires 'connectors': the connector slugs to authorize \
+             (e.g. [\"gmail\"]). Use action 'status' to list them."
+        ));
+    }
+    let created_at = now_seconds();
+    let mut operation = Operation {
+        op_id: new_op_id(),
+        seq: 0,
+        deadline_at: created_at + OPERATION_LIFETIME_SECONDS,
+        targets: request
+            .hosted
+            .iter()
+            .map(|target| OpTarget {
+                name: target.name.clone(),
+                alias: target.alias.clone(),
+                repair_id: None,
+                connection_id: None,
+                state: "pending".to_string(),
+                detail: String::new(),
+                connect_url: None,
+                next_read_at: 0.0,
+            })
+            .collect(),
+    };
+    prepare(gateway, &mut operation, request.action, request.force)
+        .await
+        .map_err(|error| gateway_failed(&error))?;
+
+    let (settled_at, settled_by) = if all_targets_resolved(&operation) {
+        settle_operation(&mut operation, "all_resolved")
+    } else {
+        let req_payload = CardRequestPayload {
+            op_id: operation.op_id.clone(),
+            seq: operation.seq,
+            deadline_at: operation.deadline_at,
+            timeout_seconds: OPERATION_LIFETIME_SECONDS,
+            targets: card_target_snapshots(&operation, action),
+            tool_call_id: card_host.tool_call_id(),
+            display_suggested: None,
+        };
+        if let Err(error) = card_host.emit_request(req_payload).await {
+            card_host.close_operation(&operation.op_id).await;
+            return Err(format!("Failed to open connection card: {error}"));
+        }
+        let mut final_settle: Option<(f64, String)> = None;
+        while final_settle.is_none() {
+            if now_seconds() >= operation.deadline_at {
+                let (at, by) = settle_operation(&mut operation, "deadline");
+                let update = make_update_payload(&operation, action, Some(at), Some(&by), None);
+                let _ = card_host.emit_update(update).await;
+                final_settle = Some((at, by));
+                break;
+            }
+            let tick = Duration::from_secs_f64(WATCH_TICK_SECONDS);
+            match card_host
+                .wait_tick(&operation.op_id, operation.deadline_at, tick)
+                .await
+            {
+                CardWaitOutcome::Settled {
+                    reason,
+                    target_states,
+                    ..
+                } => {
+                    for (name, state) in target_states {
+                        if state == "skipped"
+                            && let Some(idx) = operation.index_of(&name)
+                            && !target_is_resolved(&operation.targets[idx].state)
+                        {
+                            operation.targets[idx].connect_url = None;
+                            operation.transition(idx, "skipped");
+                        }
+                    }
+                    let (at, by) = settle_operation(&mut operation, &reason);
+                    let update = make_update_payload(&operation, action, Some(at), Some(&by), None);
+                    let _ = card_host.emit_update(update).await;
+                    final_settle = Some((at, by));
+                }
+                CardWaitOutcome::Tick | CardWaitOutcome::Woken => {
+                    let mut transport_lost = false;
+                    for idx in 0..operation.targets.len() {
+                        if !target_is_live(&operation.targets[idx].state) {
+                            continue;
+                        }
+                        let now = now_seconds();
+                        if now < operation.targets[idx].next_read_at {
+                            continue;
+                        }
+                        let Some(conn_id) = operation.targets[idx].connection_id.clone() else {
+                            continue;
+                        };
+                        let read_secs =
+                            (operation.deadline_at - now).clamp(MIN_READ_SECONDS, MAX_READ_SECONDS);
+                        let outcome = poll_account_status(
+                            gateway,
+                            card_host,
+                            &conn_id,
+                            Duration::from_secs_f64(read_secs),
+                        )
+                        .await;
+                        match outcome {
+                            Err(AccountPollError::RateLimited { retry_after }) => {
+                                let until =
+                                    now_seconds() + retry_after.as_secs_f64().max(MIN_READ_SECONDS);
+                                for target in &mut operation.targets {
+                                    if target_is_live(&target.state) {
+                                        target.next_read_at = until;
+                                    }
+                                }
+                                break;
+                            }
+                            Err(AccountPollError::Unavailable(_))
+                            | Ok(AccountPollStatus::Pending) => {}
+                            Ok(AccountPollStatus::Active) => {
+                                let name = operation.targets[idx].name.clone();
+                                if operation.targets[idx].state == "pending" {
+                                    operation.transition(idx, "initiated");
+                                    let detail = operation.targets[idx].detail.clone();
+                                    let update = make_update_payload(
+                                        &operation,
+                                        action,
+                                        None,
+                                        None,
+                                        Some((
+                                            &name,
+                                            "pending",
+                                            "initiated",
+                                            "backend_watcher",
+                                            &detail,
+                                        )),
+                                    );
+                                    if card_host.emit_update(update).await.is_err() {
+                                        transport_lost = true;
+                                        break;
+                                    }
+                                }
+                                let from = operation.targets[idx].state.clone();
+                                operation.targets[idx].connect_url = None;
+                                operation.transition(idx, "connected");
+                                let detail = operation.targets[idx].detail.clone();
+                                let update = make_update_payload(
+                                    &operation,
+                                    action,
+                                    None,
+                                    None,
+                                    Some((&name, &from, "connected", "backend_watcher", &detail)),
+                                );
+                                if card_host.emit_update(update).await.is_err() {
+                                    transport_lost = true;
+                                    break;
+                                }
+                            }
+                            Ok(AccountPollStatus::Failed { reason }) => {
+                                let name = operation.targets[idx].name.clone();
+                                if operation.targets[idx].state == "pending" {
+                                    operation.transition(idx, "initiated");
+                                }
+                                let from = operation.targets[idx].state.clone();
+                                operation.targets[idx].connect_url = None;
+                                if !reason.is_empty() {
+                                    operation.targets[idx].detail = reason;
+                                }
+                                operation.transition(idx, "failed");
+                                let detail = operation.targets[idx].detail.clone();
+                                let update = make_update_payload(
+                                    &operation,
+                                    action,
+                                    None,
+                                    None,
+                                    Some((&name, &from, "failed", "backend_watcher", &detail)),
+                                );
+                                if card_host.emit_update(update).await.is_err() {
+                                    transport_lost = true;
+                                    break;
+                                }
+                            }
+                            Ok(AccountPollStatus::Expired) => {
+                                let name = operation.targets[idx].name.clone();
+                                let from = operation.targets[idx].state.clone();
+                                operation.targets[idx].connect_url = None;
+                                operation.transition(idx, "expired");
+                                let detail = operation.targets[idx].detail.clone();
+                                let update = make_update_payload(
+                                    &operation,
+                                    action,
+                                    None,
+                                    None,
+                                    Some((&name, &from, "expired", "clock", &detail)),
+                                );
+                                if card_host.emit_update(update).await.is_err() {
+                                    transport_lost = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if transport_lost {
+                        final_settle = Some(settle_operation(&mut operation, "interrupt"));
+                    } else if all_targets_resolved(&operation) {
+                        let (at, by) = settle_operation(&mut operation, "all_resolved");
+                        let update =
+                            make_update_payload(&operation, action, Some(at), Some(&by), None);
+                        let _ = card_host.emit_update(update).await;
+                        final_settle = Some((at, by));
+                    }
+                }
+            }
+        }
+        card_host.close_operation(&operation.op_id).await;
+        final_settle.unwrap_or_else(|| settle_operation(&mut operation, "interrupt"))
+    };
+
+    Ok(json!({
+        "op_id": operation.op_id,
+        "seq": operation.seq,
+        "deadline_at": operation.deadline_at,
+        "settled_at": settled_at,
+        "settled_by": settled_by,
+        "status": "settled",
+        "targets": operation
+            .targets
+            .iter()
+            .map(|target| op_target_snapshot_model(target, action))
+            .collect::<Vec<_>>(),
+        "note": INTERACTIVE_CARD_NOTE,
+    }))
+}
+
+async fn connected_slugs(gateway: &ConnectorGateway) -> Result<BTreeSet<String>, String> {
+    let listed = gateway.list().await.map_err(|e| gateway_failed(&e))?;
+    Ok(listed
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| item.get("connected").and_then(Value::as_bool) == Some(true))
+        .filter_map(|item| {
+            item.get("connector")
+                .and_then(Value::as_str)
+                .map(|slug| slug.to_lowercase())
+        })
+        .collect())
+}
+
+/// Interactive 300-second `display` directory card (`tools/connectors/display.py`).
+async fn interactive_display_result(
+    gateway: &ConnectorGateway,
+    suggested: &[String],
+    card_host: &dyn ConnectionCardHost,
+) -> Result<Value, String> {
+    let before = connected_slugs(gateway).await?;
+    let op_id = new_op_id();
+    let deadline_at = now_seconds() + DISPLAY_LIFETIME_SECONDS;
+    let req_payload = CardRequestPayload {
+        op_id: op_id.clone(),
+        seq: 0,
+        deadline_at,
+        timeout_seconds: DISPLAY_LIFETIME_SECONDS,
+        targets: Vec::new(),
+        tool_call_id: card_host.tool_call_id(),
+        display_suggested: Some(suggested.to_vec()),
+    };
+    if let Err(error) = card_host.emit_request(req_payload).await {
+        card_host.close_operation(&op_id).await;
+        return Err(format!("Failed to open connector display card: {error}"));
+    }
+    let mut said: Option<String> = None;
+    let settled_by = loop {
+        if now_seconds() >= deadline_at {
+            break "deadline".to_string();
+        }
+        let tick = Duration::from_secs_f64(WATCH_TICK_SECONDS);
+        match card_host.wait_tick(&op_id, deadline_at, tick).await {
+            CardWaitOutcome::Settled {
+                reason,
+                said: user_said,
+                ..
+            } => {
+                said = user_said.filter(|text| !text.trim().is_empty());
+                break reason;
+            }
+            CardWaitOutcome::Tick | CardWaitOutcome::Woken => {}
+        }
+    };
+    let settled_at = now_seconds();
+    let update = CardUpdatePayload {
+        op_id: op_id.clone(),
+        seq: 1,
+        deadline_at,
+        settled: true,
+        settled_at: Some(settled_at),
+        settled_by: Some(settled_by.clone()),
+        targets: Vec::new(),
+        target: None,
+        from: None,
+        to: None,
+        actor: None,
+        detail: None,
+    };
+    let _ = card_host.emit_update(update).await;
+    card_host.close_operation(&op_id).await;
+
+    let after = connected_slugs(gateway).await?;
+    let newly_connected: Vec<String> = after.difference(&before).cloned().collect();
+    let mut out = Map::new();
+    out.insert(
+        "connected".to_string(),
+        Value::Array(after.into_iter().map(Value::String).collect()),
+    );
+    out.insert(
+        "newly_connected".to_string(),
+        Value::Array(newly_connected.into_iter().map(Value::String).collect()),
+    );
+    out.insert("suggested".to_string(), json!(suggested));
+    if let Some(text) = said {
+        out.insert("said".to_string(), json!(text));
+    }
+    if settled_by == "deadline" {
+        out.insert("timed_out".to_string(), json!(true));
+    }
+    Ok(Value::Object(out))
 }
 
 /// Port of `managed._prepare`: connect mints every name; reconnect
@@ -1632,5 +2312,287 @@ mod tests {
             )
         );
         assert_eq!(result["connectors"][0]["connector"], json!("gmail"));
+    }
+
+    struct FakeCardHost {
+        supports_display: bool,
+        requests: Mutex<Vec<CardRequestPayload>>,
+        updates: Mutex<Vec<CardUpdatePayload>>,
+        closed: Mutex<Vec<String>>,
+        waits: Mutex<VecDeque<CardWaitOutcome>>,
+        polls: Mutex<VecDeque<Result<Option<AccountPollStatus>, AccountPollError>>>,
+        polled_ids: Mutex<Vec<String>>,
+    }
+
+    impl FakeCardHost {
+        fn new(
+            supports_display: bool,
+            waits: Vec<CardWaitOutcome>,
+            polls: Vec<Result<Option<AccountPollStatus>, AccountPollError>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                supports_display,
+                requests: Mutex::new(Vec::new()),
+                updates: Mutex::new(Vec::new()),
+                closed: Mutex::new(Vec::new()),
+                waits: Mutex::new(waits.into()),
+                polls: Mutex::new(polls.into()),
+                polled_ids: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ConnectionCardHost for FakeCardHost {
+        fn tool_call_id(&self) -> Option<String> {
+            Some("call-card-1".to_string())
+        }
+
+        fn supports_display(&self) -> bool {
+            self.supports_display
+        }
+
+        async fn emit_request(&self, payload: CardRequestPayload) -> Result<(), String> {
+            self.requests.lock().unwrap().push(payload);
+            Ok(())
+        }
+
+        async fn emit_update(&self, payload: CardUpdatePayload) -> Result<(), String> {
+            self.updates.lock().unwrap().push(payload);
+            Ok(())
+        }
+
+        async fn wait_tick(
+            &self,
+            _op_id: &str,
+            _deadline_at: f64,
+            _tick: Duration,
+        ) -> CardWaitOutcome {
+            self.waits
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(CardWaitOutcome::Settled {
+                    reason: "interrupt".to_string(),
+                    said: None,
+                    target_states: HashMap::new(),
+                })
+        }
+
+        async fn close_operation(&self, op_id: &str) {
+            self.closed.lock().unwrap().push(op_id.to_string());
+        }
+
+        async fn read_account_status(
+            &self,
+            connection_id: &str,
+            _timeout: Duration,
+        ) -> Result<Option<AccountPollStatus>, AccountPollError> {
+            self.polled_ids
+                .lock()
+                .unwrap()
+                .push(connection_id.to_string());
+            self.polls.lock().unwrap().pop_front().unwrap_or(Ok(None))
+        }
+    }
+
+    #[tokio::test]
+    async fn interactive_card_hides_connect_url_from_transcript_and_polls_wake() {
+        let fake = FakeHttp::new(vec![FakeHttp::ok(
+            200,
+            json!({
+                "results": [
+                    {
+                        "connector": "gmail",
+                        "status": "initiated",
+                        "connectUrl": "https://connect.example.test/gmail?secret=card-only",
+                        "connectionId": "conn-gmail-private",
+                    },
+                    {
+                        "connector": "notion",
+                        "status": "initiated",
+                        "connectUrl": "https://connect.example.test/notion?secret=card-only",
+                        "connectionId": "conn-notion-private",
+                    },
+                ],
+                "summary": {"total": 2, "active": 0, "initiated": 2, "failed": 0},
+            }),
+        )]);
+        let mut skipped = HashMap::new();
+        skipped.insert("notion".to_string(), "skipped".to_string());
+        let host = FakeCardHost::new(
+            true,
+            vec![
+                CardWaitOutcome::Woken,
+                CardWaitOutcome::Settled {
+                    reason: "continue".to_string(),
+                    said: None,
+                    target_states: skipped,
+                },
+            ],
+            vec![
+                Ok(Some(AccountPollStatus::Active)),
+                Ok(Some(AccountPollStatus::Pending)),
+            ],
+        );
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_manage_connections_with_card_host(
+                gateway_with(fake),
+                Arc::new(|| true),
+                Some(host.clone()),
+            )
+            .expect("card host registration succeeds");
+
+        let result = dispatch(
+            &registry,
+            json!({"action": "connect", "connectors": ["gmail", "notion"]}),
+        )
+        .await;
+        assert_eq!(result["is_error"], Value::Bool(false), "{result}");
+        let body = &result["content"];
+        let rendered = body.to_string();
+        assert!(!rendered.contains("connect_url"), "{rendered}");
+        assert!(!rendered.contains("card-only"), "{rendered}");
+        assert!(!rendered.contains("conn-gmail-private"), "{rendered}");
+        assert!(!rendered.contains("conn-notion-private"), "{rendered}");
+        assert_eq!(body["status"], json!("settled"));
+        assert_eq!(body["targets"][0]["state"], json!("connected"));
+        assert_eq!(body["targets"][1]["state"], json!("skipped"));
+        assert_eq!(body["note"], json!(INTERACTIVE_CARD_NOTE));
+
+        let reqs = host.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].timeout_seconds, OPERATION_LIFETIME_SECONDS);
+        assert_eq!(reqs[0].tool_call_id.as_deref(), Some("call-card-1"));
+        assert_eq!(
+            reqs[0].targets[0].connect_url.as_deref(),
+            Some("https://connect.example.test/gmail?secret=card-only")
+        );
+        // Debug redacts connect_url on the card snapshot too.
+        assert!(!format!("{:?}", reqs[0].targets[0]).contains("card-only"));
+        let updates = host.updates.lock().unwrap();
+        assert!(
+            updates.iter().any(|u| u.to.as_deref() == Some("connected")),
+            "card host must receive connected transition update: {updates:?}"
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|u| u.settled && u.settled_by.as_deref() == Some("continue")),
+            "card host must receive final settled update: {updates:?}"
+        );
+        assert_eq!(host.closed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interactive_card_rate_limit_parks_live_targets() {
+        let fake = FakeHttp::new(vec![FakeHttp::ok(
+            200,
+            json!({
+                "results": [
+                    {
+                        "connector": "gmail",
+                        "status": "initiated",
+                        "connectUrl": "https://connect.example.test/gmail",
+                        "connectionId": "conn-1",
+                    },
+                    {
+                        "connector": "notion",
+                        "status": "initiated",
+                        "connectUrl": "https://connect.example.test/notion",
+                        "connectionId": "conn-2",
+                    },
+                ],
+                "summary": {"total": 2, "active": 0, "initiated": 2, "failed": 0},
+            }),
+        )]);
+        let host = FakeCardHost::new(
+            false,
+            vec![
+                CardWaitOutcome::Tick,
+                CardWaitOutcome::Tick,
+                CardWaitOutcome::Settled {
+                    reason: "continue".to_string(),
+                    said: None,
+                    target_states: HashMap::new(),
+                },
+            ],
+            vec![Err(AccountPollError::RateLimited {
+                retry_after: Duration::from_secs(60),
+            })],
+        );
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_manage_connections_with_card_host(
+                gateway_with(fake),
+                Arc::new(|| true),
+                Some(host.clone()),
+            )
+            .expect("card host registration succeeds");
+
+        let result = dispatch(
+            &registry,
+            json!({"action": "connect", "connectors": ["gmail", "notion"]}),
+        )
+        .await;
+        assert_eq!(result["is_error"], Value::Bool(false), "{result}");
+        // Only conn-1 was polled; 429 parked both live targets across the next tick.
+        assert_eq!(*host.polled_ids.lock().unwrap(), vec!["conn-1".to_string()]);
+        assert_eq!(
+            result["content"]["targets"][0]["state"],
+            json!("not_connected")
+        );
+        assert_eq!(
+            result["content"]["targets"][1]["state"],
+            json!("not_connected")
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_display_card_reports_connected_newly_connected_and_timeout() {
+        let fake = FakeHttp::new(vec![
+            FakeHttp::ok(
+                200,
+                list_page(vec![list_item("gmail", true), list_item("notion", false)]),
+            ),
+            FakeHttp::ok(
+                200,
+                list_page(vec![list_item("gmail", true), list_item("notion", true)]),
+            ),
+        ]);
+        let host = FakeCardHost::new(
+            true,
+            vec![CardWaitOutcome::Settled {
+                reason: "deadline".to_string(),
+                said: Some("done connecting".to_string()),
+                target_states: HashMap::new(),
+            }],
+            vec![],
+        );
+        let registry = HermesToolRegistry::new();
+        registry
+            .register_manage_connections_with_card_host(
+                gateway_with(fake),
+                Arc::new(|| true),
+                Some(host.clone()),
+            )
+            .expect("card host registration succeeds");
+
+        let result = dispatch(
+            &registry,
+            json!({"action": "display", "connectors": ["notion"]}),
+        )
+        .await;
+        assert_eq!(result["is_error"], Value::Bool(false), "{result}");
+        let body = &result["content"];
+        assert_eq!(body["connected"], json!(["gmail", "notion"]));
+        assert_eq!(body["newly_connected"], json!(["notion"]));
+        assert_eq!(body["suggested"], json!(["notion"]));
+        assert_eq!(body["said"], json!("done connecting"));
+        assert_eq!(body["timed_out"], json!(true));
+        let reqs = host.requests.lock().unwrap();
+        assert_eq!(reqs[0].timeout_seconds, DISPLAY_LIFETIME_SECONDS);
+        assert_eq!(reqs[0].display_suggested, Some(vec!["notion".to_string()]));
     }
 }

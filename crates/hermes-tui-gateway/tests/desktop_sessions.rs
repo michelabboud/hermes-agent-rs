@@ -651,8 +651,7 @@ fn desktop_cannot_select_other_profile() {
 
     // Unconfigured gateway must never silently fall back to "default".
     let unconfigured_responder = Arc::new(CountingResponder::default());
-    let unconfigured =
-        AppState::new(Arc::clone(&unconfigured_responder) as Arc<dyn Responder>);
+    let unconfigured = AppState::new(Arc::clone(&unconfigured_responder) as Arc<dyn Responder>);
     let refused = dispatch_value(
         &unconfigured,
         &json!({
