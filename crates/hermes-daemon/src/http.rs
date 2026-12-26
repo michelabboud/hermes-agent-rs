@@ -508,9 +508,34 @@ pub(crate) fn browser_request_refusal(
     None
 }
 
+/// Extract a single non-empty `Authorization: Bearer <token>` value
+/// (accepting `Bearer ` or `bearer `). Duplicate `Authorization`
+/// headers are rejected.
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+    let auth = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() {
+        return None;
+    }
+    let token = auth
+        .strip_prefix("Bearer ")
+        .or_else(|| auth.strip_prefix("bearer "))?
+        .trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Whether the request presents the configured desktop operator token
+/// as an `Authorization: Bearer` header (never via cookie or
+/// `X-Hermes-Token`).
+pub(crate) fn request_operator_bearer_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
+    bearer_token(headers).is_some_and(|token| state.desktop_operator_token_matches(token))
+}
+
 /// Dashboard token presented by a mutating request: `Authorization:
-/// Bearer`, `X-Hermes-Token`, or the `hermes_dashboard_token`
-/// cookie set by the index response. Any one match authorizes.
+/// Bearer` (dashboard token or configured desktop operator token),
+/// `X-Hermes-Token` (dashboard token only), or the
+/// `hermes_dashboard_token` cookie (dashboard token only). Any one
+/// match authorizes.
 pub(crate) fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -> bool {
     let header_value = |name: &str| {
         headers
@@ -518,11 +543,8 @@ pub(crate) fn request_token_matches(state: &RuntimeState, headers: &HeaderMap) -
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
     };
-    if let Some(auth) = header_value("authorization")
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        && state.dashboard_token_matches(token.trim())
+    if let Some(token) = bearer_token(headers)
+        && (state.dashboard_token_matches(token) || state.desktop_operator_token_matches(token))
     {
         return true;
     }

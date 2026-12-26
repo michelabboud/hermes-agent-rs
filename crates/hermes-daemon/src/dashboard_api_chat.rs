@@ -78,6 +78,18 @@ pub const TICKET_TTL_SECONDS: i64 = 30;
 
 const TICKET_SCOPES: [&str; 2] = ["chat-ws", "pty"];
 const LOOPBACK_SUBJECT: &str = "loopback";
+/// Distinct browser-facing claim minted for `POST /api/auth/ws-ticket`
+/// when authenticated with the desktop operator bearer. Kept disjoint
+/// from dashboard-only scopes (`chat-ws`, `pty`) and from the internal
+/// gateway bridge ticket scope (`desktop:attach`).
+const DESKTOP_OPERATOR_SUBJECT: &str = "desktop-operator";
+const DESKTOP_OPERATOR_WS_SCOPE: &str = "desktop-operator:ws";
+/// Attach-registry subject namespace for desktop-operator connections
+/// so they never collide with `loopback` or gated subjects.
+const DESKTOP_OPERATOR_ATTACH_SUBJECT: &str = "desktop-operator:ws";
+/// Header and claim values expected by `hermes-tui-gateway` on `GET /ws`.
+const DESKTOP_BRIDGE_HEADER: &str = "x-hermes-desktop-bridge";
+const DESKTOP_ATTACH_SCOPE: &str = "desktop:attach";
 const PTY_READ_CHUNK: usize = 8192;
 
 // ---- ticket core (hermes-desktop-bridge HMAC tickets) --------------------
@@ -137,17 +149,71 @@ fn issue_ticket_with<C: Clock>(issuer: &TicketIssuer<C>, jti: &str) -> Result<St
     issuer.issue(LOOPBACK_SUBJECT, &TICKET_SCOPES, TICKET_TTL_SECONDS, jti)
 }
 
+fn issue_desktop_operator_ticket_with<C: Clock>(
+    issuer: &TicketIssuer<C>,
+    jti: &str,
+) -> Result<String, TicketError> {
+    issuer.issue(
+        DESKTOP_OPERATOR_SUBJECT,
+        &[DESKTOP_OPERATOR_WS_SCOPE],
+        TICKET_TTL_SECONDS,
+        jti,
+    )
+}
+
+fn issue_desktop_bridge_ticket(key: &[u8]) -> Result<String, TicketError> {
+    let issuer = TicketIssuer::new(key.to_vec(), SystemClock)?;
+    issuer.issue(
+        DESKTOP_OPERATOR_SUBJECT,
+        &[DESKTOP_ATTACH_SCOPE],
+        TICKET_TTL_SECONDS,
+        &random_jti(),
+    )
+}
+
+fn is_desktop_operator_ws_claims(claims: &TicketClaims) -> bool {
+    claims.subject == DESKTOP_OPERATOR_SUBJECT
+        && claims.has_scope(DESKTOP_OPERATOR_WS_SCOPE)
+        && !TICKET_SCOPES.iter().any(|s| claims.has_scope(s))
+        && claims.expires_at > claims.issued_at
+        && claims.expires_at.saturating_sub(claims.issued_at) <= TICKET_TTL_SECONDS
+}
+
 fn verify_ticket_with<C: Clock>(
     verifier: &TicketVerifier<C>,
     token: &str,
 ) -> Result<TicketClaims, TicketError> {
-    let claims = verifier.verify_with_replay(token)?;
+    // Check the scope before consuming the single-use slot, so a ticket
+    // minted for another surface is refused without being burned.
+    let claims = verifier.verify(token)?;
     if !TICKET_SCOPES.iter().any(|s| claims.has_scope(s)) {
         return Err(TicketError::MissingScope {
             scope: TICKET_SCOPES[0].to_string(),
         });
     }
-    Ok(claims)
+    verifier.verify_with_replay(token)
+}
+
+/// Verify one `/api/ws` signed ticket (single-use) and classify
+/// whether it carries desktop-operator authority (`true`) or
+/// dashboard-only authority (`false`). Checks claims before consuming
+/// the replay slot.
+fn verify_ws_ticket_with<C: Clock>(
+    verifier: &TicketVerifier<C>,
+    token: &str,
+) -> Result<(TicketClaims, bool), TicketError> {
+    let claims = verifier.verify(token)?;
+    let desktop_operator = if is_desktop_operator_ws_claims(&claims) {
+        true
+    } else if TICKET_SCOPES.iter().any(|s| claims.has_scope(s)) {
+        false
+    } else {
+        return Err(TicketError::MissingScope {
+            scope: TICKET_SCOPES[0].to_string(),
+        });
+    };
+    let claims = verifier.verify_with_replay(token)?;
+    Ok((claims, desktop_operator))
 }
 
 // ---- gated socket tickets (single-use, family-bound) -----------------------
@@ -371,6 +437,74 @@ pub(crate) fn authenticate_subject(
     }
 }
 
+/// Authenticated `/api/ws` grant, keeping desktop-operator authority
+/// strictly distinct from dashboard-only grants.
+struct WsGrant {
+    grant: SocketGrant,
+    desktop_operator: bool,
+}
+
+/// Authenticate a `GET /api/ws` query credential: in off mode,
+/// accepts either a single-use signed ticket (desktop-operator or
+/// dashboard-only, checked disjointly) or `?token=` matching either
+/// the desktop operator token or the dashboard session token. Gated
+/// mode delegates exclusively to single-use socket tickets.
+fn authenticate_ws_subject(
+    state: &DashboardState,
+    query: &HashMap<String, String>,
+) -> Option<WsGrant> {
+    let gated = state.dashboard_auth().required();
+    if let Some(ticket) = query.get("ticket") {
+        if gated {
+            let auth = state.dashboard_auth();
+            let grant = socket_tickets().redeem(ticket, |family| auth.family_active(family))?;
+            return Some(WsGrant {
+                grant,
+                desktop_operator: false,
+            });
+        }
+        let (claims, desktop_operator) = verify_ws_ticket_with(ticket_verifier(), ticket).ok()?;
+        let subject = if desktop_operator {
+            DESKTOP_OPERATOR_ATTACH_SUBJECT.to_owned()
+        } else {
+            claims.subject
+        };
+        return Some(WsGrant {
+            grant: SocketGrant {
+                subject,
+                family: None,
+                expires_at: claims.expires_at.max(0) as u64,
+            },
+            desktop_operator,
+        });
+    }
+    if gated {
+        return None;
+    }
+    let token = query.get("token")?;
+    if state.desktop_operator_token_matches(token) {
+        return Some(WsGrant {
+            grant: SocketGrant {
+                subject: DESKTOP_OPERATOR_ATTACH_SUBJECT.to_owned(),
+                family: None,
+                expires_at: u64::MAX,
+            },
+            desktop_operator: true,
+        });
+    }
+    if state.dashboard_token_matches(token) {
+        return Some(WsGrant {
+            grant: SocketGrant {
+                subject: LOOPBACK_SUBJECT.to_owned(),
+                family: None,
+                expires_at: u64::MAX,
+            },
+            desktop_operator: false,
+        });
+    }
+    None
+}
+
 /// Browser-origin refusal for a chat upgrade/subscription, applied
 /// BEFORE `on_upgrade`: a present `Origin` must be same-origin with
 /// the `Host` authority, and `Sec-Fetch-Site: cross-site` or
@@ -442,6 +576,32 @@ pub async fn post_ws_ticket(State(state): State<DashboardState>, request: Reques
     }
     if state.dashboard_auth().required() {
         return err_response(StatusCode::UNAUTHORIZED, "authentication required");
+    }
+    if crate::http::request_operator_bearer_matches(&state, request.headers()) {
+        match axum::body::to_bytes(request.into_body(), 1024).await {
+            Ok(bytes) if bytes.is_empty() => {}
+            _ => {
+                return err_response(
+                    StatusCode::BAD_REQUEST,
+                    "desktop operator ws-ticket request body must be empty",
+                );
+            }
+        }
+        return match issue_desktop_operator_ticket_with(ticket_issuer(), &random_jti()) {
+            Ok(ticket) => {
+                let mut resp = Json(json!({
+                    "ticket": ticket,
+                    "ttl_seconds": TICKET_TTL_SECONDS,
+                }))
+                .into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+                resp
+            }
+            Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, format!("ws ticket: {e}")),
+        };
     }
     match issue_ticket_with(ticket_issuer(), &random_jti()) {
         Ok(ticket) => Json(json!({
@@ -890,6 +1050,55 @@ fn upstream_url() -> Option<String> {
     upstream_url_from_value(crate::config::env_or_troll(PORT_TUI_WS_ENV).as_deref())
 }
 
+/// Whether an upstream `PORT_TUI_WS` URL targets a literal loopback
+/// IP over `ws://` with no userinfo (hostnames like `localhost` are
+/// rejected to avoid DNS/hosts indirection).
+fn upstream_is_loopback(upstream: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(upstream) else {
+        return false;
+    };
+    if url.scheme() != "ws" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn connect_upstream_ws(
+    upstream: &str,
+    bridge_ticket: Option<&str>,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    String,
+> {
+    use tungstenite::client::IntoClientRequest as _;
+    // Build a clean request so no browser-supplied headers ever cross
+    // to the gateway; attach only the daemon-minted bridge ticket.
+    let mut request = upstream
+        .into_client_request()
+        .map_err(|e| format!("invalid upstream request: {e}"))?;
+    request.headers_mut().remove(DESKTOP_BRIDGE_HEADER);
+    if let Some(ticket) = bridge_ticket {
+        let value = axum::http::HeaderValue::from_str(ticket)
+            .map_err(|_| "invalid desktop bridge ticket header".to_owned())?;
+        request.headers_mut().insert(
+            axum::http::header::HeaderName::from_static(DESKTOP_BRIDGE_HEADER),
+            value,
+        );
+    }
+    let (ws_stream, _resp) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ws_stream)
+}
+
 fn ax_close_to_tungstenite(frame: AxCloseFrame) -> tungstenite::protocol::CloseFrame {
     tungstenite::protocol::CloseFrame {
         code: frame.code.into(),
@@ -990,15 +1199,27 @@ impl FenceRegistration {
     }
 }
 
-async fn proxy_socket(
-    socket: WebSocket,
+struct ProxyContext {
     upstream: String,
     subject: String,
     attach_id: String,
     replay: Vec<String>,
+    bridge_ticket: Option<String>,
+}
+
+async fn proxy_socket(
+    socket: WebSocket,
+    ctx: ProxyContext,
     fence: FenceRegistration,
     mut lease: SocketLease,
 ) {
+    let ProxyContext {
+        upstream,
+        subject,
+        attach_id,
+        replay,
+        bridge_ticket,
+    } = ctx;
     // A lease dead before pump setup never dials upstream: the
     // fence registration drops with the return and unregisters.
     if !lease.is_live() {
@@ -1006,8 +1227,8 @@ async fn proxy_socket(
         let _ = socket.send(AxMessage::Close(Some(revoked_close()))).await;
         return;
     }
-    let (ws_stream, _resp) = match tokio_tungstenite::connect_async(&upstream).await {
-        Ok(pair) => pair,
+    let ws_stream = match connect_upstream_ws(&upstream, bridge_ticket.as_deref()).await {
+        Ok(stream) => stream,
         Err(e) => {
             let mut socket = socket;
             let frame = json!({
@@ -1117,7 +1338,7 @@ async fn ws_with_upstream(
         return refusal;
     }
     let query = parse_query_map(uri.query().unwrap_or(""));
-    let Some(grant) = authenticate_subject(state, &query) else {
+    let Some(ws_grant) = authenticate_ws_subject(state, &query) else {
         return err_response(
             StatusCode::UNAUTHORIZED,
             "invalid or missing websocket ticket",
@@ -1125,14 +1346,14 @@ async fn ws_with_upstream(
     };
     // A lease dead between redemption and setup never reaches
     // the pump: no attach entry, no replay, no dial.
-    let lease = lease_for(state, &grant);
+    let lease = lease_for(state, &ws_grant.grant);
     if !lease.is_live() {
         return err_response(
             StatusCode::UNAUTHORIZED,
             "dashboard session ended; sign in again",
         );
     }
-    let subject = grant.subject;
+    let subject = ws_grant.grant.subject;
     let Some(upstream) = upstream else {
         return err_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1145,6 +1366,31 @@ async fn ws_with_upstream(
     {
         return err_response(StatusCode::BAD_REQUEST, "invalid attach token");
     }
+    let bridge_ticket = if ws_grant.desktop_operator {
+        if !upstream_is_loopback(&upstream) {
+            return err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "desktop bridge requires a loopback tui gateway upstream",
+            );
+        }
+        let Some(bridge_key) = state.desktop_bridge_key() else {
+            return err_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "desktop bridge unavailable: HERMES_DESKTOP_BRIDGE_KEY is unset",
+            );
+        };
+        match issue_desktop_bridge_ticket(bridge_key) {
+            Ok(ticket) => Some(ticket),
+            Err(_) => {
+                return err_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "desktop bridge unavailable: failed to mint bridge ticket",
+                );
+            }
+        }
+    } else {
+        None
+    };
     // Bulk-delete fence context: the profile this socket serves
     // (same resolution bulk-delete uses), so an attached session
     // registers in the per-session in-flight registry for exactly
@@ -1165,10 +1411,15 @@ async fn ws_with_upstream(
         Instant::now(),
         fence_ctx,
     );
-    ws.on_upgrade(move |socket| {
-        proxy_socket(socket, upstream, subject, attach_id, replay, fence, lease)
-    })
-    .into_response()
+    let ctx = ProxyContext {
+        upstream,
+        subject,
+        attach_id,
+        replay,
+        bridge_ticket,
+    };
+    ws.on_upgrade(move |socket| proxy_socket(socket, ctx, fence, lease))
+        .into_response()
 }
 
 /// `GET /api/ws` — proxy to the Rust tui-gateway (`PORT_TUI_WS`).
@@ -3079,6 +3330,488 @@ mod tests {
         );
 
         gw_handle.abort();
+    }
+
+    async fn ws_refusal_status(req: axum::http::Request<()>) -> u16 {
+        match tokio_tungstenite::connect_async(req).await {
+            Ok(_) => panic!("expected HTTP refusal before upgrade"),
+            Err(tungstenite::Error::Http(resp)) => resp.status().as_u16(),
+            Err(other) => panic!("expected HTTP refusal, got {other}"),
+        }
+    }
+
+    fn ws_upgrade_req(addr: SocketAddr, path_and_query: &str) -> axum::http::Request<()> {
+        axum::http::Request::builder()
+            .uri(format!("ws://{addr}{path_and_query}"))
+            .header("host", addr.to_string())
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(())
+            .expect("upgrade request")
+    }
+
+    async fn capture_headers_ws_handler(
+        headers: HeaderMap,
+        axum::extract::Extension(tx): axum::extract::Extension<
+            tokio::sync::mpsc::Sender<HeaderMap>,
+        >,
+        ws: WebSocketUpgrade,
+    ) -> Response {
+        let _ = tx.send(headers).await;
+        ws.on_upgrade(|mut socket| async move {
+            let _ = socket.send(AxMessage::Close(None)).await;
+        })
+        .into_response()
+    }
+
+    async fn no_upstream_proxy_test_handler(
+        State(state): State<DashboardState>,
+        headers: HeaderMap,
+        uri: Uri,
+        ws: WebSocketUpgrade,
+    ) -> Response {
+        ws_with_upstream(&state, &headers, uri, ws, None).await
+    }
+
+    #[tokio::test]
+    async fn desktop_proxy_mints_internal_ticket_only_for_operator() {
+        use base64::Engine as _;
+
+        let op_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x55u8; 32]);
+        let bridge_key_hex = "42".repeat(32);
+        let bridge_key = [0x42u8; 32];
+        let bearer_prefix = format!("{} ", "Bearer");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = crate::state::DesktopCredentials::parse(Some(&op_token), Some(&bridge_key_hex))
+            .expect("valid desktop credentials");
+        let state: DashboardState = Arc::new(
+            RuntimeState::new(4242, dir.path().to_path_buf()).with_desktop_credentials(creds),
+        );
+        let dash_token = state.dashboard_session_token().to_owned();
+
+        // Dashboard HTML and public status must never expose operator secrets.
+        let dash_addr = serve_on_ephemeral(crate::http::dashboard_router(state.clone())).await;
+        let http_client = reqwest::Client::new();
+        let html = http_client
+            .get(format!("http://{dash_addr}/"))
+            .send()
+            .await
+            .expect("GET /")
+            .text()
+            .await
+            .expect("html body");
+        assert!(!html.contains(&op_token));
+        assert!(!html.contains(&bridge_key_hex));
+        let status_text = http_client
+            .get(format!("http://{dash_addr}/api/status"))
+            .send()
+            .await
+            .expect("GET /api/status")
+            .text()
+            .await
+            .expect("status body");
+        assert!(!status_text.contains(&op_token));
+        assert!(!status_text.contains(&bridge_key_hex));
+
+        // Mint tickets via the real dashboard guard + POST /api/auth/ws-ticket.
+        let op_ticket_resp = http_client
+            .post(format!("http://{dash_addr}/api/auth/ws-ticket"))
+            .header("authorization", format!("{bearer_prefix}{op_token}"))
+            .send()
+            .await
+            .expect("operator ticket request");
+        assert_eq!(op_ticket_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            op_ticket_resp
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let op_ticket_json = op_ticket_resp.json::<Value>().await.expect("ticket json");
+        assert_eq!(op_ticket_json["ttl_seconds"], TICKET_TTL_SECONDS);
+        let op_ticket = op_ticket_json["ticket"]
+            .as_str()
+            .expect("operator ticket string")
+            .to_owned();
+
+        // Non-empty body with operator bearer is rejected.
+        let bad_body_status = http_client
+            .post(format!("http://{dash_addr}/api/auth/ws-ticket"))
+            .header("authorization", format!("{bearer_prefix}{op_token}"))
+            .body("{}")
+            .send()
+            .await
+            .expect("operator non-empty body request")
+            .status();
+        assert_eq!(bad_body_status, reqwest::StatusCode::BAD_REQUEST);
+
+        // Cross-origin Origin with operator bearer is refused by the guard.
+        let cross_origin_status = http_client
+            .post(format!("http://{dash_addr}/api/auth/ws-ticket"))
+            .header("authorization", format!("{bearer_prefix}{op_token}"))
+            .header("origin", "http://evil.example")
+            .send()
+            .await
+            .expect("cross-origin operator ticket request")
+            .status();
+        assert_eq!(cross_origin_status, reqwest::StatusCode::FORBIDDEN);
+
+        // Operator token is rejected as cookie and X-Hermes-Token.
+        assert_eq!(
+            http_client
+                .post(format!("http://{dash_addr}/api/auth/ws-ticket"))
+                .header("cookie", format!("hermes_dashboard_token={op_token}"))
+                .send()
+                .await
+                .expect("operator cookie ticket request")
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            http_client
+                .post(format!("http://{dash_addr}/api/auth/ws-ticket"))
+                .header("x-hermes-token", &op_token)
+                .send()
+                .await
+                .expect("operator x-hermes-token request")
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // Malformed bearer is rejected.
+        assert_eq!(
+            http_client
+                .post(format!("http://{dash_addr}/api/auth/ws-ticket"))
+                .header("authorization", format!("{bearer_prefix}malformed"))
+                .send()
+                .await
+                .expect("malformed bearer request")
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // Regular dashboard bearer mints a dashboard-only ticket.
+        let dash_ticket_json = http_client
+            .post(format!("http://{dash_addr}/api/auth/ws-ticket"))
+            .header("authorization", format!("{bearer_prefix}{dash_token}"))
+            .send()
+            .await
+            .expect("dashboard bearer ticket request")
+            .error_for_status()
+            .expect("dashboard ticket ok")
+            .json::<Value>()
+            .await
+            .expect("dashboard ticket json");
+        let dash_ticket = dash_ticket_json["ticket"]
+            .as_str()
+            .expect("dashboard ticket string")
+            .to_owned();
+
+        // Operator ticket/token must not authorize dashboard-only sockets.
+        let mut op_query = HashMap::new();
+        op_query.insert("ticket".to_owned(), op_ticket.clone());
+        assert!(authenticate_subject(&state, &op_query).is_none());
+        let mut op_tok_query = HashMap::new();
+        op_tok_query.insert("token".to_owned(), op_token.clone());
+        assert!(authenticate_subject(&state, &op_tok_query).is_none());
+
+        // Attach-registry subject separation between operator and dashboard.
+        let mut dash_tok_query = HashMap::new();
+        dash_tok_query.insert("token".to_owned(), dash_token.clone());
+        let op_ws_grant =
+            authenticate_ws_subject(&state, &op_tok_query).expect("operator ws grant");
+        let dash_ws_grant =
+            authenticate_ws_subject(&state, &dash_tok_query).expect("dashboard ws grant");
+        assert!(op_ws_grant.desktop_operator);
+        assert!(!dash_ws_grant.desktop_operator);
+        assert_ne!(op_ws_grant.grant.subject, dash_ws_grant.grant.subject);
+
+        // Fake loopback upstream capturing every upgrade header.
+        let (hdr_tx, mut hdr_rx) = tokio::sync::mpsc::channel::<HeaderMap>(8);
+        let upstream_addr = serve_on_ephemeral(
+            Router::new()
+                .route("/ws", get(capture_headers_ws_handler))
+                .layer(axum::extract::Extension(hdr_tx)),
+        )
+        .await;
+        let upstream_url = format!("ws://{upstream_addr}/ws");
+        let proxy_addr = serve_on_ephemeral(
+            Router::new()
+                .route("/api/ws", get(proxy_test_handler))
+                .layer(axum::extract::Extension(upstream_url))
+                .with_state(state.clone()),
+        )
+        .await;
+
+        let verifier = TicketVerifier::new(bridge_key.to_vec(), SystemClock).expect("verifier");
+
+        // 1. Operator ticket + spoofed headers -> valid freshly minted bridge ticket, browser headers stripped.
+        let mut req = ws_upgrade_req(proxy_addr, &format!("/api/ws?ticket={op_ticket}"));
+        req.headers_mut().insert(
+            DESKTOP_BRIDGE_HEADER,
+            axum::http::HeaderValue::from_static("spoofed-client-value"),
+        );
+        req.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("{bearer_prefix}{op_token}"))
+                .expect("auth header"),
+        );
+        req.headers_mut().insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("hermes_dashboard_token=spoof"),
+        );
+        req.headers_mut().insert(
+            "x-hermes-token",
+            axum::http::HeaderValue::from_static("spoof"),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("operator ticket upgrade");
+        let captured = tokio::time::timeout(Duration::from_secs(5), hdr_rx.recv())
+            .await
+            .expect("upstream headers timeout")
+            .expect("upstream headers present");
+        let bridge_hdr = captured
+            .get(DESKTOP_BRIDGE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("bridge header sent for operator ticket");
+        assert_ne!(bridge_hdr, "spoofed-client-value");
+        assert!(captured.get(axum::http::header::AUTHORIZATION).is_none());
+        assert!(captured.get(axum::http::header::COOKIE).is_none());
+        assert!(captured.get("x-hermes-token").is_none());
+        let claims = verifier
+            .verify_with_replay(bridge_hdr)
+            .expect("valid bridge HMAC ticket");
+        assert_eq!(claims.subject, DESKTOP_OPERATOR_SUBJECT);
+        assert!(claims.has_scope(DESKTOP_ATTACH_SCOPE));
+        assert_eq!(claims.expires_at - claims.issued_at, TICKET_TTL_SECONDS);
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+
+        // Replaying the operator ticket fails with 401 and never dials upstream.
+        assert_eq!(
+            ws_refusal_status(ws_upgrade_req(
+                proxy_addr,
+                &format!("/api/ws?ticket={op_ticket}")
+            ))
+            .await,
+            401
+        );
+
+        // 2. Operator ?token= + spoofed header and query param -> valid distinct bridge ticket.
+        let mut req = ws_upgrade_req(
+            proxy_addr,
+            &format!("/api/ws?token={op_token}&{DESKTOP_BRIDGE_HEADER}=spoof"),
+        );
+        req.headers_mut().insert(
+            DESKTOP_BRIDGE_HEADER,
+            axum::http::HeaderValue::from_static("spoofed-header"),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("operator token upgrade");
+        let captured = tokio::time::timeout(Duration::from_secs(5), hdr_rx.recv())
+            .await
+            .expect("upstream headers timeout")
+            .expect("upstream headers present");
+        let bridge_hdr = captured
+            .get(DESKTOP_BRIDGE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("bridge header sent for operator token");
+        assert_ne!(bridge_hdr, "spoofed-header");
+        assert_ne!(bridge_hdr, "spoof");
+        let claims = verifier
+            .verify_with_replay(bridge_hdr)
+            .expect("fresh single-use bridge HMAC ticket");
+        assert_eq!(claims.subject, DESKTOP_OPERATOR_SUBJECT);
+        assert!(claims.has_scope(DESKTOP_ATTACH_SCOPE));
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+
+        // 3. Regular dashboard ticket + spoofed header -> NO bridge header upstream.
+        let mut req = ws_upgrade_req(proxy_addr, &format!("/api/ws?ticket={dash_ticket}"));
+        req.headers_mut().insert(
+            DESKTOP_BRIDGE_HEADER,
+            axum::http::HeaderValue::from_static("spoofed-dash"),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("dashboard ticket upgrade");
+        let captured = tokio::time::timeout(Duration::from_secs(5), hdr_rx.recv())
+            .await
+            .expect("upstream headers timeout")
+            .expect("upstream headers present");
+        assert!(
+            captured.get(DESKTOP_BRIDGE_HEADER).is_none(),
+            "dashboard ticket must not forward bridge header"
+        );
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+
+        // 4. Regular dashboard ?token= + spoofed header -> NO bridge header upstream.
+        let mut req = ws_upgrade_req(proxy_addr, &format!("/api/ws?token={dash_token}"));
+        req.headers_mut().insert(
+            DESKTOP_BRIDGE_HEADER,
+            axum::http::HeaderValue::from_static("spoofed-dash-token"),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("dashboard token upgrade");
+        let captured = tokio::time::timeout(Duration::from_secs(5), hdr_rx.recv())
+            .await
+            .expect("upstream headers timeout")
+            .expect("upstream headers present");
+        assert!(
+            captured.get(DESKTOP_BRIDGE_HEADER).is_none(),
+            "dashboard token must not forward bridge header"
+        );
+        let _ = client.send(tungstenite::Message::Close(None)).await;
+
+        // 5. Cross-origin Origin refuses operator upgrade with 403.
+        let mut req = ws_upgrade_req(proxy_addr, &format!("/api/ws?token={op_token}"));
+        req.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_static("http://evil.example"),
+        );
+        assert_eq!(ws_refusal_status(req).await, 403);
+
+        // 6. Malformed token/spoof refused with 401.
+        assert_eq!(
+            ws_refusal_status(ws_upgrade_req(
+                proxy_addr,
+                &format!("/api/ws?token=malformed&{DESKTOP_BRIDGE_HEADER}=spoof")
+            ))
+            .await,
+            401
+        );
+
+        // No extra upstream upgrade should have occurred from any refused case.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), hdr_rx.recv())
+                .await
+                .is_err(),
+            "refused upgrades must not dial upstream"
+        );
+
+        // 7. Missing bridge key returns 503 for operator upgrade.
+        let no_key_creds =
+            crate::state::DesktopCredentials::parse(Some(&op_token), None).expect("no-key creds");
+        let no_key_state: DashboardState = Arc::new(
+            RuntimeState::new(4242, dir.path().to_path_buf())
+                .with_desktop_credentials(no_key_creds),
+        );
+        let no_key_proxy_addr = serve_on_ephemeral(
+            Router::new()
+                .route("/api/ws", get(proxy_test_handler))
+                .layer(axum::extract::Extension(format!("ws://{upstream_addr}/ws")))
+                .with_state(no_key_state),
+        )
+        .await;
+        assert_eq!(
+            ws_refusal_status(ws_upgrade_req(
+                no_key_proxy_addr,
+                &format!("/api/ws?token={op_token}")
+            ))
+            .await,
+            503
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), hdr_rx.recv())
+                .await
+                .is_err(),
+            "missing bridge key must not dial upstream"
+        );
+
+        // 8. Missing upstream gateway returns 503 for operator upgrade.
+        let no_upstream_addr = serve_on_ephemeral(
+            Router::new()
+                .route("/api/ws", get(no_upstream_proxy_test_handler))
+                .with_state(state),
+        )
+        .await;
+        assert_eq!(
+            ws_refusal_status(ws_upgrade_req(
+                no_upstream_addr,
+                &format!("/api/ws?token={op_token}")
+            ))
+            .await,
+            503
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_proxy_refuses_nonloopback_upstream() {
+        use base64::Engine as _;
+
+        assert!(upstream_is_loopback("ws://127.0.0.1:9000/ws"));
+        assert!(upstream_is_loopback("ws://127.0.0.2:9000/ws"));
+        assert!(upstream_is_loopback("ws://[::1]:9000/ws"));
+        for rejected in [
+            "ws://192.0.2.1:9000/ws",
+            "ws://0.0.0.0:9000/ws",
+            "ws://[::]:9000/ws",
+            "ws://example.invalid:9000/ws",
+            "ws://localhost:9000/ws",
+            "wss://127.0.0.1:9000/ws",
+            "ws://user@127.0.0.1:9000/ws",
+        ] {
+            assert!(
+                !upstream_is_loopback(rejected),
+                "must reject non-loopback upstream: {rejected}"
+            );
+        }
+
+        let op_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x66u8; 32]);
+        let bridge_key_hex = "33".repeat(32);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let creds = crate::state::DesktopCredentials::parse(Some(&op_token), Some(&bridge_key_hex))
+            .expect("valid creds");
+        let state: DashboardState = Arc::new(
+            RuntimeState::new(4242, dir.path().to_path_buf()).with_desktop_credentials(creds),
+        );
+
+        for upstream in [
+            "ws://192.0.2.1:9000/ws",
+            "ws://0.0.0.0:9000/ws",
+            "ws://[::]:9000/ws",
+            "ws://example.invalid:9000/ws",
+        ] {
+            let proxy_addr = serve_on_ephemeral(
+                Router::new()
+                    .route("/api/ws", get(proxy_test_handler))
+                    .layer(axum::extract::Extension(upstream.to_owned()))
+                    .with_state(state.clone()),
+            )
+            .await;
+
+            // Both ?token= and ?ticket= refuse with 503 and fixed diagnostic.
+            for path in [
+                format!("/api/ws?token={op_token}"),
+                format!(
+                    "/api/ws?ticket={}",
+                    issue_desktop_operator_ticket_with(ticket_issuer(), &random_jti())
+                        .expect("mint operator ticket")
+                ),
+            ] {
+                let req = ws_upgrade_req(proxy_addr, &path);
+                match tokio_tungstenite::connect_async(req).await {
+                    Ok(_) => panic!("non-loopback upstream must be refused: {upstream}"),
+                    Err(tungstenite::Error::Http(resp)) => {
+                        assert_eq!(resp.status().as_u16(), 503, "upstream={upstream}");
+                        let body = resp.body().as_deref().unwrap_or_default();
+                        let json = serde_json::from_slice::<Value>(body).expect("json refusal");
+                        assert_eq!(
+                            json["detail"],
+                            "desktop bridge requires a loopback tui gateway upstream"
+                        );
+                    }
+                    Err(other) => {
+                        panic!("expected HTTP 503 refusal for {upstream}, got {other}");
+                    }
+                }
+            }
+        }
     }
 
     /// Accumulate PTY output frames until `needle` appears in the

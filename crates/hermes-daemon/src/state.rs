@@ -30,6 +30,101 @@ pub const STATE_STOPPED: &str = "stopped";
 /// (Python `_HEALTHY_PLATFORM_STATES` parity).
 pub const HEALTHY_PLATFORM_STATES: [&str; 3] = ["connected", "running", "ok"];
 
+/// Environment variable holding the optional desktop operator bearer
+/// token (at least 32 random bytes encoded as base64url).
+pub const DESKTOP_OPERATOR_TOKEN_ENV: &str = "HERMES_DESKTOP_OPERATOR_TOKEN";
+/// Environment variable holding the optional 32-byte shared HMAC key
+/// for minting internal desktop bridge tickets (64 ASCII hex digits).
+pub const DESKTOP_BRIDGE_KEY_ENV: &str = "HERMES_DESKTOP_BRIDGE_KEY";
+
+/// Validated desktop operator bearer token and internal bridge HMAC
+/// key loaded from the daemon environment (or injected by tests).
+/// Neither secret is ever formatted in `Debug`, HTML, cookies, status,
+/// or logs.
+#[derive(Clone, Default)]
+pub struct DesktopCredentials {
+    operator_token: Option<String>,
+    bridge_key: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for DesktopCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopCredentials")
+            .field("operator_token_set", &self.operator_token.is_some())
+            .field("bridge_key_set", &self.bridge_key.is_some())
+            .finish()
+    }
+}
+
+impl DesktopCredentials {
+    /// Validate optional operator bearer token (base64url, >= 32
+    /// decoded bytes) and optional bridge HMAC key (64 ASCII hex
+    /// digits = 32 bytes). Rejects malformed values and rejects an
+    /// operator token matching the bridge key (either raw hex string
+    /// case-insensitively or decoded bytes).
+    pub fn parse(
+        operator_token: Option<&str>,
+        bridge_key_hex: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        let (operator_token, token_bytes) = match operator_token {
+            Some(raw) => {
+                let decoded = decode_desktop_operator_token(raw)?;
+                (Some(raw.to_owned()), Some(decoded))
+            }
+            None => (None, None),
+        };
+        let bridge_key = match bridge_key_hex {
+            Some(raw) => Some(parse_desktop_bridge_key_hex(raw)?),
+            None => None,
+        };
+        if let (Some(tok_raw), Some(tok_bytes), Some(key_bytes)) = (
+            operator_token.as_deref(),
+            token_bytes.as_deref(),
+            bridge_key.as_deref(),
+        ) {
+            if bytes_eq(tok_bytes, key_bytes) {
+                return Err(
+                    "HERMES_DESKTOP_OPERATOR_TOKEN must differ from HERMES_DESKTOP_BRIDGE_KEY",
+                );
+            }
+            let key_hex_lower = hex_encode_lower(key_bytes);
+            let tok_lower = tok_raw.to_ascii_lowercase();
+            if token_eq(&tok_lower, &key_hex_lower) {
+                return Err(
+                    "HERMES_DESKTOP_OPERATOR_TOKEN must differ from HERMES_DESKTOP_BRIDGE_KEY",
+                );
+            }
+        }
+        Ok(Self {
+            operator_token,
+            bridge_key,
+        })
+    }
+
+    /// Read and validate [`DESKTOP_OPERATOR_TOKEN_ENV`] and
+    /// [`DESKTOP_BRIDGE_KEY_ENV`] from the process environment.
+    /// Absent variables yield `None`; any present malformed value
+    /// (including empty or non-UTF-8) returns a static error that
+    /// never echoes the secret.
+    pub fn from_env() -> Result<Self, &'static str> {
+        let op_raw = match std::env::var_os(DESKTOP_OPERATOR_TOKEN_ENV) {
+            Some(raw) => Some(
+                raw.into_string()
+                    .map_err(|_| "HERMES_DESKTOP_OPERATOR_TOKEN must be valid UTF-8")?,
+            ),
+            None => None,
+        };
+        let key_raw = match std::env::var_os(DESKTOP_BRIDGE_KEY_ENV) {
+            Some(raw) => Some(
+                raw.into_string()
+                    .map_err(|_| "HERMES_DESKTOP_BRIDGE_KEY must be valid UTF-8")?,
+            ),
+            None => None,
+        };
+        Self::parse(op_raw.as_deref(), key_raw.as_deref())
+    }
+}
+
 /// Thread-safe daemon runtime state shared across tasks.
 pub struct RuntimeState {
     pid: u32,
@@ -121,10 +216,20 @@ pub struct RuntimeState {
     // Wired by D3+; exercised by tests until then.
     #[allow(dead_code)]
     dashboard_auth: crate::dashboard_auth::DashboardAuth,
+    /// Optional desktop operator bearer token (separate from the
+    /// dashboard session token; never embedded in HTML, cookies,
+    /// status, or logs).
+    desktop_operator_token: Option<String>,
+    /// Optional 32-byte shared HMAC key used to mint single-use
+    /// `X-Hermes-Desktop-Bridge` tickets for verified desktop upgrades.
+    desktop_bridge_key: Option<Vec<u8>>,
 }
 
 impl RuntimeState {
     /// New state for `pid` owning profile `home`, in `starting`.
+    /// Desktop credentials default to unset so tests remain hermetic;
+    /// production boot uses [`Self::from_env`] or
+    /// [`Self::with_desktop_credentials`].
     pub fn new(pid: u32, home: PathBuf) -> Self {
         let dashboard_session_token = load_or_create_dashboard_token(&home);
         Self {
@@ -152,7 +257,24 @@ impl RuntimeState {
             inflight_sessions: Mutex::new(BTreeMap::new()),
             kanban_nudges: Mutex::new(None),
             dashboard_auth: crate::dashboard_auth::DashboardAuth::disabled(),
+            desktop_operator_token: None,
+            desktop_bridge_key: None,
         }
+    }
+
+    /// Construct runtime state and load validated desktop credentials
+    /// from [`DESKTOP_OPERATOR_TOKEN_ENV`] and
+    /// [`DESKTOP_BRIDGE_KEY_ENV`].
+    pub fn from_env(pid: u32, home: PathBuf) -> Result<Self, &'static str> {
+        let creds = DesktopCredentials::from_env()?;
+        Ok(Self::new(pid, home).with_desktop_credentials(creds))
+    }
+
+    /// Install validated desktop operator and bridge credentials.
+    pub fn with_desktop_credentials(mut self, creds: DesktopCredentials) -> Self {
+        self.desktop_operator_token = creds.operator_token;
+        self.desktop_bridge_key = creds.bridge_key;
+        self
     }
 
     /// Explicit startup installation of the configured dashboard
@@ -239,6 +361,20 @@ impl RuntimeState {
     /// without early exit).
     pub fn dashboard_token_matches(&self, candidate: &str) -> bool {
         token_eq(&self.dashboard_session_token, candidate)
+    }
+
+    /// Constant-time equality against the configured desktop operator
+    /// bearer token; always `false` when unset.
+    pub fn desktop_operator_token_matches(&self, candidate: &str) -> bool {
+        self.desktop_operator_token
+            .as_deref()
+            .is_some_and(|expected| token_eq(expected, candidate))
+    }
+
+    /// Configured 32-byte shared HMAC key for internal desktop bridge
+    /// tickets, or `None` when unset.
+    pub fn desktop_bridge_key(&self) -> Option<&[u8]> {
+        self.desktop_bridge_key.as_deref()
     }
 
     /// Current gateway lifecycle state.
@@ -807,19 +943,89 @@ fn persist_dashboard_token(path: &std::path::Path, token: &str) {
     let _ = file.write_all(b"\n");
 }
 
-/// Constant-time string equality (no early exit on byte mismatch).
-pub(crate) fn token_eq(expected: &str, candidate: &str) -> bool {
-    let (a, b) = (expected.as_bytes(), candidate.as_bytes());
+/// Constant-time byte-slice equality (no early exit on mismatch).
+pub(crate) fn bytes_eq(expected: &[u8], candidate: &[u8]) -> bool {
     // Full-length fold: narrowing the length XOR to one byte
     // would let length differences that are multiples of 256
     // cancel out of the comparison.
-    let mut diff: usize = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
+    let mut diff: usize = expected.len() ^ candidate.len();
+    for i in 0..expected.len().max(candidate.len()) {
+        let x = expected.get(i).copied().unwrap_or(0);
+        let y = candidate.get(i).copied().unwrap_or(0);
         diff |= usize::from(x ^ y);
     }
     diff == 0
+}
+
+/// Constant-time string equality (no early exit on byte mismatch).
+pub(crate) fn token_eq(expected: &str, candidate: &str) -> bool {
+    bytes_eq(expected.as_bytes(), candidate.as_bytes())
+}
+
+/// Validate a desktop operator token as base64url (unpadded or
+/// canonically padded) decoding to at least 32 bytes. Rejects empty,
+/// whitespace-containing, non-base64url, and short values with static
+/// errors that never echo the input.
+pub fn parse_desktop_operator_token(raw: &str) -> Result<String, &'static str> {
+    let _ = decode_desktop_operator_token(raw)?;
+    Ok(raw.to_owned())
+}
+
+fn decode_desktop_operator_token(raw: &str) -> Result<Vec<u8>, &'static str> {
+    use base64::Engine as _;
+    if raw.is_empty() {
+        return Err("HERMES_DESKTOP_OPERATOR_TOKEN must not be empty");
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err("HERMES_DESKTOP_OPERATOR_TOKEN must not contain whitespace");
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+    {
+        return Err("HERMES_DESKTOP_OPERATOR_TOKEN must be valid base64url");
+    }
+    let decoded = if raw.contains('=') {
+        base64::engine::general_purpose::URL_SAFE.decode(raw)
+    } else {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw)
+    }
+    .map_err(|_| "HERMES_DESKTOP_OPERATOR_TOKEN must be valid base64url")?;
+    if decoded.len() < 32 {
+        return Err("HERMES_DESKTOP_OPERATOR_TOKEN must decode to at least 32 bytes");
+    }
+    Ok(decoded)
+}
+
+/// Decode a desktop bridge HMAC key from exactly 64 ASCII hex digits
+/// (32 bytes). Error strings are static and never echo the input.
+pub fn parse_desktop_bridge_key_hex(raw: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 64 {
+        return Err("HERMES_DESKTOP_BRIDGE_KEY must be exactly 64 hex digits");
+    }
+    let mut out = Vec::with_capacity(32);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])
+            .ok_or("HERMES_DESKTOP_BRIDGE_KEY must contain only ASCII hex digits")?;
+        let lo = hex_nibble(pair[1])
+            .ok_or("HERMES_DESKTOP_BRIDGE_KEY must contain only ASCII hex digits")?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Per-process fallback dashboard token: 32 bytes from `/dev/urandom`,
@@ -1230,5 +1436,77 @@ mod tests {
         let s = RuntimeState::new(1, home);
         assert_eq!(s.dashboard_session_token().len(), 64);
         assert!(s.dashboard_token_matches(s.dashboard_session_token()));
+    }
+
+    #[test]
+    fn desktop_credentials_reject_malformed_and_equal_values() {
+        use base64::Engine as _;
+
+        let absent = DesktopCredentials::parse(None, None).expect("absent allowed");
+        let s = state().with_desktop_credentials(absent);
+        assert!(!s.desktop_operator_token_matches(""));
+        assert!(s.desktop_bridge_key().is_none());
+
+        let op_unpadded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x55u8; 32]);
+        let op_padded = base64::engine::general_purpose::URL_SAFE.encode([0x55u8; 32]);
+        let key_hex = "42".repeat(32);
+        let key_hex_upper = "4A".repeat(32);
+        assert_eq!(
+            parse_desktop_operator_token(&op_unpadded),
+            Ok(op_unpadded.clone())
+        );
+        assert_eq!(
+            parse_desktop_operator_token(&op_padded),
+            Ok(op_padded.clone())
+        );
+
+        let creds = DesktopCredentials::parse(Some(&op_unpadded), Some(&key_hex)).expect("valid");
+        let debug = format!("{creds:?}");
+        assert!(!debug.contains(&op_unpadded));
+        assert!(!debug.contains(&key_hex));
+        let s = state().with_desktop_credentials(creds);
+        assert!(s.desktop_operator_token_matches(&op_unpadded));
+        assert!(!s.desktop_operator_token_matches(&op_padded));
+        assert!(!s.desktop_operator_token_matches(&key_hex));
+        assert_eq!(s.desktop_bridge_key(), Some([0x42u8; 32].as_slice()));
+
+        // Short, empty, whitespace, and non-base64url tokens fail without echoing input.
+        let short_tok = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x11u8; 31]);
+        let padded_tok = format!(" {op_unpadded}");
+        let bad_char_tok = format!("{}+", &op_unpadded[..42]);
+        for bad in [
+            "",
+            short_tok.as_str(),
+            padded_tok.as_str(),
+            bad_char_tok.as_str(),
+            "a=b=c",
+        ] {
+            let err = DesktopCredentials::parse(Some(bad), None).expect_err("bad token rejected");
+            if !bad.is_empty() {
+                assert!(!err.contains(bad), "error must not echo token: {err}");
+            }
+        }
+
+        // Malformed bridge keys fail without echoing input.
+        let bad_hex = "zz".repeat(32);
+        let short_hex = "42".repeat(31);
+        for bad_key in ["", "abcd", bad_hex.as_str(), short_hex.as_str()] {
+            let err = DesktopCredentials::parse(None, Some(bad_key)).expect_err("bad key rejected");
+            if !bad_key.is_empty() {
+                assert!(!err.contains(bad_key), "error must not echo key: {err}");
+            }
+        }
+
+        // Operator token equal to bridge key (decoded bytes or raw hex) is rejected.
+        let same_bytes_tok = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42u8; 32]);
+        assert!(DesktopCredentials::parse(Some(&same_bytes_tok), Some(&key_hex)).is_err());
+        assert!(DesktopCredentials::parse(Some(&key_hex), Some(&key_hex)).is_err());
+        assert!(
+            DesktopCredentials::parse(
+                Some(&key_hex_upper.to_ascii_lowercase()),
+                Some(&key_hex_upper)
+            )
+            .is_err()
+        );
     }
 }
