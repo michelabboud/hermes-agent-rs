@@ -9,8 +9,8 @@
 //! loopback address `127.0.0.1:0`, which is also what tests use. No
 //! port number is hardcoded anywhere in this crate.
 
-use crate::dispatch::dispatch_raw_from;
-use crate::state::{AppState, PeerId, PeerKind};
+use crate::dispatch::{PromptSubmitArgs, dispatch_raw_from, err, ok, parse_prompt_submit_frame};
+use crate::state::{AppState, PeerId, PeerKind, RpcError, RpcResult};
 use axum::Router;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -19,9 +19,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures::{SinkExt, StreamExt};
 use hermes_desktop_bridge::{Clock, SystemClock, TicketClaims, TicketVerifier};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 
 /// Header carrying the daemon-minted, single-use desktop attach ticket
 /// on `GET /ws`.
@@ -268,72 +270,224 @@ impl Drop for PeerRegistration {
     }
 }
 
-/// One connection: replies to its requests, and forwards the frames the
-/// gateway pushes to it (desktop requests routed to the session owner,
-/// owner-scoped events) from its bounded outbound queue.
+/// One connection: owns a dedicated writer task draining its bounded
+/// outbound queue, replies to control requests without blocking on a
+/// running turn worker, and closes cleanly on outbound queue overflow
+/// so the client can reconnect and replay.
 async fn handle_socket(state: SharedState, socket: WebSocket, peer_kind: PeerKind) {
     let (mut sender, mut receiver) = socket.split();
-    let (peer, mut outbound) = state.register_peer_as(peer_kind);
-    let _registration = PeerRegistration {
+    let stream_events = peer_kind == PeerKind::DesktopOperator;
+    let (peer, mut outbound, mut overflow_rx) =
+        state.register_peer_streaming(peer_kind, stream_events);
+    let registration = PeerRegistration {
         state: Arc::clone(&state),
         peer,
     };
-    let ready = json!({
-        "jsonrpc": "2.0",
-        "method": "event",
-        "params": {
-            "type": "gateway.ready",
-            "replay_epoch": state.replay_epoch(),
-            "change_events": true,
-        },
-    });
-    if sender
-        .send(Message::Text(ready.to_string().into()))
-        .await
-        .is_err()
-    {
+    let ready = ready_frame(peer_kind, state.replay_epoch());
+    // Queue `gateway.ready` before starting the writer so it is frame 0.
+    if !state.send_to_peer(peer, ready.to_string()) {
         return;
     }
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Message>(16);
+    let (writer_done_tx, mut writer_done_rx) = watch::channel(false);
+    let writer = tokio::spawn(async move {
+        let mut overflow_open = true;
+        let mut pong_open = true;
+        loop {
+            if overflow_open && *overflow_rx.borrow_and_update() {
+                let _ = sender.send(Message::Close(None)).await;
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = overflow_rx.changed(), if overflow_open => {
+                    if *overflow_rx.borrow_and_update() {
+                        let _ = sender.send(Message::Close(None)).await;
+                        break;
+                    }
+                    if changed.is_err() {
+                        overflow_open = false;
+                    }
+                }
+                pushed = outbound.recv() => {
+                    // `None` only once the state dropped this peer's sender.
+                    let Some(frame) = pushed else { break };
+                    if sender.send(Message::Text(frame.into())).await.is_err() {
+                        break;
+                    }
+                }
+                pong = pong_rx.recv(), if pong_open => {
+                    let Some(frame) = pong else {
+                        pong_open = false;
+                        continue;
+                    };
+                    if sender.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = sender.close().await;
+        writer_done_tx.send_replace(true);
+    });
     loop {
+        if *writer_done_rx.borrow_and_update() {
+            break;
+        }
         tokio::select! {
+            biased;
+            changed = writer_done_rx.changed() => {
+                if changed.is_err() || *writer_done_rx.borrow_and_update() {
+                    break;
+                }
+            }
             incoming = receiver.next() => {
                 let Some(Ok(message)) = incoming else { break };
                 match message {
                     Message::Text(text) => {
                         let text = text.to_string();
-                        let reply = if is_gateway_ping(&text) {
-                            let id = serde_json::from_str::<serde_json::Value>(&text)
-                                .ok()
-                                .and_then(|v| v.get("id").cloned())
-                                .unwrap_or(serde_json::Value::Null);
-                            Some(json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}).to_string())
-                        } else {
-                            dispatch_raw_from(&state, Some(peer), &text)
-                        };
-                        if let Some(reply) = reply
-                            && sender.send(Message::Text(reply.into())).await.is_err()
-                        {
-                            return;
+                        if !handle_text_frame(&state, peer, peer_kind, &text) {
+                            break;
                         }
                     }
                     Message::Ping(payload) => {
-                        if sender.send(Message::Pong(payload)).await.is_err() {
-                            return;
-                        }
+                        let _ = pong_tx.try_send(Message::Pong(payload));
                     }
                     Message::Close(_) => break,
                     Message::Binary(_) | Message::Pong(_) => {}
                 }
             }
-            pushed = outbound.recv() => {
-                // `None` only once the state dropped this peer's sender.
-                let Some(frame) = pushed else { break };
-                if sender.send(Message::Text(frame.into())).await.is_err() {
-                    return;
-                }
-            }
         }
     }
+    drop(pong_tx);
+    drop(registration);
+    let abort = writer.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(1), writer)
+        .await
+        .is_err()
+    {
+        abort.abort();
+    }
+}
+
+fn ready_frame(peer_kind: PeerKind, replay_epoch: &str) -> Value {
+    match peer_kind {
+        PeerKind::DesktopOperator => json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+                "type": "gateway.ready",
+                "payload": {
+                    "replay_epoch": replay_epoch,
+                    "heartbeat": true,
+                    "change_events": false,
+                    "resumed_handshake": false,
+                },
+            },
+        }),
+        PeerKind::Legacy => json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {
+                "type": "gateway.ready",
+                "replay_epoch": replay_epoch,
+                "change_events": true,
+            },
+        }),
+    }
+}
+
+fn handle_text_frame(state: &SharedState, peer: PeerId, peer_kind: PeerKind, text: &str) -> bool {
+    if peer_kind == PeerKind::DesktopOperator {
+        let req = match serde_json::from_str::<Value>(text) {
+            Ok(req) => req,
+            Err(_) => {
+                return state.send_to_peer(
+                    peer,
+                    err(Value::Null, &RpcError::new(-32700, "parse error")).to_string(),
+                );
+            }
+        };
+        if req.get("method").and_then(Value::as_str) == Some("gateway.ping") {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            return state.send_to_peer(
+                peer,
+                json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}).to_string(),
+            );
+        }
+        if let Some((is_notification, reply_id, parsed)) = parse_prompt_submit_frame(&req) {
+            return handle_desktop_prompt_submit(state, peer, is_notification, reply_id, parsed);
+        }
+    } else if is_gateway_ping(text) {
+        let id = serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|v| v.get("id").cloned())
+            .unwrap_or(Value::Null);
+        return state.send_to_peer(
+            peer,
+            json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}}).to_string(),
+        );
+    }
+    let Some(reply) = dispatch_raw_from(state, Some(peer), text) else {
+        return true;
+    };
+    state.send_to_peer(peer, reply)
+}
+
+fn handle_desktop_prompt_submit(
+    state: &SharedState,
+    peer: PeerId,
+    is_notification: bool,
+    reply_id: Value,
+    parsed: RpcResult<PromptSubmitArgs>,
+) -> bool {
+    let args = match parsed {
+        Ok(args) => args,
+        Err(error) => {
+            if is_notification {
+                return true;
+            }
+            return state.send_to_peer(peer, err(reply_id, &error).to_string());
+        }
+    };
+    let admitted = match state.admit_prompt_for_peer(
+        peer,
+        &args.session_id,
+        &args.text,
+        args.stored_session_id.as_deref(),
+    ) {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            if is_notification {
+                return true;
+            }
+            return state.send_to_peer(peer, err(reply_id, &error).to_string());
+        }
+    };
+    let reply_ok = if is_notification {
+        true
+    } else {
+        state.send_to_peer(
+            peer,
+            ok(
+                reply_id,
+                json!({
+                    "status": "streaming",
+                    "session_id": admitted.session_id,
+                    "admission_id": admitted.admission_id,
+                }),
+            )
+            .to_string(),
+        )
+    };
+    let start_ok = reply_ok && state.send_to_peer(peer, admitted.start_frame.clone());
+    // Always execute the admitted turn so the session never stays stuck
+    // running if the socket overflowed or disconnected right after admit.
+    let worker_state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        let _ = worker_state.run_admitted_turn(admitted);
+    });
+    start_ok
 }
 
 fn is_gateway_ping(text: &str) -> bool {

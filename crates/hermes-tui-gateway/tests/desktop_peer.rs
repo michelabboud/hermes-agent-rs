@@ -139,10 +139,22 @@ async fn observed_peer_mode(stream: &mut Ws) -> String {
         json!({"session_id": session_id, "text": "probe"}),
     )
     .await;
-    submitted["result"]["assistant_text"]
-        .as_str()
-        .expect("assistant text")
-        .to_owned()
+    if let Some(text) = submitted["result"]["assistant_text"].as_str() {
+        return text.to_owned();
+    }
+    assert_eq!(
+        submitted["result"]["status"], "streaming",
+        "expected streaming or assistant_text: {submitted}"
+    );
+    loop {
+        let frame = recv_json(stream).await;
+        if frame["params"]["type"] == "message.complete" {
+            return frame["params"]["payload"]["text"]
+                .as_str()
+                .expect("message.complete text")
+                .to_owned();
+        }
+    }
 }
 
 fn header(token: &str) -> HeaderValue {

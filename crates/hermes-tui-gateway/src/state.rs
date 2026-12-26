@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Server->client request methods this gateway routes to the desktop
 /// window that owns a session, and whose answers it can validate.
@@ -30,8 +30,8 @@ pub const DESKTOP_REQUEST_METHODS: &[&str] =
 pub const MAX_PENDING_DESKTOP_REQUESTS: usize = 64;
 
 /// Frames buffered per connection before an emit reports `false`
-/// instead of growing memory behind a slow or stalled socket.
-pub const PEER_OUTBOUND_CAPACITY: usize = 256;
+/// and signals the writer to close the socket so the client can replay.
+pub const PEER_OUTBOUND_CAPACITY: usize = 128;
 
 /// Approval choices that grant the action. Anything else — `deny`, an
 /// unknown word, a missing choice — is a denial (fail closed).
@@ -466,11 +466,31 @@ pub enum DesktopSettle {
 #[derive(Debug, Clone)]
 struct PeerEntry {
     kind: PeerKind,
+    /// True only for authenticated desktop WebSocket connections that
+    /// opted into live turn event delivery. Keeps synchronous
+    /// in-process unit tests quiet on the peer channel.
+    stream_events: bool,
     outbound: mpsc::Sender<String>,
+    /// Set to `true` when `outbound` overflows so the socket writer
+    /// closes cleanly and lets the client reconnect and replay.
+    overflow: watch::Sender<bool>,
     server_requests: HashSet<String>,
     /// `desktop_local` from `client.capabilities`. A hint about the
     /// client only; it grants nothing.
     desktop_local: bool,
+}
+
+impl PeerEntry {
+    fn try_send(&self, frame: String) -> bool {
+        match self.outbound.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.overflow.send_replace(true);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
 }
 
 struct ReplayRing {
@@ -494,8 +514,48 @@ struct Inner {
     next_peer: u64,
     /// Session -> the connection that owns its live turn.
     owners: HashMap<String, PeerId>,
+    /// Sessions created or attached by an authenticated desktop
+    /// operator. Preserved across disconnect so legacy peers cannot
+    /// attach to desktop work while the operator reconnects.
+    desktop_sessions: HashSet<String>,
     /// Desktop request id -> the waiting caller.
     desktop_waiters: HashMap<String, oneshot::Sender<DesktopOutcome>>,
+}
+
+/// Admitted turn waiting to run on a blocking worker.
+pub(crate) struct AdmittedTurn {
+    pub session_id: String,
+    pub admission_id: String,
+    pub start_frame: String,
+    text: String,
+    desktop_io: Option<DesktopTurnIo>,
+    emit_live: bool,
+}
+
+/// Clears `session.running` if a worker exits unexpectedly (e.g. a
+/// panicking custom responder) while this admission is still current.
+struct AdmissionGuard {
+    state: AppState,
+    session_id: String,
+    admission_id: String,
+    finished: bool,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut inner = match self.state.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(session) = inner.sessions.get_mut(&self.session_id)
+            && session.last_admission_id.as_deref() == Some(&self.admission_id)
+        {
+            session.running = false;
+        }
+    }
 }
 
 /// Outcome of one submitted prompt turn.
@@ -558,9 +618,11 @@ impl AppState {
 
     /// Stamp one event frame for a session: assigns the next monotonic
     /// seq, records a frozen copy in the ring, evicts oldest-first over
-    /// either bound. Forgotten (closed) sessions advance seq and the
-    /// eviction watermark but retain nothing, as upstream.
-    fn stamp_event(inner: &mut Inner, config: &Config, session_id: &str, params: Value) {
+    /// either bound, and returns the exact stamped params object so
+    /// live delivery and replay share it verbatim. Forgotten (closed)
+    /// sessions advance seq and the eviction watermark but retain
+    /// nothing, as upstream.
+    fn stamp_event(inner: &mut Inner, config: &Config, session_id: &str, params: Value) -> Value {
         let seq = {
             let next = inner.next_seq.entry(session_id.to_owned()).or_insert(0);
             *next += 1;
@@ -572,12 +634,12 @@ impl AppState {
         }
         if inner.forgotten.contains(session_id) {
             inner.evicted_through.insert(session_id.to_owned(), seq);
-            return;
+            return params;
         }
         let size = serde_json::to_vec(&params).map(|b| b.len()).unwrap_or(0);
         if size > config.replay_max_bytes {
             inner.evicted_through.insert(session_id.to_owned(), seq);
-            return;
+            return params;
         }
         let ring = inner
             .rings
@@ -602,6 +664,103 @@ impl AppState {
                 *mark = (*mark).max(evicted_seq);
             }
         }
+        params
+    }
+
+    fn event_frame(stamped: Value) -> String {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": stamped,
+        })
+        .to_string()
+    }
+
+    fn emit_stamped_to_desktop_owner(inner: &Inner, session_id: &str, stamped: Value) {
+        let Some(owner) = inner.owners.get(session_id).copied() else {
+            return;
+        };
+        let Some(peer) = inner.peers.get(&owner) else {
+            return;
+        };
+        if peer.kind == PeerKind::DesktopOperator && peer.stream_events {
+            peer.try_send(Self::event_frame(stamped));
+        }
+    }
+
+    fn stamp_and_emit(
+        inner: &mut Inner,
+        config: &Config,
+        session_id: &str,
+        params: Value,
+        emit_live: bool,
+    ) -> Value {
+        let stamped = Self::stamp_event(inner, config, session_id, params);
+        if emit_live {
+            Self::emit_stamped_to_desktop_owner(inner, session_id, stamped.clone());
+        }
+        stamped
+    }
+
+    fn check_session_access(
+        inner: &Inner,
+        caller: Option<PeerId>,
+        session_id: &str,
+    ) -> RpcResult<()> {
+        let Some(caller_id) = caller else {
+            return Ok(());
+        };
+        let Some(caller_entry) = inner.peers.get(&caller_id) else {
+            return Err(RpcError::new(4009, "caller is not registered"));
+        };
+        if inner.desktop_sessions.contains(session_id) && caller_entry.kind == PeerKind::Legacy {
+            return Err(RpcError::new(
+                4009,
+                "session is reserved for desktop operator",
+            ));
+        }
+        if let Some(owner_id) = inner.owners.get(session_id).copied()
+            && owner_id != caller_id
+            && let Some(owner_entry) = inner.peers.get(&owner_id)
+            && (owner_entry.kind == PeerKind::DesktopOperator
+                || caller_entry.kind == PeerKind::DesktopOperator)
+        {
+            return Err(RpcError::new(
+                4009,
+                "session is already owned by another connection",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_stored_session_id(
+        session: &SessionState,
+        stored_session_id: Option<&str>,
+    ) -> RpcResult<()> {
+        if let Some(expected) = stored_session_id
+            && expected != session.stored_session_id
+        {
+            return Err(RpcError::new(4009, "stored_session_id mismatch"));
+        }
+        Ok(())
+    }
+
+    fn attach_owner_locked(inner: &mut Inner, session_id: &str, peer: PeerId) -> bool {
+        let Some(kind) = inner.peers.get(&peer).map(|entry| entry.kind) else {
+            return false;
+        };
+        if kind == PeerKind::DesktopOperator {
+            inner.desktop_sessions.insert(session_id.to_owned());
+        }
+        let previous = inner.owners.insert(session_id.to_owned(), peer);
+        let moved = previous.is_some_and(|prev| prev != peer);
+        if moved {
+            let stale = Self::desktop_ids_where(inner, |e| {
+                e.session_id == session_id && e.owner != Some(peer)
+            });
+            Self::withdraw_desktop(inner, stale, DesktopUnavailable::Superseded);
+        }
+        moved
     }
 
     /// Create a session, honoring a caller idempotency key (upstream TTL
@@ -650,6 +809,65 @@ impl AppState {
         session
     }
 
+    /// [`AppState::create_session`] with atomic peer ownership and
+    /// conflict enforcement (`4009`) on idempotency-key hits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_session_for_peer(
+        &self,
+        caller: Option<PeerId>,
+        title: Option<String>,
+        cwd: Option<String>,
+        model: Option<String>,
+        source: Option<String>,
+        idempotency_key: Option<&str>,
+        seed_messages: Vec<Value>,
+    ) -> RpcResult<SessionState> {
+        let mut inner = self.lock();
+        if let Some(key) = idempotency_key
+            && let Some((sid, at)) = inner.idempotency.get(key)
+            && at.elapsed().as_secs() < 300
+            && let Some(existing) = inner.sessions.get(sid).cloned()
+        {
+            Self::check_session_access(&inner, caller, &existing.session_id)?;
+            let moved = caller.is_some_and(|peer| {
+                Self::attach_owner_locked(&mut inner, &existing.session_id, peer)
+            });
+            drop(inner);
+            if moved {
+                self.responder.desktop_session_ended(&existing.session_id);
+            }
+            return Ok(existing);
+        }
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let now = now_epoch_seconds();
+        let session = SessionState {
+            stored_session_id: session_id.clone(),
+            session_id: session_id.clone(),
+            title,
+            cwd,
+            model,
+            source,
+            messages: seed_messages,
+            running: false,
+            turn_count: 0,
+            cancelled_turns: 0,
+            last_admission_id: None,
+            started_at: now,
+            last_active_at: now,
+        };
+        inner.sessions.insert(session_id.clone(), session.clone());
+        inner.order.push(session_id.clone());
+        if let Some(key) = idempotency_key {
+            inner
+                .idempotency
+                .insert(key.to_owned(), (session_id.clone(), Instant::now()));
+        }
+        if let Some(peer) = caller {
+            Self::attach_owner_locked(&mut inner, &session_id, peer);
+        }
+        Ok(session)
+    }
+
     pub fn get_session(&self, session_id: &str) -> Option<SessionState> {
         self.lock().sessions.get(session_id).cloned()
     }
@@ -666,8 +884,19 @@ impl AppState {
     /// Close and forget a session: returns its final transcript. The
     /// replay ring is dropped but seq numbering stays monotonic.
     pub fn close_session(&self, session_id: &str) -> Option<Vec<Value>> {
+        self.close_session_for_peer(None, session_id).ok().flatten()
+    }
+
+    pub(crate) fn close_session_for_peer(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+    ) -> RpcResult<Option<Vec<Value>>> {
         let mut inner = self.lock();
-        let session = inner.sessions.remove(session_id)?;
+        Self::check_session_access(&inner, caller, session_id)?;
+        let Some(session) = inner.sessions.remove(session_id) else {
+            return Ok(None);
+        };
         inner.order.retain(|id| id != session_id);
         inner.forgotten.insert(session_id.to_owned());
         if let Some(seq) = inner.next_seq.get(session_id).copied() {
@@ -675,11 +904,21 @@ impl AppState {
         }
         inner.rings.remove(session_id);
         inner.owners.remove(session_id);
+        inner.desktop_sessions.remove(session_id);
         let open = Self::desktop_ids_for_session(&inner, session_id);
         Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::SessionClosed);
         drop(inner);
         self.responder.desktop_session_ended(session_id);
-        Some(session.messages)
+        Ok(Some(session.messages))
+    }
+
+    pub(crate) fn ensure_session_access(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+    ) -> RpcResult<()> {
+        let inner = self.lock();
+        Self::check_session_access(&inner, caller, session_id)
     }
 
     fn session_mut<'a>(inner: &'a mut Inner, session_id: &str) -> RpcResult<&'a mut SessionState> {
@@ -724,6 +963,67 @@ impl AppState {
         Some(session)
     }
 
+    pub(crate) fn resume_session_for_peer(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+        stored_session_id: Option<&str>,
+    ) -> RpcResult<SessionState> {
+        {
+            let mut inner = self.lock();
+            if let Some(session) = inner.sessions.get(session_id).cloned() {
+                Self::check_session_access(&inner, caller, session_id)?;
+                Self::check_stored_session_id(&session, stored_session_id)?;
+                let moved = caller
+                    .is_some_and(|peer| Self::attach_owner_locked(&mut inner, session_id, peer));
+                drop(inner);
+                if moved {
+                    self.responder.desktop_session_ended(session_id);
+                }
+                return Ok(session);
+            }
+        }
+        let messages = self
+            .responder
+            .load_history(session_id)
+            .ok_or_else(RpcError::session_not_found)?;
+        let mut inner = self.lock();
+        let session = if let Some(existing) = inner.sessions.get(session_id) {
+            existing.clone()
+        } else {
+            let now = now_epoch_seconds();
+            let session = SessionState {
+                stored_session_id: session_id.to_owned(),
+                session_id: session_id.to_owned(),
+                title: None,
+                cwd: None,
+                model: None,
+                source: None,
+                messages,
+                running: false,
+                turn_count: 0,
+                cancelled_turns: 0,
+                last_admission_id: None,
+                started_at: now,
+                last_active_at: now,
+            };
+            inner
+                .sessions
+                .insert(session_id.to_owned(), session.clone());
+            inner.order.push(session_id.to_owned());
+            session
+        };
+        Self::check_session_access(&inner, caller, session_id)?;
+        Self::check_stored_session_id(&session, stored_session_id)?;
+        let moved =
+            caller.is_some_and(|peer| Self::attach_owner_locked(&mut inner, session_id, peer));
+        drop(inner);
+        if moved {
+            self.responder.desktop_session_ended(session_id);
+        }
+        Ok(session)
+    }
+
     /// Run one prompt turn through the injected responder: appends the
     /// user row, stamps `message.start`, runs the responder, then
     /// stamps one whole-text `message.delta` carrying the final text
@@ -737,9 +1037,66 @@ impl AppState {
     /// submit's RPC error; the user row stays, no assistant row is
     /// written.
     pub fn submit_prompt(&self, session_id: &str, text: &str) -> RpcResult<SubmitOutcome> {
+        let admitted = self.admit_prompt_inner(None, session_id, text, None, false)?;
+        self.run_admitted_turn(admitted)
+    }
+
+    pub(crate) fn submit_prompt_for_peer(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+        text: &str,
+        stored_session_id: Option<&str>,
+    ) -> RpcResult<SubmitOutcome> {
+        let admitted =
+            self.admit_prompt_inner(caller, session_id, text, stored_session_id, false)?;
+        self.run_admitted_turn(admitted)
+    }
+
+    /// Admit a prompt for a live websocket connection without running
+    /// the responder. The caller replies with `streaming`, pushes
+    /// `start_frame`, and executes [`AppState::run_admitted_turn`] on
+    /// a blocking worker.
+    pub(crate) fn admit_prompt_for_peer(
+        &self,
+        peer: PeerId,
+        session_id: &str,
+        text: &str,
+        stored_session_id: Option<&str>,
+    ) -> RpcResult<AdmittedTurn> {
+        self.admit_prompt_inner(Some(peer), session_id, text, stored_session_id, true)
+    }
+
+    fn admit_prompt_inner(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+        text: &str,
+        stored_session_id: Option<&str>,
+        emit_live: bool,
+    ) -> RpcResult<AdmittedTurn> {
         let admission_id = format!("adm-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let desktop_owner = {
+        let (desktop_owner, moved, start_frame, peer_streams) = {
             let mut inner = self.lock();
+            Self::check_session_access(&inner, caller, session_id)?;
+            let (stored_match, running) = {
+                let session = inner
+                    .sessions
+                    .get(session_id)
+                    .ok_or_else(RpcError::session_not_found)?;
+                (
+                    stored_session_id.is_none_or(|expected| expected == session.stored_session_id),
+                    session.running,
+                )
+            };
+            if !stored_match {
+                return Err(RpcError::new(4009, "stored_session_id mismatch"));
+            }
+            if running {
+                return Err(RpcError::new(4009, "session already has an active turn"));
+            }
+            let moved =
+                caller.is_some_and(|peer| Self::attach_owner_locked(&mut inner, session_id, peer));
             let session = Self::session_mut(&mut inner, session_id)?;
             session.running = true;
             session.turn_count += 1;
@@ -752,7 +1109,7 @@ impl AppState {
             // earlier turn: new calls need fresh approval.
             let stale = Self::desktop_ids_for_session(&inner, session_id);
             Self::withdraw_desktop(&mut inner, stale, DesktopUnavailable::Superseded);
-            Self::stamp_event(
+            let stamped = Self::stamp_event(
                 &mut inner,
                 &self.config,
                 session_id,
@@ -761,68 +1118,121 @@ impl AppState {
             );
             // Only a window that authenticated as the desktop
             // operator and owns this session gets a desktop turn.
-            inner
+            let (desktop_owner, peer_streams) = inner
                 .owners
                 .get(session_id)
                 .and_then(|owner| inner.peers.get(owner))
-                .is_some_and(|peer| peer.kind == PeerKind::DesktopOperator)
+                .map_or((false, false), |peer| {
+                    (peer.kind == PeerKind::DesktopOperator, peer.stream_events)
+                });
+            (
+                desktop_owner,
+                moved,
+                Self::event_frame(stamped),
+                peer_streams,
+            )
         };
+        if moved {
+            self.responder.desktop_session_ended(session_id);
+        }
+        let live = emit_live && peer_streams;
         let desktop_io = (desktop_owner && self.responder.supports_desktop())
-            .then(|| DesktopTurnIo::new(self.clone(), session_id, &admission_id));
-        let responded = match &desktop_io {
-            Some(io) => self.responder.respond_desktop(io.clone(), session_id, text),
-            None => self.responder.respond(session_id, text),
+            .then(|| DesktopTurnIo::new(self.clone(), session_id, &admission_id, live));
+        Ok(AdmittedTurn {
+            session_id: session_id.to_owned(),
+            admission_id,
+            start_frame,
+            text: text.to_owned(),
+            desktop_io,
+            emit_live: live,
+        })
+    }
+
+    pub(crate) fn run_admitted_turn(&self, admitted: AdmittedTurn) -> RpcResult<SubmitOutcome> {
+        let mut guard = AdmissionGuard {
+            state: self.clone(),
+            session_id: admitted.session_id.clone(),
+            admission_id: admitted.admission_id.clone(),
+            finished: false,
+        };
+        let responded = match &admitted.desktop_io {
+            Some(io) => {
+                self.responder
+                    .respond_desktop(io.clone(), &admitted.session_id, &admitted.text)
+            }
+            None => self.responder.respond(&admitted.session_id, &admitted.text),
         };
         let assistant_text = match responded {
             Ok(text) => text,
             Err(error) => {
                 let mut inner = self.lock();
-                if let Ok(session) = Self::session_mut(&mut inner, session_id) {
-                    session.running = false;
+                let still_active = inner.sessions.get(&admitted.session_id).is_some_and(|s| {
+                    s.running && s.last_admission_id.as_deref() == Some(&admitted.admission_id)
+                });
+                if still_active {
+                    if let Ok(session) = Self::session_mut(&mut inner, &admitted.session_id) {
+                        session.running = false;
+                    }
+                    Self::stamp_and_emit(
+                        &mut inner,
+                        &self.config,
+                        &admitted.session_id,
+                        json!({"type": "message.complete", "session_id": admitted.session_id,
+                               "payload": {"admission_id": admitted.admission_id,
+                                           "text": format!("Error: {error}"),
+                                           "status": "error"}}),
+                        admitted.emit_live,
+                    );
                 }
-                Self::stamp_event(
-                    &mut inner,
-                    &self.config,
-                    session_id,
-                    json!({"type": "message.complete", "session_id": session_id,
-                           "payload": {"admission_id": admission_id,
-                                       "text": format!("Error: {error}"),
-                                       "status": "error"}}),
-                );
+                guard.finished = true;
                 return Err(RpcError::new(-32603, error));
             }
         };
         let mut inner = self.lock();
+        let still_active = inner.sessions.get(&admitted.session_id).is_some_and(|s| {
+            s.running && s.last_admission_id.as_deref() == Some(&admitted.admission_id)
+        });
+        if !still_active {
+            // Cancelled or superseded while the responder was running:
+            // suppress late delta, completion, and assistant message.
+            guard.finished = true;
+            return Err(RpcError::new(4009, "turn cancelled"));
+        }
         // A desktop turn that published real fragments already
         // delivered the text; repeating it as one more delta would
         // duplicate it. The completion always carries the full text.
-        if !desktop_io
+        if !admitted
+            .desktop_io
             .as_ref()
             .is_some_and(DesktopTurnIo::fragments_written)
         {
-            Self::stamp_event(
+            Self::stamp_and_emit(
                 &mut inner,
                 &self.config,
-                session_id,
-                json!({"type": "message.delta", "session_id": session_id,
-                       "payload": {"text": assistant_text}}),
+                &admitted.session_id,
+                json!({"type": "message.delta", "session_id": admitted.session_id,
+                       "payload": {"admission_id": admitted.admission_id,
+                                   "text": assistant_text}}),
+                admitted.emit_live,
             );
         }
-        Self::stamp_event(
+        Self::stamp_and_emit(
             &mut inner,
             &self.config,
-            session_id,
-            json!({"type": "message.complete", "session_id": session_id,
-                   "payload": {"admission_id": admission_id, "text": assistant_text,
+            &admitted.session_id,
+            json!({"type": "message.complete", "session_id": admitted.session_id,
+                   "payload": {"admission_id": admitted.admission_id, "text": assistant_text,
                                "status": "ok"}}),
+            admitted.emit_live,
         );
-        let session = Self::session_mut(&mut inner, session_id)?;
+        let session = Self::session_mut(&mut inner, &admitted.session_id)?;
         session
             .messages
             .push(json!({"role": "assistant", "content": assistant_text}));
         session.running = false;
+        guard.finished = true;
         Ok(SubmitOutcome {
-            admission_id,
+            admission_id: admitted.admission_id,
             assistant_text,
         })
     }
@@ -831,9 +1241,33 @@ impl AppState {
     /// cancellation also reaches the responder (its in-flight turn
     /// token), not just this process's bookkeeping.
     pub fn cancel_prompt(&self, session_id: &str, admission_id: Option<&str>) -> RpcResult<String> {
-        let resolved = {
+        self.cancel_prompt_for_peer(None, session_id, admission_id)
+    }
+
+    pub(crate) fn cancel_prompt_for_peer(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+        admission_id: Option<&str>,
+    ) -> RpcResult<String> {
+        let (resolved, emit_live) = {
             let mut inner = self.lock();
+            Self::check_session_access(&inner, caller, session_id)?;
+            let emit_live = caller.is_some_and(|peer| {
+                inner.peers.get(&peer).is_some_and(|entry| {
+                    entry.kind == PeerKind::DesktopOperator && entry.stream_events
+                })
+            });
             let session = Self::session_mut(&mut inner, session_id)?;
+            if session.running
+                && let Some(requested) = admission_id
+                && session.last_admission_id.as_deref() != Some(requested)
+            {
+                return Err(RpcError::new(
+                    4009,
+                    "admission_id does not match active turn",
+                ));
+            }
             session.running = false;
             session.cancelled_turns += 1;
             let resolved = admission_id
@@ -842,23 +1276,38 @@ impl AppState {
                 .unwrap_or_default();
             let open = Self::desktop_ids_for_session(&inner, session_id);
             Self::withdraw_desktop(&mut inner, open, DesktopUnavailable::Cancelled);
-            resolved
+            (resolved, emit_live)
         };
         self.responder.cancel(session_id);
         let mut inner = self.lock();
-        Self::stamp_event(
+        Self::stamp_and_emit(
             &mut inner,
             &self.config,
             session_id,
             json!({"type": "status.update", "session_id": session_id,
                    "payload": {"status": "cancelled", "admission_id": resolved}}),
+            emit_live,
         );
         Ok(resolved)
     }
 
     /// Replay events with `seq > last_seen` for one session.
     pub fn events_since(&self, session_id: &str, last_seen: u64) -> RpcResult<ReplayPage> {
+        self.events_since_for_peer(None, session_id, last_seen, None)
+    }
+
+    pub(crate) fn events_since_for_peer(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+        last_seen: u64,
+        stored_session_id: Option<&str>,
+    ) -> RpcResult<ReplayPage> {
         let inner = self.lock();
+        Self::check_session_access(&inner, caller, session_id)?;
+        if let Some(session) = inner.sessions.get(session_id) {
+            Self::check_stored_session_id(session, stored_session_id)?;
+        }
         let known =
             inner.sessions.contains_key(session_id) || inner.next_seq.contains_key(session_id);
         if !known {
@@ -1052,7 +1501,19 @@ impl AppState {
     /// authenticated. Only an authenticated desktop upgrade may pass
     /// [`PeerKind::DesktopOperator`].
     pub fn register_peer_as(&self, kind: PeerKind) -> (PeerId, mpsc::Receiver<String>) {
+        let (peer, frames, _overflow_rx) = self.register_peer_streaming(kind, false);
+        (peer, frames)
+    }
+
+    /// Register a websocket peer with its bounded outbound queue,
+    /// overflow close signal, and live turn event flag.
+    pub(crate) fn register_peer_streaming(
+        &self,
+        kind: PeerKind,
+        stream_events: bool,
+    ) -> (PeerId, mpsc::Receiver<String>, watch::Receiver<bool>) {
         let (outbound, frames) = mpsc::channel(PEER_OUTBOUND_CAPACITY);
+        let (overflow, overflow_rx) = watch::channel(false);
         let mut inner = self.lock();
         inner.next_peer += 1;
         let peer = PeerId(inner.next_peer);
@@ -1060,12 +1521,22 @@ impl AppState {
             peer,
             PeerEntry {
                 kind,
+                stream_events,
                 outbound,
+                overflow,
                 server_requests: HashSet::new(),
                 desktop_local: false,
             },
         );
-        (peer, frames)
+        (peer, frames, overflow_rx)
+    }
+
+    pub(crate) fn send_to_peer(&self, peer: PeerId, frame: String) -> bool {
+        let inner = self.lock();
+        inner
+            .peers
+            .get(&peer)
+            .is_some_and(|entry| entry.try_send(frame))
     }
 
     /// Forget a closed connection: it no longer owns any session, and
@@ -1169,18 +1640,7 @@ impl AppState {
     pub fn attach_session_owner(&self, session_id: &str, peer: PeerId) {
         let moved = {
             let mut inner = self.lock();
-            if !inner.peers.contains_key(&peer) {
-                return;
-            }
-            let previous = inner.owners.insert(session_id.to_owned(), peer);
-            let moved = previous.is_some_and(|prev| prev != peer);
-            if moved {
-                let stale = Self::desktop_ids_where(&inner, |e| {
-                    e.session_id == session_id && e.owner != Some(peer)
-                });
-                Self::withdraw_desktop(&mut inner, stale, DesktopUnavailable::Superseded);
-            }
-            moved
+            Self::attach_owner_locked(&mut inner, session_id, peer)
         };
         // Grants held for the previous window do not carry over.
         if moved {
@@ -1200,7 +1660,7 @@ impl AppState {
         inner
             .peers
             .get(&peer)
-            .is_some_and(|entry| entry.outbound.try_send(frame.to_string()).is_ok())
+            .is_some_and(|entry| entry.try_send(frame.to_string()))
     }
 
     fn emit_to_session_owner(&self, session_id: &str, peer: PeerId, frame: &Value) -> bool {
@@ -1211,7 +1671,7 @@ impl AppState {
         inner
             .peers
             .get(&peer)
-            .is_some_and(|entry| entry.outbound.try_send(frame.to_string()).is_ok())
+            .is_some_and(|entry| entry.try_send(frame.to_string()))
     }
 
     /// Emitter bound to the session's current owner, for tracked
@@ -1335,6 +1795,7 @@ impl AppState {
                 return DesktopOutcome::Unavailable(U::QueueFull);
             }
             let outbound = peer.outbound.clone();
+            let overflow = peer.overflow.clone();
             let frame = json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -1358,10 +1819,19 @@ impl AppState {
             );
             inner.srq_order.push(id.clone());
             inner.desktop_waiters.insert(id.clone(), waiter);
-            if outbound.try_send(frame.to_string()).is_err() {
-                Self::remove_open(&mut inner, &id);
-                inner.desktop_waiters.remove(&id);
-                return DesktopOutcome::Unavailable(U::WriterUnavailable);
+            match outbound.try_send(frame.to_string()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    overflow.send_replace(true);
+                    Self::remove_open(&mut inner, &id);
+                    inner.desktop_waiters.remove(&id);
+                    return DesktopOutcome::Unavailable(U::WriterUnavailable);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Self::remove_open(&mut inner, &id);
+                    inner.desktop_waiters.remove(&id);
+                    return DesktopOutcome::Unavailable(U::WriterUnavailable);
+                }
             }
         }
         let guard = PendingDesktop {
@@ -1559,15 +2029,17 @@ pub struct DesktopTurnIo {
     session_id: String,
     admission_id: String,
     fragments_written: Arc<AtomicBool>,
+    emit_live: bool,
 }
 
 impl DesktopTurnIo {
-    fn new(state: AppState, session_id: &str, admission_id: &str) -> Self {
+    fn new(state: AppState, session_id: &str, admission_id: &str, emit_live: bool) -> Self {
         Self {
             state,
             session_id: session_id.to_owned(),
             admission_id: admission_id.to_owned(),
             fragments_written: Arc::new(AtomicBool::new(false)),
+            emit_live,
         }
     }
 
@@ -1613,13 +2085,16 @@ impl DesktopTurnIo {
                 "admission_id".to_owned(),
                 Value::String(self.admission_id.clone()),
             );
-            AppState::stamp_event(
+            let stamped = AppState::stamp_event(
                 &mut inner,
                 &self.state.config,
                 &self.session_id,
                 json!({"type": event, "session_id": self.session_id,
                        "payload": Value::Object(payload)}),
             );
+            if self.emit_live {
+                AppState::emit_stamped_to_desktop_owner(&inner, &self.session_id, stamped);
+            }
             if fragment {
                 self.fragments_written.store(true, Ordering::Release);
             }
@@ -1638,8 +2113,7 @@ impl DesktopTurnIo {
                        "payload": Value::Object(payload)},
         });
         inner.peers.get(&owner).is_some_and(|peer| {
-            peer.kind == PeerKind::DesktopOperator
-                && peer.outbound.try_send(frame.to_string()).is_ok()
+            peer.kind == PeerKind::DesktopOperator && peer.try_send(frame.to_string())
         })
     }
 
@@ -1864,5 +2338,28 @@ mod tests {
 
         state.close_session(&b).unwrap();
         assert_eq!(*ended.lock().unwrap(), vec![a, b.clone(), b]);
+    }
+
+    #[test]
+    fn peer_outbound_queue_capacity_is_128_and_overflow_signals_close() {
+        assert_eq!(PEER_OUTBOUND_CAPACITY, 128);
+        let state = AppState::with_echo();
+        let (peer, _frames, overflow_rx) =
+            state.register_peer_streaming(PeerKind::DesktopOperator, true);
+        for index in 0..PEER_OUTBOUND_CAPACITY {
+            assert!(
+                state.emit_to_peer(peer, &json!({"n": index})),
+                "frame {index} must fit within queue capacity"
+            );
+            assert!(!*overflow_rx.borrow(), "must not overflow before capacity");
+        }
+        assert!(
+            !state.emit_to_peer(peer, &json!({"n": PEER_OUTBOUND_CAPACITY})),
+            "frame beyond capacity must report failure"
+        );
+        assert!(
+            *overflow_rx.borrow(),
+            "overflow must signal the writer to close the socket"
+        );
     }
 }

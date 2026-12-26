@@ -25,11 +25,11 @@ use crate::state::{
 };
 use serde_json::{Map, Value, json};
 
-fn ok(id: Value, result: Value) -> Value {
+pub(crate) fn ok(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn err(id: Value, error: &RpcError) -> Value {
+pub(crate) fn err(id: Value, error: &RpcError) -> Value {
     let mut error_json = json!({"code": error.code, "message": error.message});
     if let Some(data) = &error.data {
         error_json["data"] = data.clone();
@@ -209,14 +209,14 @@ fn dispatch_method(
         "session.create" => session_create(method, params, state, caller),
         "session.list" => session_list(method, params, state),
         "session.resume" => session_resume(method, params, state, caller),
-        "session.close" => session_close(method, params, state),
-        "session.status" => session_status(method, params, state),
-        "session.history" => session_history(method, params, state),
-        "session.info" => session_info(method, params, state),
-        "session.events.since" => session_events_since(method, params, state),
+        "session.close" => session_close(method, params, state, caller),
+        "session.status" => session_status(method, params, state, caller),
+        "session.history" => session_history(method, params, state, caller),
+        "session.info" => session_info(method, params, state, caller),
+        "session.events.since" => session_events_since(method, params, state, caller),
         "session.events.stats" => session_events_stats(method, params, state),
         "prompt.submit" => prompt_submit(method, params, state, caller),
-        "prompt.cancel" | "session.interrupt" => prompt_cancel(method, params, state),
+        "prompt.cancel" | "session.interrupt" => prompt_cancel(method, params, state, caller),
         "request.answer" => request_answer(method, params, state, caller),
         "clarify.lock" => clarify_lock(method, params, state),
         "clarify.respond" => clarify_respond(method, params, state),
@@ -241,6 +241,8 @@ fn gateway_capabilities(
     Ok(json!({
         "per_session_exclusive_submit": false,
         "resumed_handshake": false,
+        "change_events": false,
+        "session_authority": false,
         "replay_epoch": state.replay_epoch(),
         "server_requests": SERVER_REQUEST_METHODS,
         "desktop_requests": DESKTOP_REQUEST_METHODS,
@@ -271,6 +273,9 @@ fn client_capabilities(
         "server_requests": SERVER_REQUEST_METHODS,
         "desktop_requests": DESKTOP_REQUEST_METHODS,
         "declines_not_shown": true,
+        "resumed_handshake": false,
+        "change_events": false,
+        "session_authority": false,
         "canonical_clarify_batch": false,
         "client_activity": false,
         "client_activity_connection": false,
@@ -394,17 +399,15 @@ fn session_create(
         }
     };
     let message_count = seed_messages.len();
-    let session = state.create_session(
+    let session = state.create_session_for_peer(
+        caller,
         opt_str(params, "title"),
         opt_str(params, "cwd"),
         opt_str(params, "model"),
         opt_str(params, "source"),
         str_param(params, "idempotency_key"),
         seed_messages,
-    );
-    if let Some(peer) = caller {
-        state.attach_session_owner(&session.session_id, peer);
-    }
+    )?;
     Ok(json!({
         "session_id": session.session_id,
         "stored_session_id": session.stored_session_id,
@@ -442,14 +445,11 @@ fn session_resume(
         &["session_id", "stored_session_id", "profile"],
     )?;
     let session_id = require_session_id(params)?;
-    let session = state
-        .get_or_resume_session(&session_id)
-        .ok_or_else(RpcError::session_not_found)?;
-    if let Some(peer) = caller {
-        // The resuming window becomes the owner; requests raised toward
-        // a previous window close and new calls need fresh approval.
-        state.attach_session_owner(&session.session_id, peer);
-    }
+    let session = state.resume_session_for_peer(
+        caller,
+        &session_id,
+        str_param(params, "stored_session_id"),
+    )?;
     Ok(json!({
         "session_id": session.session_id,
         "stored_session_id": session.stored_session_id,
@@ -460,7 +460,12 @@ fn session_resume(
     }))
 }
 
-fn session_close(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+fn session_close(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
@@ -468,18 +473,24 @@ fn session_close(method: &str, params: &Map<String, Value>, state: &AppState) ->
     )?;
     let session_id = require_session_id(params)?;
     let messages = state
-        .close_session(&session_id)
+        .close_session_for_peer(caller, &session_id)?
         .ok_or_else(RpcError::session_not_found)?;
     Ok(json!({"closed": true, "session_id": session_id, "messages": messages}))
 }
 
-fn session_status(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+fn session_status(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
         &["session_id", "stored_session_id", "profile"],
     )?;
     let session_id = require_session_id(params)?;
+    state.ensure_session_access(caller, &session_id)?;
     let session = state
         .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
@@ -497,6 +508,7 @@ fn session_history(
     method: &str,
     params: &Map<String, Value>,
     state: &AppState,
+    caller: Option<PeerId>,
 ) -> RpcResult<Value> {
     reject_extra(
         method,
@@ -504,6 +516,7 @@ fn session_history(
         &["session_id", "stored_session_id", "profile"],
     )?;
     let session_id = require_session_id(params)?;
+    state.ensure_session_access(caller, &session_id)?;
     let session = state
         .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
@@ -514,13 +527,19 @@ fn session_history(
     }))
 }
 
-fn session_info(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+fn session_info(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
         &["session_id", "stored_session_id", "profile"],
     )?;
     let session_id = require_session_id(params)?;
+    state.ensure_session_access(caller, &session_id)?;
     let session = state
         .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
@@ -531,6 +550,7 @@ fn session_events_since(
     method: &str,
     params: &Map<String, Value>,
     state: &AppState,
+    caller: Option<PeerId>,
 ) -> RpcResult<Value> {
     reject_extra(
         method,
@@ -551,7 +571,12 @@ fn session_events_since(
         .find_map(|key| params.get(*key))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let page = state.events_since(&session_id, last_seen)?;
+    let page = state.events_since_for_peer(
+        caller,
+        &session_id,
+        last_seen,
+        str_param(params, "stored_session_id"),
+    )?;
     Ok(json!({
         "events": page.events,
         "latest_seq": page.latest_seq,
@@ -596,12 +621,37 @@ fn prompt_text(params: &Map<String, Value>) -> RpcResult<String> {
     }
 }
 
-fn prompt_submit(
-    method: &str,
-    params: &Map<String, Value>,
-    state: &AppState,
-    caller: Option<PeerId>,
-) -> RpcResult<Value> {
+pub(crate) struct PromptSubmitArgs {
+    pub session_id: String,
+    pub stored_session_id: Option<String>,
+    pub text: String,
+}
+
+pub(crate) fn parse_prompt_submit_frame(
+    req: &Value,
+) -> Option<(bool, Value, RpcResult<PromptSubmitArgs>)> {
+    let object = req.as_object()?;
+    if object.get("method").and_then(Value::as_str) != Some("prompt.submit") {
+        return None;
+    }
+    let is_notification = !object.contains_key("id");
+    let reply_id = object.get("id").cloned().unwrap_or(Value::Null);
+    let params: Map<String, Value> = match object.get("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Some((
+                is_notification,
+                reply_id,
+                Err(RpcError::new(-32602, "invalid params: expected an object")),
+            ));
+        }
+    };
+    let parsed = parse_prompt_submit("prompt.submit", &params);
+    Some((is_notification, reply_id, parsed))
+}
+
+fn parse_prompt_submit(method: &str, params: &Map<String, Value>) -> RpcResult<PromptSubmitArgs> {
     reject_extra(
         method,
         params,
@@ -643,24 +693,42 @@ fn prompt_submit(
         return Err(RpcError::new(4029, "unconfirmed truncation refused"));
     }
     let session_id = require_session_id(params)?;
+    let stored_session_id = opt_str(params, "stored_session_id");
     let text = prompt_text(params)?;
-    // The submitting window owns the live turn: desktop requests the
-    // turn raises are routed to it alone.
-    if let Some(peer) = caller
-        && state.get_session(&session_id).is_some()
-    {
-        state.attach_session_owner(&session_id, peer);
-    }
-    let outcome = state.submit_prompt(&session_id, &text)?;
+    Ok(PromptSubmitArgs {
+        session_id,
+        stored_session_id,
+        text,
+    })
+}
+
+fn prompt_submit(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    let args = parse_prompt_submit(method, params)?;
+    let outcome = state.submit_prompt_for_peer(
+        caller,
+        &args.session_id,
+        &args.text,
+        args.stored_session_id.as_deref(),
+    )?;
     Ok(json!({
         "status": "streaming",
-        "session_id": session_id,
+        "session_id": args.session_id,
         "admission_id": outcome.admission_id,
         "assistant_text": outcome.assistant_text,
     }))
 }
 
-fn prompt_cancel(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+fn prompt_cancel(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
     reject_extra(
         method,
         params,
@@ -675,7 +743,8 @@ fn prompt_cancel(method: &str, params: &Map<String, Value>, state: &AppState) ->
         ],
     )?;
     let session_id = require_session_id(params)?;
-    let admission_id = state.cancel_prompt(&session_id, str_param(params, "admission_id"))?;
+    let admission_id =
+        state.cancel_prompt_for_peer(caller, &session_id, str_param(params, "admission_id"))?;
     Ok(json!({
         "status": if method == "session.interrupt" { "interrupted" } else { "cancelled" },
         "ok": true,
