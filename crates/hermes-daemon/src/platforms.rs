@@ -64,6 +64,7 @@ pub mod google_chat;
 pub mod irc;
 pub mod line;
 pub mod matrix;
+pub mod mattermost;
 pub mod ntfy;
 pub mod options;
 pub mod other;
@@ -125,6 +126,7 @@ pub const FACTORIES: &[(&str, Factory)] = &[
     ("irc", irc::build),
     ("line", line::build),
     ("matrix", matrix::build),
+    ("mattermost", mattermost::build),
     ("ntfy", ntfy::build),
     ("photon", photon::build),
     ("raft", raft::build),
