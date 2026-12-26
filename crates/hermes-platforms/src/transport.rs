@@ -8,6 +8,7 @@
 //! never hardcodes a port number.
 
 pub mod lines;
+pub mod ws;
 
 use hermes_gateway::AdapterError;
 use serde_json::Value;
