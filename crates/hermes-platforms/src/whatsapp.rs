@@ -39,6 +39,7 @@ use crate::transport::{
     HttpRequest, HttpResponse, HttpTransport, TransportError, ensure_success_with_token,
     scrub_text_credentials, transport_error,
 };
+use hermes_gateway::messaging::{Event, Kind};
 use hermes_gateway::{
     AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId, sign_hmac_sha256_hex,
 };
@@ -457,8 +458,9 @@ pub fn parse_bridge_message(data: &Value) -> Result<Option<InboundMessage>, Adap
 /// WhatsApp bridge client over an injected [`HttpTransport`].
 /// Inbound messages are queued via
 /// [`WhatsAppAdapter::ingest_bridge_message`] or drained with
-/// [`WhatsAppAdapter::poll_once`]; a background poll loop belongs to
-/// gateway wiring, like Signal's SSE reader.
+/// [`WhatsAppAdapter::poll_once`]; the gateway's single polling
+/// worker runs [`WhatsAppAdapter::run_poll_loop`] beside this same
+/// instance, like Signal's SSE reader.
 pub struct WhatsAppAdapter {
     transport: Arc<dyn HttpTransport>,
     config: WhatsAppConfig,
@@ -893,6 +895,33 @@ impl WhatsAppAdapter {
         }
         Ok(queued)
     }
+
+    /// Poll the bridge every 500 ms until this adapter is closed.
+    /// One worker owns this loop (the daemon's worker wrapper), so a
+    /// supervisor timeout cannot cancel a destructive drain halfway:
+    /// each `GET /messages` runs to completion or not at all. A
+    /// failed poll is logged once per distinct error (the adapter
+    /// has already scrubbed the bridge token from it) and the loop
+    /// keeps polling; `Ok` polls reset the logged error.
+    pub async fn run_poll_loop(self: &Arc<Self>) {
+        let mut last_error: Option<String> = None;
+        loop {
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            match self.poll_once().await {
+                Ok(_) => last_error = None,
+                Err(e) => {
+                    let text = e.to_string();
+                    if last_error.as_deref() != Some(text.as_str()) {
+                        eprintln!("hermes-agent gateway: whatsapp bridge poll error: {text}");
+                        last_error = Some(text);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -909,10 +938,40 @@ impl PlatformAdapter for WhatsAppAdapter {
         self.inbox.pop()
     }
 
+    /// Wait for the next queued bridge message and wrap it as a
+    /// Plan 01 event: [`Event::legacy`] supplies the stable id (the
+    /// wamid, deduplicated at ingest) and addressing; the route kind
+    /// then follows the chat JID — `@g.us` is a group, every other
+    /// bridge chat is a direct message. Messages with a non-finite
+    /// timestamp are dropped at ingress, as the default mapping does.
+    async fn next_event(&self) -> Option<Event> {
+        while let Some(msg) = self.inbox.next().await {
+            if !msg.timestamp.is_finite() {
+                continue;
+            }
+            let mut event = Event::legacy(msg);
+            event.route.kind = if event.route.chat.ends_with("@g.us") {
+                Kind::Group
+            } else {
+                Kind::Dm
+            };
+            return Some(event);
+        }
+        None
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
         self.inbox.close();
         self.inbox.clear();
+    }
+
+    /// Close for quiesce: the poll loop stops and parked readers
+    /// wake, but already-queued messages still drain first.
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.inbox.close();
+        Ok(())
     }
 }
 
@@ -2147,5 +2206,52 @@ mod tests {
             adapter.config().bridge_token.as_deref(),
             Some("secret-token")
         );
+    }
+
+    #[tokio::test]
+    async fn next_event_waits_and_classifies_dm_and_group() {
+        use hermes_gateway::messaging::Kind;
+
+        let fake = Arc::new(FakeTransport::with_handler(|_| {
+            HttpResponse::json(200, &json!([]))
+        }));
+        let adapter = Arc::new(WhatsAppAdapter::new(fake, cfg()));
+        // Waiting: next_event parks on the inbox until a poll ingests.
+        let waiting = Arc::clone(&adapter);
+        let pending = tokio::spawn(async move { waiting.next_event().await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !pending.is_finished(),
+            "next_event must wait on the inbox, not pop once"
+        );
+        adapter
+            .ingest_bridge_message(&json!({
+                "chatId": "15550102030@s.whatsapp.net",
+                "body": "dm hello",
+                "senderId": "15550102030@s.whatsapp.net",
+                "messageId": "wamid.dm1"
+            }))
+            .expect("ingest dm");
+        let dm = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("dm event in time")
+            .expect("reader joins")
+            .expect("dm event");
+        assert_eq!(dm.event_id, "wamid.dm1");
+        assert_eq!(dm.route.kind, Kind::Dm);
+        assert_eq!(dm.route.chat, "15550102030@s.whatsapp.net");
+
+        adapter
+            .ingest_bridge_message(&json!({
+                "chatId": "1203630@g.us",
+                "body": "group hello",
+                "senderId": "15550102030@s.whatsapp.net",
+                "messageId": "wamid.grp1"
+            }))
+            .expect("ingest group");
+        let group = adapter.next_event().await.expect("group event");
+        assert_eq!(group.route.kind, Kind::Group);
+        assert_eq!(group.event_id, "wamid.grp1");
+        assert_eq!(group.route.chat, "1203630@g.us");
     }
 }
