@@ -8,18 +8,22 @@
 //! Inbound stream events (`event == "message"`) normalise with the
 //! topic as both chat and user id (ntfy has no authenticated user;
 //! the publisher-controlled title is deliberately NOT identity).
-//! The long-lived subscription stream loop is not ported — parsed
-//! events queue via [`NtfyAdapter::ingest_event`] (see unresolved).
+//! [`NtfyAdapter::run_stream_loop`] consumes the newline-delimited
+//! JSON stream via [`crate::transport::lines::open`] with bounded
+//! lines, idle timeout, terminal 401/404 handling, and backoff.
 
 use crate::common::{
     Inbox, basic_auth_header, bearer_header, json_str, json_str_nonempty, malformed,
     platform_error, pseudo_hex12, resolve_setting, trim_base_url,
 };
-use crate::transport::{HttpRequest, HttpTransport, transport_error};
+use crate::transport::lines::{self, trusted_stream_url};
+use crate::transport::{HttpRequest, HttpTransport, scrub_text_credentials, transport_error};
+use hermes_gateway::messaging::{Event, Kind, Limits};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Platform id for this adapter.
 pub const PLATFORM: &str = "ntfy";
@@ -32,6 +36,68 @@ pub const MAX_MESSAGE_LENGTH: usize = 4096;
 
 /// Echo tag added to outgoing messages for loop prevention.
 pub const ECHO_TAG: &str = "hermes-agent";
+
+/// Idle read timeout for the ntfy JSON stream.
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Maximum bytes accepted for a single ntfy stream line (64 KiB).
+pub const STREAM_MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Reconnect backoff schedule (seconds), matching Python `NtfyAdapter._run_stream`.
+pub const RETRY_DELAYS_SECS: [u64; 5] = [2, 5, 10, 30, 60];
+
+/// Return whether `topic` is a safe single path segment for ntfy URLs.
+pub fn is_valid_topic(topic: &str) -> bool {
+    !topic.is_empty()
+        && topic != "."
+        && topic != ".."
+        && !topic
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
+}
+
+/// Build `{server}/{topic}/json?poll=false` through [`reqwest::Url`]
+/// after validating `server` with [`trusted_stream_url`].
+pub fn build_stream_url(server: &str, topic: &str) -> Result<reqwest::Url, &'static str> {
+    if !is_valid_topic(topic) {
+        return Err("invalid ntfy topic");
+    }
+    let mut url = trusted_stream_url(server)?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| "stream url cannot be a base")?;
+        segs.pop_if_empty();
+        segs.push(topic);
+        segs.push("json");
+    }
+    url.query_pairs_mut().append_pair("poll", "false");
+    Ok(url)
+}
+
+fn scrub_if_token(text: String, token: &str) -> String {
+    if token.is_empty() {
+        text
+    } else {
+        scrub_text_credentials(&text, token)
+    }
+}
+
+fn build_publish_url(server: &str, topic: &str) -> Result<reqwest::Url, AdapterError> {
+    if !is_valid_topic(topic) {
+        return Err(platform_error(PLATFORM, "invalid ntfy publish topic"));
+    }
+    let mut url = reqwest::Url::parse(server)
+        .map_err(|_| platform_error(PLATFORM, "invalid ntfy server url"))?;
+    {
+        let mut segs = url
+            .path_segments_mut()
+            .map_err(|_| platform_error(PLATFORM, "ntfy server url cannot be a base"))?;
+        segs.pop_if_empty();
+        segs.push(topic);
+    }
+    Ok(url)
+}
 
 /// Build the `Authorization` header for an ntfy token:
 /// `user:pass` → Basic, anything else (trimmed) → Bearer, empty → none.
@@ -114,13 +180,8 @@ impl NtfyConfig {
         resolve_setting(self.topic.as_deref(), "NTFY_TOPIC", "")
     }
 
-    fn publish_topic(&self) -> String {
-        let explicit = resolve_setting(self.publish_topic.as_deref(), "NTFY_PUBLISH_TOPIC", "");
-        if explicit.is_empty() {
-            self.topic()
-        } else {
-            explicit
-        }
+    fn explicit_publish_topic(&self) -> String {
+        resolve_setting(self.publish_topic.as_deref(), "NTFY_PUBLISH_TOPIC", "")
     }
 
     fn token(&self) -> String {
@@ -129,7 +190,7 @@ impl NtfyConfig {
 
     /// Human-readable reason the adapter cannot operate, if any.
     pub fn unavailable_reason(&self) -> Option<String> {
-        if self.topic().is_empty() && self.publish_topic().is_empty() {
+        if self.topic().is_empty() && self.explicit_publish_topic().is_empty() {
             Some("NTFY_TOPIC is not set".to_owned())
         } else {
             None
@@ -219,12 +280,121 @@ impl NtfyAdapter {
     pub fn queued_len(&self) -> usize {
         self.inbox.len()
     }
+
+    fn close_for_terminal(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.inbox.close();
+    }
+
+    fn handle_stream_line(&self, raw: &[u8], configured_topic: &str) {
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            return;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
+        if !value.is_object() {
+            return;
+        }
+        if json_str(&value, "event") != "message" {
+            return;
+        }
+        if value.get("topic").and_then(Value::as_str) != Some(configured_topic) {
+            return;
+        }
+        let _ = self.ingest_event(&value);
+    }
+
+    /// Consume `{server}/{topic}/json?poll=false` until closed or a
+    /// terminal HTTP status (401/404) is received.
+    pub async fn run_stream_loop(self: &Arc<Self>) {
+        let topic = self.config.topic();
+        let server = self.config.server();
+        let token = self.config.token();
+        let stream_url = match build_stream_url(&server, &topic) {
+            Ok(url) => url,
+            Err(_) => {
+                eprintln!("hermes-agent gateway: ntfy invalid stream configuration");
+                self.close_for_terminal();
+                return;
+            }
+        };
+        let auth = build_auth_header(&token);
+        let mut retry_idx = 0usize;
+        loop {
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut req = HttpRequest::new("GET", stream_url.as_str());
+            if let Some(auth_value) = &auth {
+                req = req.header("Authorization", auth_value.as_str());
+            }
+            match lines::open(req, STREAM_IDLE_TIMEOUT, STREAM_MAX_LINE_BYTES).await {
+                Ok(mut stream) => match stream.status() {
+                    401 => {
+                        eprintln!("hermes-agent gateway: ntfy_unauthorized");
+                        self.close_for_terminal();
+                        return;
+                    }
+                    404 => {
+                        eprintln!("hermes-agent gateway: ntfy_topic_not_found");
+                        self.close_for_terminal();
+                        return;
+                    }
+                    200..=299 => {
+                        retry_idx = 0;
+                        loop {
+                            if self.closed.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            match tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()).await {
+                                Ok(Ok(Some(raw))) => self.handle_stream_line(&raw, &topic),
+                                Ok(Ok(None)) => break,
+                                Ok(Err(err)) => {
+                                    let msg = scrub_if_token(
+                                        transport_error(PLATFORM, &err).to_string(),
+                                        &token,
+                                    );
+                                    eprintln!("hermes-agent gateway: ntfy stream error: {msg}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    eprintln!("hermes-agent gateway: ntfy stream idle timeout");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    status => {
+                        eprintln!("hermes-agent gateway: ntfy stream HTTP {status}");
+                    }
+                },
+                Err(err) => {
+                    let msg = scrub_if_token(transport_error(PLATFORM, &err).to_string(), &token);
+                    eprintln!("hermes-agent gateway: ntfy stream open error: {msg}");
+                }
+            }
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            let delay = RETRY_DELAYS_SECS[retry_idx.min(RETRY_DELAYS_SECS.len() - 1)];
+            retry_idx = retry_idx.saturating_add(1);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl PlatformAdapter for NtfyAdapter {
     fn platform(&self) -> &str {
         PLATFORM
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            text: MAX_MESSAGE_LENGTH,
+            ..Limits::default()
+        }
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
@@ -236,21 +406,26 @@ impl PlatformAdapter for NtfyAdapter {
         if let Some(reason) = self.config.unavailable_reason() {
             return Err(AdapterError::Unavailable(reason));
         }
-        // chat_id on ntfy outbound is a topic override (Python uses
-        // chat_id as the publish topic when no publish_topic config).
-        let topic = if msg.chat_id.is_empty() {
-            self.config.publish_topic()
-        } else {
+        // When publish_topic is explicitly configured, always publish
+        // there (even when replying to an inbound event whose chat_id
+        // is the subscribe topic). Otherwise chat_id overrides topic.
+        let explicit_publish = self.config.explicit_publish_topic();
+        let topic = if !explicit_publish.is_empty() {
+            explicit_publish
+        } else if !msg.chat_id.is_empty() {
             msg.chat_id.clone()
+        } else {
+            self.config.topic()
         };
         if topic.is_empty() {
             return Err(AdapterError::Unavailable(
                 "NTFY_TOPIC is not set".to_owned(),
             ));
         }
-        let url = format!("{}/{topic}", self.config.server());
-        let mut req = HttpRequest::new("POST", url);
-        for (k, v) in publish_headers(&self.config.token(), self.config.markdown) {
+        let url = build_publish_url(&self.config.server(), &topic)?;
+        let token = self.config.token();
+        let mut req = HttpRequest::new("POST", url.as_str());
+        for (k, v) in publish_headers(&token, self.config.markdown) {
             req = req.header(&k, v);
         }
         // truncate_body returns bytes; header already set above, so set
@@ -265,10 +440,8 @@ impl PlatformAdapter for NtfyAdapter {
         if resp.status >= 300 {
             let body = resp.text_lossy();
             let excerpt: String = body.chars().take(200).collect();
-            return Err(platform_error(
-                PLATFORM,
-                format!("HTTP {}: {}", resp.status, excerpt),
-            ));
+            let detail = scrub_if_token(format!("HTTP {}: {}", resp.status, excerpt), &token);
+            return Err(platform_error(PLATFORM, detail));
         }
         // Receipt: server id when present, else 12-hex fallback (Python).
         let receipt = resp
@@ -284,9 +457,27 @@ impl PlatformAdapter for NtfyAdapter {
         self.inbox.pop()
     }
 
+    /// Wait for the next queued ntfy message and wrap it as a Plan 01
+    /// event carrying the stable provider id and topic-only identity.
+    async fn next_event(&self) -> Option<Event> {
+        while let Some(msg) = self.inbox.next().await {
+            if !msg.timestamp.is_finite() {
+                continue;
+            }
+            let mut event = Event::legacy(msg);
+            event.route.kind = Kind::Dm;
+            return Some(event);
+        }
+        None
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.close_for_terminal();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        self.inbox.close();
+        self.close_for_terminal();
         self.inbox.clear();
     }
 }

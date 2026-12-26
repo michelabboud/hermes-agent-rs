@@ -60,6 +60,7 @@ pub mod discord;
 pub mod google_chat;
 pub mod line;
 pub mod matrix;
+pub mod ntfy;
 pub mod options;
 pub mod other;
 pub mod signal;
@@ -113,6 +114,7 @@ pub const FACTORIES: &[(&str, Factory)] = &[
     ("google_chat", google_chat::build),
     ("line", line::build),
     ("matrix", matrix::build),
+    ("ntfy", ntfy::build),
     ("signal", signal::build),
     ("slack", slack::build),
     ("sms", sms::build),
