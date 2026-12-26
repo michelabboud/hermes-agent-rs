@@ -65,6 +65,7 @@ pub mod matrix;
 pub mod ntfy;
 pub mod options;
 pub mod other;
+pub mod photon;
 pub mod signal;
 pub mod slack;
 pub mod sms;
@@ -120,6 +121,7 @@ pub const FACTORIES: &[(&str, Factory)] = &[
     ("line", line::build),
     ("matrix", matrix::build),
     ("ntfy", ntfy::build),
+    ("photon", photon::build),
     ("signal", signal::build),
     ("slack", slack::build),
     ("sms", sms::build),

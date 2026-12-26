@@ -16,11 +16,14 @@ use crate::common::{
     Inbox, json_str, json_str_nonempty, malformed, now_unix_secs, parse_iso8601_secs,
     resolve_setting, trim_base_url,
 };
-use crate::transport::{HttpRequest, HttpTransport, ensure_success, transport_error};
+use crate::transport::{HttpRequest, HttpTransport, ensure_success, lines, transport_error};
+use hermes_gateway::messaging::{Event, Kind, Route};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Platform id for this adapter.
 pub const PLATFORM: &str = "photon";
@@ -30,6 +33,19 @@ pub const SIDECAR_TOKEN_HEADER: &str = "X-Hermes-Sidecar-Token";
 
 /// Outbound text cap (Python `_MAX_MESSAGE_LENGTH = 8000`).
 pub const MAX_MESSAGE_LENGTH: usize = 8000;
+
+/// Maximum NDJSON inbound frame size (1 MiB for text plan).
+const INBOUND_MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Per-read idle timeout for the inbound NDJSON stream.
+const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Initial reconnect delay (seconds) on transient stream failure/EOF.
+const BACKOFF_INITIAL_SECS: u64 = 1;
+/// Maximum reconnect delay (seconds).
+const BACKOFF_MAX_SECS: u64 = 30;
+/// Bounded capacity for the typed event queue.
+const EVENT_QUEUE_CAPACITY: usize = 1000;
+/// Bounded capacity for inbound message-id deduplication.
+const SEEN_IDS_CAPACITY: usize = 2048;
 
 /// Photon adapter configuration.
 #[derive(Debug, Clone, Default)]
@@ -223,13 +239,160 @@ pub fn parse_inbound_event(
     }
 }
 
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+    capacity: usize,
+    changed: tokio::sync::Notify,
+}
+
+struct EventQueueState {
+    queue: VecDeque<Event>,
+    closed: bool,
+}
+
+impl EventQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(EventQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            capacity: capacity.max(1),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn push(&self, event: Event) -> bool {
+        {
+            let mut state = self.state.lock().expect("event queue lock");
+            if state.closed {
+                return false;
+            }
+            while state.queue.len() >= self.capacity {
+                state.queue.pop_front();
+            }
+            state.queue.push_back(event);
+        }
+        self.changed.notify_one();
+        true
+    }
+
+    async fn next(&self) -> Option<Event> {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("event queue lock");
+                if let Some(event) = state.queue.pop_front() {
+                    return Some(event);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut state = self.state.lock().expect("event queue lock");
+            state.closed = true;
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn clear(&self) {
+        self.state.lock().expect("event queue lock").queue.clear();
+    }
+}
+
+#[derive(Default)]
+struct SeenIds {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl SeenIds {
+    /// Record `id`; returns `false` if already seen.
+    fn insert(&mut self, id: &str) -> bool {
+        if self.set.contains(id) {
+            return false;
+        }
+        if self.order.len() >= SEEN_IDS_CAPACITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        let owned = id.to_owned();
+        self.order.push_back(owned.clone());
+        self.set.insert(owned);
+        true
+    }
+}
+
+fn space_kind(event: &Value) -> Kind {
+    match event
+        .get("space")
+        .map(|s| json_str(s, "type").trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("group") | Some("channel") | Some("room") => Kind::Group,
+        _ => Kind::Dm,
+    }
+}
+
+fn build_event(raw: &Value, msg: InboundMessage) -> Event {
+    let kind = space_kind(raw);
+    let chat = msg.chat_id.clone();
+    let event_id = match &msg.message_id {
+        Some(id) if !id.is_empty() => id.clone(),
+        _ => Event::legacy(msg.clone()).event_id,
+    };
+    Event {
+        msg,
+        route: Route {
+            chat,
+            kind,
+            thread: None,
+            scope: None,
+        },
+        event_id,
+        files: Vec::new(),
+        addressed: true,
+        callback: None,
+        bot: false,
+    }
+}
+
+fn build_inbound_url(base: &reqwest::Url) -> Result<reqwest::Url, &'static str> {
+    let mut url = base.clone();
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|_| "stream url cannot be a base")?;
+        path.pop_if_empty();
+        path.push("inbound");
+    }
+    Ok(url)
+}
+
+enum StreamOutcome {
+    Eof,
+    Unauthorized,
+    Retry(String),
+}
+
 /// Photon adapter implementing the frozen F3a contract over the
 /// spectrum-ts sidecar HTTP contract.
 pub struct PhotonAdapter {
     transport: Arc<dyn HttpTransport>,
     config: PhotonConfig,
     inbox: Arc<Inbox>,
-    sent_ids: std::sync::Mutex<std::collections::HashSet<String>>,
+    events: Arc<EventQueue>,
+    sent_ids: Mutex<HashSet<String>>,
+    seen_ids: Mutex<SeenIds>,
     closed: AtomicBool,
 }
 
@@ -240,7 +403,9 @@ impl PhotonAdapter {
             transport,
             config,
             inbox: Arc::new(Inbox::default()),
-            sent_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            events: Arc::new(EventQueue::new(EVENT_QUEUE_CAPACITY)),
+            sent_ids: Mutex::new(HashSet::new()),
+            seen_ids: Mutex::new(SeenIds::default()),
             closed: AtomicBool::new(false),
         }
     }
@@ -250,7 +415,7 @@ impl PhotonAdapter {
         self.inbox.clone()
     }
 
-    /// Remember a sent message id (reaction gating parity).
+    /// Remember a sent message id (echo filtering and reaction gating parity).
     pub fn record_sent(&self, message_id: &str) {
         self.sent_ids
             .lock()
@@ -259,14 +424,165 @@ impl PhotonAdapter {
     }
 
     /// Normalise one inbound sidecar event and queue it when dispatchable.
+    ///
+    /// Drops echoes whose `messageId` was recorded via [`Self::record_sent`]
+    /// and duplicate inbound `messageId`s seen previously.
     pub fn ingest_event(&self, event: &Value) -> Result<Option<InboundMessage>, AdapterError> {
-        let sent = self.sent_ids.lock().expect("lock");
-        let parsed = parse_inbound_event(event, Some(&sent))?;
-        drop(sent);
-        if let Some(msg) = &parsed {
-            self.inbox.push(msg.clone());
+        if self.closed.load(Ordering::Relaxed) {
+            return Ok(None);
         }
-        Ok(parsed)
+        let parsed = {
+            let sent = self.sent_ids.lock().expect("lock");
+            if let Some(mid) = json_str_nonempty(event, "messageId")
+                && sent.contains(&mid)
+            {
+                return Ok(None);
+            }
+            parse_inbound_event(event, Some(&sent))?
+        };
+        let Some(msg) = parsed else {
+            return Ok(None);
+        };
+        if let Some(mid) = msg.message_id.as_deref().filter(|s| !s.is_empty())
+            && !self.seen_ids.lock().expect("lock").insert(mid)
+        {
+            return Ok(None);
+        }
+        let event_out = build_event(event, msg.clone());
+        if self.inbox.push(msg.clone()) {
+            self.events.push(event_out);
+        }
+        Ok(Some(msg))
+    }
+
+    /// Stream NDJSON inbound events from `{sidecar_url}/inbound` until
+    /// closed or refused with HTTP 401.
+    ///
+    /// Validates `sidecar_url` with [`lines::trusted_stream_url`], enforces
+    /// a 1 MiB line cap and 90 s per-read idle timeout, and reconnects on
+    /// transient errors/EOF with exponential backoff (1 -> 2 -> 4 -> 8 ->
+    /// 16 -> 30 s max). HTTP 401 is treated as a terminal credential refusal
+    /// that closes the queues and exits without logging the token.
+    pub async fn run_inbound_loop(self: &Arc<Self>) {
+        if let Some(reason) = self.config.unavailable_reason() {
+            eprintln!("hermes-agent gateway: photon inbound unavailable: {reason}");
+            self.close_queues();
+            return;
+        }
+        let base_raw = self.config.base_url();
+        let base_url = match lines::trusted_stream_url(&base_raw) {
+            Ok(url) => url,
+            Err(reason) => {
+                eprintln!("hermes-agent gateway: photon inbound refused: {reason}");
+                self.close_queues();
+                return;
+            }
+        };
+        let inbound_url = match build_inbound_url(&base_url) {
+            Ok(url) => url,
+            Err(reason) => {
+                eprintln!("hermes-agent gateway: photon inbound refused: {reason}");
+                self.close_queues();
+                return;
+            }
+        };
+        let token = self.config.token();
+
+        let mut delay_secs = BACKOFF_INITIAL_SECS;
+        let mut last_error: Option<String> = None;
+        loop {
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            match self
+                .inbound_once(
+                    inbound_url.as_str(),
+                    &token,
+                    &mut delay_secs,
+                    &mut last_error,
+                )
+                .await
+            {
+                StreamOutcome::Unauthorized => {
+                    eprintln!(
+                        "hermes-agent gateway: photon inbound refused (HTTP 401): check sidecar token"
+                    );
+                    self.close_queues();
+                    break;
+                }
+                StreamOutcome::Eof => {
+                    if self.closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                StreamOutcome::Retry(detail) => {
+                    if self.closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if last_error.as_deref() != Some(detail.as_str()) {
+                        eprintln!("hermes-agent gateway: photon inbound error: {detail}");
+                        last_error = Some(detail);
+                    }
+                }
+            }
+            if self.closed.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            delay_secs = (delay_secs * 2).min(BACKOFF_MAX_SECS);
+        }
+    }
+
+    async fn inbound_once(
+        &self,
+        inbound_url: &str,
+        token: &str,
+        delay_secs: &mut u64,
+        last_error: &mut Option<String>,
+    ) -> StreamOutcome {
+        let req = HttpRequest::new("GET", inbound_url).header(SIDECAR_TOKEN_HEADER, token);
+        let mut stream = match lines::open(req, INBOUND_IDLE_TIMEOUT, INBOUND_MAX_LINE_BYTES).await
+        {
+            Ok(stream) => stream,
+            Err(err) => return StreamOutcome::Retry(transport_error(PLATFORM, &err).to_string()),
+        };
+        let status = stream.status();
+        if status == 401 {
+            return StreamOutcome::Unauthorized;
+        }
+        if !(200..300).contains(&status) {
+            return StreamOutcome::Retry(format!("sidecar /inbound returned HTTP {status}"));
+        }
+        while !self.closed.load(Ordering::Relaxed) {
+            match stream.next().await {
+                Ok(Some(raw_line)) => {
+                    *delay_secs = BACKOFF_INITIAL_SECS;
+                    *last_error = None;
+                    let Ok(line) = std::str::from_utf8(&raw_line) else {
+                        continue;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let _ = self.ingest_event(&value);
+                }
+                Ok(None) => return StreamOutcome::Eof,
+                Err(err) => {
+                    return StreamOutcome::Retry(transport_error(PLATFORM, &err).to_string());
+                }
+            }
+        }
+        StreamOutcome::Eof
+    }
+
+    fn close_queues(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.inbox.close();
+        self.events.close();
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<Value, AdapterError> {
@@ -318,10 +634,25 @@ impl PlatformAdapter for PhotonAdapter {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        while let Some(event) = self.events.next().await {
+            if !event.msg.timestamp.is_finite() {
+                continue;
+            }
+            return Some(event);
+        }
+        None
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.close_queues();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        self.inbox.close();
+        self.close_queues();
         self.inbox.clear();
+        self.events.clear();
     }
 }
 
@@ -537,5 +868,92 @@ mod tests {
             adapter.next_inbound().await.expect("inbound").text,
             "reaction:added:❤️"
         );
+    }
+
+    #[tokio::test]
+    async fn ingest_skips_sent_ids_duplicates_and_preserves_group_kind() {
+        let fake = Arc::new(FakeTransport::with_handler(|_| {
+            HttpResponse::text(200, "{}")
+        }));
+        let adapter = PhotonAdapter::new(fake, cfg());
+        adapter.record_sent("self-echo");
+
+        let echo = json!({
+            "messageId": "self-echo",
+            "space": {"id": "s1", "type": "dm"},
+            "sender": {"id": "bot"},
+            "content": {"type": "text", "text": "my own echo"}
+        });
+        assert!(adapter.ingest_event(&echo).expect("ok").is_none());
+
+        let group_msg = json!({
+            "messageId": "grp-1",
+            "space": {"id": "g-42", "type": "group"},
+            "sender": {"id": "u-7"},
+            "content": {"type": "text", "text": "hello room"},
+            "timestamp": "2026-01-02T03:04:05Z"
+        });
+        assert!(adapter.ingest_event(&group_msg).expect("ok").is_some());
+        // Duplicate messageId is dropped.
+        assert!(adapter.ingest_event(&group_msg).expect("ok").is_none());
+
+        let event = tokio::time::timeout(Duration::from_secs(2), adapter.next_event())
+            .await
+            .expect("event in time")
+            .expect("one event");
+        assert_eq!(event.event_id, "grp-1");
+        assert_eq!(event.route.kind, Kind::Group);
+        assert_eq!(event.route.chat, "g-42");
+        assert_eq!(event.msg.text, "hello room");
+        assert_eq!(adapter.inbox().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_loop_401_is_terminal_and_closes_queues() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let fake = Arc::new(FakeTransport::with_handler(|_| {
+            HttpResponse::text(200, "{}")
+        }));
+        let adapter = Arc::new(PhotonAdapter::new(
+            fake,
+            PhotonConfig {
+                sidecar_url: Some(format!("http://127.0.0.1:{port}")),
+                sidecar_token: Some("bad-secret".to_owned()),
+                markdown: true,
+            },
+        ));
+        let worker = Arc::clone(&adapter);
+        let task = tokio::spawn(async move { worker.run_inbound_loop().await });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("401 exits promptly")
+            .expect("loop join");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "401 must not retry");
+        assert!(adapter.next_event().await.is_none());
+        assert!(adapter.inbox().is_closed());
+        server.abort();
     }
 }
