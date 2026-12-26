@@ -11,6 +11,7 @@
 //! [`EmailAdapter::ingest_message`] (recorded in unresolved).
 
 pub mod imap;
+pub mod incoming;
 
 use crate::common::{
     Inbox, malformed, next_counter, now_unix_secs, platform_error, resolve_setting,
