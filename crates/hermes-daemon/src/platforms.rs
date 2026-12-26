@@ -61,6 +61,7 @@ pub mod bluebubbles;
 pub mod buzz;
 pub mod discord;
 pub mod google_chat;
+pub mod irc;
 pub mod line;
 pub mod matrix;
 pub mod ntfy;
@@ -121,6 +122,7 @@ pub const FACTORIES: &[(&str, Factory)] = &[
     ("buzz", buzz::build),
     ("discord", discord::build),
     ("google_chat", google_chat::build),
+    ("irc", irc::build),
     ("line", line::build),
     ("matrix", matrix::build),
     ("ntfy", ntfy::build),
