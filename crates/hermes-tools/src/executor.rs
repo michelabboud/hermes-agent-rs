@@ -47,6 +47,7 @@ pub const DEFAULT_PER_CALL_TIMEOUT: Duration = Duration::from_secs(420);
 /// even if registered parallel-safe (Python `_NEVER_PARALLEL_TOOLS`).
 pub const NEVER_PARALLEL_TOOLS: &[&str] = &[
     "clarify",
+    "computer_use",
     "manage_connections",
     "manage_catalog",
     "setup_beat",

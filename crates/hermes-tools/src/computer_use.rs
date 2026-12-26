@@ -9,11 +9,20 @@
 //! [`ComputerUseCall::approval_scopes`] names the approval scopes a
 //! later gated dispatch must ask for, in order.
 
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use hermes_contracts::{ContractsResult, ToolSpec};
+use hermes_security::{ApprovalChoice, ApprovalPrompt, ApprovalRequest, RiskClass};
 use serde_json::{Map, Value, json};
 
-use hermes_contracts::ToolSpec;
-
+use crate::computer_use_capture::CuaTarget;
+use crate::computer_use_output::CapturePresenter;
 pub use crate::mcp_tools::CuaTransport;
+use crate::registry::{HermesToolRegistry, RegistrationOptions, handler_fn};
 
 /// Default bound on the driver's accessibility-tree walk per capture
 /// (Python `_DEFAULT_AX_MAX_ELEMENTS`). `0` uses the driver default.
@@ -581,6 +590,727 @@ impl ComputerUseCall {
         }
         scopes
     }
+}
+
+/// Host authority seam for gated `computer_use` registration (plan 10 D04).
+///
+/// Implementations supply server-owned profile, session, seat, lease-epoch,
+/// and interactive approval authorities. Model arguments never override any
+/// method on this trait.
+#[async_trait::async_trait]
+pub trait ComputerUseHost: Send + Sync {
+    fn profile_home(&self) -> &Path;
+    fn session_id(&self) -> &str;
+    fn seat_id(&self) -> &str;
+    fn agent_lease_epoch(&self) -> Result<u64, String>;
+    fn prompt(&self) -> &dyn ApprovalPrompt;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SeatKey {
+    profile_home: PathBuf,
+    seat_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    seat: SeatKey,
+    session_id: String,
+}
+
+struct SessionState {
+    driver: Option<CuaTransport>,
+    target: Option<CuaTarget>,
+    presenter: CapturePresenter,
+    session_grants: BTreeSet<String>,
+}
+
+impl SessionState {
+    fn new(profile_home: PathBuf, session_id: &str) -> Self {
+        Self {
+            driver: None,
+            target: None,
+            presenter: CapturePresenter::new(profile_home, session_id),
+            session_grants: BTreeSet::new(),
+        }
+    }
+
+    fn clear_on_takeover(&mut self) {
+        self.target = None;
+        self.presenter.reset();
+    }
+}
+
+struct CallTarget<'a> {
+    host: &'a dyn ComputerUseHost,
+    config: &'a CuaConfig,
+    driver_cmd: Option<&'a OsStr>,
+    admitted_epoch: u64,
+}
+
+type SeatLockMap = Mutex<HashMap<SeatKey, Weak<tokio::sync::Mutex<()>>>>;
+type SessionSlotMap = Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<SessionState>>>>;
+
+fn seat_locks() -> &'static SeatLockMap {
+    static LOCKS: OnceLock<SeatLockMap> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_slots() -> &'static SessionSlotMap {
+    static SLOTS: OnceLock<SessionSlotMap> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn seat_key_for(profile_home: &Path, seat_id: &str) -> SeatKey {
+    let normalized =
+        std::fs::canonicalize(profile_home).unwrap_or_else(|_| profile_home.to_path_buf());
+    SeatKey {
+        profile_home: normalized,
+        seat_id: seat_id.to_string(),
+    }
+}
+
+fn get_or_create_seat_lock(key: &SeatKey) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = seat_locks().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key.clone(), Arc::downgrade(&created));
+    created
+}
+
+fn get_or_create_session_slot(key: &SessionKey) -> Arc<tokio::sync::Mutex<SessionState>> {
+    let mut map = session_slots().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(tokio::sync::Mutex::new(SessionState::new(
+        key.seat.profile_home.clone(),
+        &key.session_id,
+    )));
+    map.insert(key.clone(), Arc::downgrade(&created));
+    created
+}
+
+impl HermesToolRegistry {
+    /// Register the gated `computer_use` tool bound to `host` and
+    /// server-owned `config`. Never spawns a driver during registration and
+    /// always registers with `parallel_safe: false`.
+    pub fn register_computer_use(
+        &self,
+        host: Arc<dyn ComputerUseHost>,
+        config: CuaConfig,
+    ) -> ContractsResult<()> {
+        self.register_computer_use_with_cmd(host, config, None)
+    }
+
+    /// Register the gated `computer_use` tool using an explicit driver
+    /// executable override without reading or mutating `HERMES_CUA_DRIVER_CMD`.
+    pub fn register_computer_use_with_cmd(
+        &self,
+        host: Arc<dyn ComputerUseHost>,
+        config: CuaConfig,
+        driver_cmd: Option<OsString>,
+    ) -> ContractsResult<()> {
+        let seat_key = seat_key_for(host.profile_home(), host.seat_id());
+        let session_key = SessionKey {
+            seat: seat_key.clone(),
+            session_id: host.session_id().to_string(),
+        };
+        let seat_lock = get_or_create_seat_lock(&seat_key);
+        let session_slot = get_or_create_session_slot(&session_key);
+        let handler = handler_fn(move |args: Value| {
+            let host = Arc::clone(&host);
+            let config = config.clone();
+            let driver_cmd = driver_cmd.clone();
+            let seat_lock = Arc::clone(&seat_lock);
+            let session_slot = Arc::clone(&session_slot);
+            async move {
+                handle_computer_use_call(host, config, driver_cmd, seat_lock, session_slot, args)
+                    .await
+            }
+        });
+        self.register_with_handler_opts(
+            computer_use_spec(),
+            handler,
+            RegistrationOptions {
+                parallel_safe: false,
+            },
+        )
+    }
+}
+
+/// Release one session's `computer_use` driver, sticky target, presenter
+/// dedup state, and session-scoped approval grants. Idempotent; returns
+/// `true` iff live state was released.
+pub async fn release_computer_use_session(host: &dyn ComputerUseHost) -> bool {
+    let seat_key = seat_key_for(host.profile_home(), host.seat_id());
+    let session_key = SessionKey {
+        seat: seat_key.clone(),
+        session_id: host.session_id().to_string(),
+    };
+    let seat_lock = {
+        let map = seat_locks().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&seat_key).and_then(Weak::upgrade)
+    };
+    let session_slot = {
+        let map = session_slots().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&session_key).and_then(Weak::upgrade)
+    };
+    let (Some(seat_lock), Some(session_slot)) = (seat_lock, session_slot) else {
+        return false;
+    };
+    let _seat_guard = seat_lock.lock().await;
+    let mut session = session_slot.lock().await;
+    let had_state =
+        session.driver.is_some() || session.target.is_some() || !session.session_grants.is_empty();
+    session.target = None;
+    session.presenter.reset();
+    session.session_grants.clear();
+    if let Some(driver) = session.driver.take() {
+        let _ = driver.close().await;
+    }
+    had_state
+}
+
+async fn handle_computer_use_call(
+    host: Arc<dyn ComputerUseHost>,
+    config: CuaConfig,
+    driver_cmd: Option<OsString>,
+    seat_lock: Arc<tokio::sync::Mutex<()>>,
+    session_slot: Arc<tokio::sync::Mutex<SessionState>>,
+    args: Value,
+) -> Result<Value, Value> {
+    let action_hint = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+
+    // Read the seat lease epoch before preflight or any driver work.
+    let admitted_epoch = match host.agent_lease_epoch() {
+        Ok(epoch) => epoch,
+        Err(reason) => return Err(human_has_control_error(&action_hint, &reason)),
+    };
+
+    // Preflight runs hard blocks and field validation before approval or spawn.
+    let call = ComputerUseCall::parse(args)?;
+
+    // Reject non-`cua` backends and widened permission modes without spawning.
+    let backend = config.backend.trim();
+    if backend != "cua" {
+        return Err(json!({
+            "ok": false,
+            "action": call.action,
+            "code": "unsupported_backend",
+            "error": format!(
+                "computer_use backend unavailable: unsupported backend '{}'",
+                sanitize_notice(backend)
+            ),
+        }));
+    }
+    if !matches!(config.permission_mode.as_str(), "standard" | "bounded") {
+        return Err(json!({
+            "ok": false,
+            "action": call.action,
+            "code": "unsupported_permission_mode",
+            "error": format!(
+                "computer_use backend unavailable: unsupported permission mode '{}' (only 'standard' and 'bounded' are allowed)",
+                sanitize_notice(&config.permission_mode)
+            ),
+        }));
+    }
+
+    if call.action == "wait" {
+        let seconds = call
+            .args
+            .get("seconds")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.0, 30.0);
+        tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+        ensure_same_lease_epoch(host.as_ref(), admitted_epoch, &call.action)?;
+        let message = format!("waited {seconds:.2}s");
+        return Ok(crate::computer_use_input::action_payload(
+            "wait",
+            json!({
+                "content": [{ "type": "text", "text": message }],
+                "isError": false,
+            }),
+        ));
+    }
+
+    // Ask every required approval scope in order before touching the driver.
+    let scopes = call.approval_scopes();
+    let mut pending_session_grants = Vec::new();
+    if !scopes.is_empty() {
+        let (mut granted_this_call, target_summary) = {
+            let _seat_guard = seat_lock.lock().await;
+            let session = session_slot.lock().await;
+            let label = format_target_label(&call.args, session.target.as_ref());
+            (session.session_grants.clone(), label)
+        };
+        ensure_same_lease_epoch(host.as_ref(), admitted_epoch, &call.action)?;
+
+        for scope in scopes {
+            if granted_this_call.contains(&scope) {
+                continue;
+            }
+            let (scope_action, mode) = parse_scope(&scope, &call.action);
+            let prompt = host.prompt();
+            if !prompt.is_interactive() {
+                return Err(json!({
+                    "error": format!(
+                        "BLOCKED: computer_use `{scope_action}` requires approval but no interactive user or gateway is present to approve it."
+                    ),
+                    "action": scope_action,
+                    "scope": scope,
+                    "code": "approval_required",
+                }));
+            }
+            let request =
+                build_approval_request(&scope, scope_action, mode, &call.args, &target_summary);
+            match prompt.ask_choice(&request).await {
+                ApprovalChoice::Once => {}
+                ApprovalChoice::Session => {
+                    granted_this_call.insert(scope.clone());
+                    pending_session_grants.push(scope);
+                }
+                ApprovalChoice::Always => {
+                    return Err(json!({
+                        "error": format!(
+                            "computer_use `{scope_action}` denied: persistent 'always' approval is not allowed for desktop control (scope '{scope}'). Use 'once' or 'session'."
+                        ),
+                        "action": scope_action,
+                        "scope": scope,
+                        "code": "always_approval_rejected",
+                    }));
+                }
+                ApprovalChoice::Deny(reason) => {
+                    let message = match hermes_security::normalize_deny_reason(reason) {
+                        Some(why) => format!("denied by user: {why}"),
+                        None => "denied by user".to_string(),
+                    };
+                    return Err(json!({
+                        "error": message,
+                        "action": scope_action,
+                        "scope": scope,
+                        "code": "approval_denied",
+                    }));
+                }
+            }
+            ensure_same_lease_epoch(host.as_ref(), admitted_epoch, &call.action)?;
+        }
+    }
+
+    // Hold the per-seat lock (and session lock) in a spawned task so caller
+    // cancellation cannot release the lock or tear down state mid-driver-work.
+    let seat_guard = Arc::clone(&seat_lock).lock_owned().await;
+    let session_guard = Arc::clone(&session_slot).lock_owned().await;
+    let action_name = call.action.clone();
+    let task = tokio::spawn(async move {
+        let _seat_guard = seat_guard;
+        let mut session = session_guard;
+        let ctx = CallTarget {
+            host: host.as_ref(),
+            config: &config,
+            driver_cmd: driver_cmd.as_deref(),
+            admitted_epoch,
+        };
+        execute_locked(ctx, &call, pending_session_grants, &mut session).await
+    });
+    match task.await {
+        Ok(outcome) => outcome,
+        Err(join_err) => Err(json!({
+            "error": format!("computer_use {action_name} task failed: {join_err}"),
+            "action": action_name,
+            "code": "dispatch_failed",
+        })),
+    }
+}
+
+async fn execute_locked(
+    ctx: CallTarget<'_>,
+    call: &ComputerUseCall,
+    pending_session_grants: Vec<String>,
+    session: &mut SessionState,
+) -> Result<Value, Value> {
+    let action = call.action.as_str();
+
+    if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+        session.clear_on_takeover();
+        return Err(refusal);
+    }
+
+    for scope in pending_session_grants {
+        session.session_grants.insert(scope);
+    }
+
+    if session.driver.is_none() {
+        let opened = match ctx.driver_cmd {
+            Some(cmd) => CuaTransport::open_with_cmd(ctx.config, cmd).await,
+            None => CuaTransport::open(ctx.config).await,
+        };
+        let transport = match opened {
+            Ok(transport) => transport,
+            Err(err) => {
+                session.target = None;
+                return Err(json!({
+                    "error": err,
+                    "action": action,
+                    "code": "backend_unavailable",
+                }));
+            }
+        };
+        if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+            let _ = transport.close().await;
+            session.clear_on_takeover();
+            return Err(refusal);
+        }
+        session.driver = Some(transport);
+    }
+
+    match action {
+        "list_apps" | "list_windows" => {
+            let result = {
+                let Some(driver) = session.driver.as_ref() else {
+                    return Err(missing_transport_error(action));
+                };
+                crate::computer_use_capture::list(driver, action).await
+            };
+            if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+                session.clear_on_takeover();
+                return Err(refusal);
+            }
+            result
+        }
+        "capture" => {
+            let result = {
+                let Some(driver) = session.driver.as_ref() else {
+                    return Err(missing_transport_error(action));
+                };
+                crate::computer_use_capture::capture(driver, call).await
+            };
+            // Fence before updating sticky target or writing any cache files.
+            if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+                session.clear_on_takeover();
+                return Err(refusal);
+            }
+            let (cap, new_target) = match result {
+                Ok(pair) => pair,
+                Err(err) => {
+                    session.target = None;
+                    return Err(err);
+                }
+            };
+            session.target = new_target;
+            let presented = session.presenter.present(cap, None).await;
+            if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+                session.clear_on_takeover();
+                return Err(refusal);
+            }
+            Ok(presented)
+        }
+        _ => {
+            let input_result = {
+                let Some(driver) = session.driver.as_ref() else {
+                    return Err(missing_transport_error(action));
+                };
+                crate::computer_use_input::input(driver, call, &mut session.target).await
+            };
+            if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+                session.clear_on_takeover();
+                return Err(refusal);
+            }
+            let payload = input_result?;
+            let want_follow = truthy(call.args.get("capture_after"))
+                && payload.get("ok").and_then(Value::as_bool) == Some(true);
+            if !want_follow {
+                return Ok(payload);
+            }
+            let follow_call = build_followup_capture_call(ctx.config, session.target.as_ref());
+            let prev_app = session.target.as_ref().map(|t| t.app.clone());
+            let follow_result = {
+                let Some(driver) = session.driver.as_ref() else {
+                    return Ok(payload);
+                };
+                crate::computer_use_capture::capture(driver, &follow_call).await
+            };
+            if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+                session.clear_on_takeover();
+                return Err(refusal);
+            }
+            let Ok((cap, new_target)) = follow_result else {
+                // Retain the original action result on follow-up capture
+                // failure; never retry the input.
+                return Ok(payload);
+            };
+            if let Some(mut nt) = new_target {
+                if nt.app.is_empty()
+                    && let Some(prev) = prev_app
+                    && !prev.is_empty()
+                {
+                    nt.app = prev;
+                }
+                session.target = Some(nt);
+            }
+            let combined = session.presenter.present(cap, Some(payload)).await;
+            if let Err(refusal) = ensure_same_lease_epoch(ctx.host, ctx.admitted_epoch, action) {
+                session.clear_on_takeover();
+                return Err(refusal);
+            }
+            Ok(combined)
+        }
+    }
+}
+
+fn ensure_same_lease_epoch(
+    host: &dyn ComputerUseHost,
+    admitted_epoch: u64,
+    action: &str,
+) -> Result<(), Value> {
+    match host.agent_lease_epoch() {
+        Ok(epoch) if epoch == admitted_epoch => Ok(()),
+        Ok(_) => Err(human_has_control_error(
+            action,
+            "A human took over this desktop while the action ran; its result was discarded. Tell the user what you need and re-capture once they hand back.",
+        )),
+        Err(reason) => Err(human_has_control_error(action, &reason)),
+    }
+}
+
+fn human_has_control_error(action: &str, reason: &str) -> Value {
+    let detail = reason.trim();
+    let message = if detail.is_empty() {
+        "human_has_control: A human currently controls this desktop.".to_string()
+    } else if detail.contains("human_has_control") {
+        detail.to_string()
+    } else {
+        format!("human_has_control: {detail}")
+    };
+    json!({
+        "ok": false,
+        "action": action,
+        "code": "human_has_control",
+        "error": message,
+    })
+}
+
+fn missing_transport_error(action: &str) -> Value {
+    json!({
+        "error": "computer_use backend unavailable: missing transport",
+        "action": action,
+        "code": "backend_unavailable",
+    })
+}
+
+fn build_followup_capture_call(config: &CuaConfig, target: Option<&CuaTarget>) -> ComputerUseCall {
+    let mode = match config.capture_after_mode.as_str() {
+        "vision" => "vision",
+        "ax" => "ax",
+        _ => "som",
+    };
+    let mut args = Map::new();
+    args.insert("action".to_string(), Value::String("capture".to_string()));
+    args.insert("mode".to_string(), Value::String(mode.to_string()));
+    if let Some(t) = target {
+        if let Some(window_id) = t.window_id.filter(|&id| id > 0)
+            && t.pid > 0
+        {
+            args.insert("pid".to_string(), json!(t.pid));
+            args.insert("window_id".to_string(), json!(window_id));
+            if !t.app.is_empty() {
+                args.insert("app".to_string(), Value::String(t.app.clone()));
+            }
+        } else if !t.app.is_empty() {
+            args.insert("app".to_string(), Value::String(t.app.clone()));
+        }
+    }
+    ComputerUseCall {
+        action: "capture".to_string(),
+        args,
+    }
+}
+
+fn parse_scope<'a>(scope: &'a str, fallback_action: &'a str) -> (&'a str, &'a str) {
+    let mut parts = scope.splitn(3, ':');
+    let _prefix = parts.next();
+    let scope_action = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(fallback_action);
+    let mode = match parts.next() {
+        Some("foreground") => "foreground",
+        _ => "background",
+    };
+    (scope_action, mode)
+}
+
+fn build_approval_request(
+    scope: &str,
+    scope_action: &str,
+    mode: &str,
+    args: &Map<String, Value>,
+    target_summary: &str,
+) -> ApprovalRequest {
+    let summary = summarize_action(scope_action, mode, args, target_summary);
+    let mut reasons = vec![
+        format!("Allow computer_use to perform `{scope_action}`?"),
+        format!("scope={scope}"),
+        format!("target={target_summary}"),
+    ];
+    if scope_action == "type" {
+        let len = args
+            .get("text")
+            .and_then(Value::as_str)
+            .map_or(0, |text| text.chars().count());
+        reasons.push(format!("text_length={len}"));
+    } else if scope_action == "set_value" {
+        let len = args.get("value").map_or(0, value_char_len);
+        reasons.push(format!("value_length={len}"));
+    }
+    ApprovalRequest {
+        command: format!("computer_use: {summary}"),
+        risk: RiskClass::Dangerous,
+        reasons,
+        smart_denied: false,
+    }
+}
+
+fn summarize_action(
+    scope_action: &str,
+    mode: &str,
+    args: &Map<String, Value>,
+    target_summary: &str,
+) -> String {
+    let fg = if mode == "foreground" {
+        " [FOREGROUND — briefly raises the window / changes focus]"
+    } else {
+        ""
+    };
+    let target_suffix = format!(" target={target_summary}");
+    match scope_action {
+        "click" | "double_click" | "right_click" | "middle_click" => {
+            let where_part = if let Some(el) = args.get("element").and_then(Value::as_i64) {
+                format!(" element #{el}")
+            } else if let Some(coord) = args.get("coordinate").and_then(Value::as_array) {
+                format!(
+                    " at ({}, {})",
+                    fmt_coord(coord.first()),
+                    fmt_coord(coord.get(1))
+                )
+            } else {
+                String::new()
+            };
+            format!("{scope_action}{where_part}{target_suffix}{fg}")
+        }
+        "drag" => {
+            let from = format_drag_endpoint(args, "from_element", "from_coordinate");
+            let to = format_drag_endpoint(args, "to_element", "to_coordinate");
+            format!("drag {from} → {to}{target_suffix}{fg}")
+        }
+        "scroll" => {
+            let dir = sanitize_notice(args.get("direction").and_then(Value::as_str).unwrap_or("?"));
+            let amount = args.get("amount").and_then(Value::as_i64).unwrap_or(3);
+            format!("scroll {dir} x{amount}{target_suffix}{fg}")
+        }
+        "type" => {
+            let len = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map_or(0, |text| text.chars().count());
+            format!("type ({len} chars){target_suffix}{fg}")
+        }
+        "key" => {
+            let keys = sanitize_notice(args.get("keys").and_then(Value::as_str).unwrap_or(""));
+            format!("key {}{target_suffix}{fg}", py_string_repr(&keys))
+        }
+        "set_value" => {
+            let len = args.get("value").map_or(0, value_char_len);
+            let el_part = args
+                .get("element")
+                .and_then(Value::as_i64)
+                .map(|el| format!(" element #{el}"))
+                .unwrap_or_default();
+            format!("set_value{el_part} ({len} chars){target_suffix}{fg}")
+        }
+        "focus_app" => {
+            let app = sanitize_notice(args.get("app").and_then(Value::as_str).unwrap_or(""));
+            let raise = if truthy(args.get("raise_window")) {
+                " (raise)"
+            } else {
+                ""
+            };
+            format!("focus {}{raise}{fg}", py_string_repr(&app))
+        }
+        "bring_to_front" => format!("bring_to_front{target_suffix}{fg}"),
+        other => format!("{other}{target_suffix}{fg}"),
+    }
+}
+
+fn format_target_label(args: &Map<String, Value>, target: Option<&CuaTarget>) -> String {
+    let app = args
+        .get("app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            target
+                .map(|t| t.app.as_str())
+                .filter(|value| !value.is_empty())
+        })
+        .map(sanitize_notice)
+        .filter(|value| !value.is_empty());
+    let window_id = target
+        .and_then(|t| t.window_id)
+        .or_else(|| args.get("window_id").and_then(Value::as_u64));
+    match (app, window_id) {
+        (Some(app_name), Some(win_id)) => format!("{app_name} (window {win_id})"),
+        (Some(app_name), None) => app_name,
+        (None, Some(win_id)) => format!("window {win_id}"),
+        (None, None) => "active target".to_string(),
+    }
+}
+
+fn format_drag_endpoint(args: &Map<String, Value>, el_key: &str, coord_key: &str) -> String {
+    if let Some(el) = args.get(el_key).and_then(Value::as_i64) {
+        return format!("#{el}");
+    }
+    if let Some(coord) = args.get(coord_key).and_then(Value::as_array) {
+        return format!(
+            "({}, {})",
+            fmt_coord(coord.first()),
+            fmt_coord(coord.get(1))
+        );
+    }
+    "?".to_string()
+}
+
+fn fmt_coord(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::Number(num)) => num.to_string(),
+        Some(Value::Null) | None => "None".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn value_char_len(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.chars().count(),
+        other => other.to_string().chars().count(),
+    }
+}
+
+fn sanitize_notice(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]
