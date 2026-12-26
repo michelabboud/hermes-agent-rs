@@ -77,7 +77,17 @@ impl HermesToolRegistry {
     /// `terminal` resolve in `process_manage`. Bound to this
     /// registry's base dir.
     pub fn register_terminal(&self) -> hermes_contracts::ContractsResult<()> {
-        let processes = Arc::new(ProcessRegistry::new());
+        self.register_terminal_with_processes(Arc::new(ProcessRegistry::new()))
+    }
+
+    /// Register `terminal` together with `process_manage` over a
+    /// caller-owned [`ProcessRegistry`] (for example, a desktop
+    /// session registry whose tracked background processes outlive
+    /// individual turns). Bound to this registry's base dir.
+    pub fn register_terminal_with_processes(
+        &self,
+        processes: Arc<ProcessRegistry>,
+    ) -> hermes_contracts::ContractsResult<()> {
         self.register_with_handler(
             terminal_spec(),
             terminal_handler_with_processes(self.base_dir().to_path_buf(), processes.clone()),

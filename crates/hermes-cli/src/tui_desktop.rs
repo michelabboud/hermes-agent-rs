@@ -391,14 +391,16 @@ pub fn verify_seat(
 }
 
 /// One desktop host: a profile, a seat (or why it is withheld) and a
-/// session. Screen grants of scope `session` live here and survive
-/// across the session's turns until the host expires.
+/// session. Screen grants of scope `session` and the session-owned
+/// [`hermes_tools::ProcessRegistry`] live here and survive across the
+/// session's turns until the host expires.
 pub struct DesktopSessionHost {
     profile_home: PathBuf,
     profile: String,
     session_id: String,
     seat: Result<VerifiedSeat, String>,
     grants: Mutex<HashSet<String>>,
+    processes: Arc<hermes_tools::ProcessRegistry>,
     expired: AtomicBool,
 }
 
@@ -454,9 +456,61 @@ impl DesktopSessionHost {
         !self.is_expired() && lock(&self.grants).contains(scope)
     }
 
+    /// The session-owned process registry whose tracked background
+    /// processes outlive individual desktop turns.
+    pub fn process_registry(&self) -> Arc<hermes_tools::ProcessRegistry> {
+        self.processes.clone()
+    }
+
+    /// Attach the owning window's `agent.terminal.output` sink backed
+    /// by `io`. If `io.emit` returns `false` (turn ended, owner left,
+    /// or bounded queue full), the registry detaches this sink without
+    /// stalling pipe drains. Ignored once the host has expired.
+    pub fn attach_output_sink(&self, io: DesktopTurnIo) {
+        if self.is_expired() {
+            self.processes.clear_output_sink();
+            return;
+        }
+        self.processes
+            .set_output_sink(Some(Arc::new(move |process_id: &str, chunk: &str| {
+                io.emit(
+                    "agent.terminal.output",
+                    json!({
+                        "process_id": process_id,
+                        "chunk": chunk,
+                    }),
+                )
+            })));
+        // Close the race with a concurrent `expire`: either `expire`
+        // cleared after our install, or its `expired` store is visible
+        // here via the sink mutex edge and we clear it ourselves.
+        if self.is_expired() {
+            self.processes.clear_output_sink();
+        }
+    }
+
+    /// Release the live output sink without killing tracked processes.
+    pub fn clear_output_sink(&self) {
+        self.processes.clear_output_sink();
+    }
+
+    /// Whether exact `process_id` has an open terminal view owned by
+    /// this live session.
+    pub fn owns_open_view(&self, process_id: &str) -> bool {
+        !self.is_expired() && self.processes.is_view_open(process_id)
+    }
+
+    /// Close the terminal view for exact `process_id`, suppressing
+    /// future output events while leaving the process, pipes, and log
+    /// polling intact.
+    pub fn close_view(&self, process_id: &str) -> bool {
+        self.processes.close_view(process_id)
+    }
+
     fn expire(&self) {
         self.expired.store(true, Ordering::Release);
         lock(&self.grants).clear();
+        self.processes.clear_output_sink();
     }
 }
 
@@ -500,6 +554,7 @@ impl DesktopHosts {
             session_id: session_id.to_owned(),
             seat,
             grants: Mutex::new(HashSet::new()),
+            processes: Arc::new(hermes_tools::ProcessRegistry::new()),
             expired: AtomicBool::new(false),
         });
         if let Some(previous) = hosts.insert(session_id.to_owned(), host.clone()) {
@@ -520,6 +575,7 @@ impl DesktopHosts {
 
 /// The per-turn [`DesktopTurnSetup`] for one desktop window.
 pub struct GatewayDesktopSetup {
+    io: DesktopTurnIo,
     observer: Arc<GatewayTurnObserver>,
     host: Arc<DesktopSessionHost>,
 }
@@ -527,30 +583,38 @@ pub struct GatewayDesktopSetup {
 impl GatewayDesktopSetup {
     pub fn new(io: DesktopTurnIo, host: Arc<DesktopSessionHost>) -> Self {
         Self {
-            observer: Arc::new(GatewayTurnObserver::new(io)),
+            observer: Arc::new(GatewayTurnObserver::new(io.clone())),
+            io,
             host,
         }
     }
 }
 
 impl DesktopTurnSetup for GatewayDesktopSetup {
-    /// Install this turn's desktop tools. Computer use (plan task D04,
-    /// on a verified seat only) and the desktop UI suite (D08) register
+    /// Install this turn's desktop tools and attach the session's
+    /// terminal output sink. Computer use (plan task D04, on a
+    /// verified seat only) and the desktop UI suite (D08) register
     /// here on this turn's registry; this build has neither registrar,
     /// so a desktop turn adds no tools yet. A host that expired before
     /// the turn started refuses it.
     fn install(&self, _registry: &HermesToolRegistry) -> Result<(), String> {
         if self.host.is_expired() {
+            self.host.clear_output_sink();
             return Err(
                 "the desktop window that owned this session is gone; the turn was not started"
                     .to_owned(),
             );
         }
+        self.host.attach_output_sink(self.io.clone());
         Ok(())
     }
 
     fn observer(&self) -> Arc<dyn hermes_agent::TurnObserver> {
         self.observer.clone()
+    }
+
+    fn process_registry(&self) -> Option<Arc<hermes_tools::ProcessRegistry>> {
+        (!self.host.is_expired()).then(|| self.host.process_registry())
     }
 }
 
@@ -1032,5 +1096,91 @@ mod tests {
         assert_eq!(again.session_id(), "s2");
         assert_eq!(again.seat_id(), Some(NATIVE_SEAT_ID));
         assert_eq!(again.agent_lease_epoch(), Ok(NATIVE_SEAT_EPOCH));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_adapter_host_streams_terminal_output_and_clears_on_expire() {
+        let hosts = Arc::new(DesktopHosts::new(
+            std::path::PathBuf::from("/profile"),
+            "default",
+        ));
+        let host = hosts.host_for("s1", Ok(VerifiedSeat::native()));
+        let host_for_turn = host.clone();
+        let captured_setup: Arc<Mutex<Option<Arc<GatewayDesktopSetup>>>> =
+            Arc::new(Mutex::new(None));
+        let setup_slot = captured_setup.clone();
+        let proc_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let proc_id_for_turn = proc_id_slot.clone();
+
+        let responder =
+            ClosureResponder::new(|_, _| Ok(String::new())).with_desktop(move |io, _, _| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let setup = Arc::new(GatewayDesktopSetup::new(io, host_for_turn.clone()));
+                setup.install(&HermesToolRegistry::new())?;
+                let procs = setup.process_registry().expect("live process registry");
+                assert!(Arc::ptr_eq(&procs, &host_for_turn.process_registry()));
+                let session = runtime.block_on(procs.start(
+                    "printf 'hello-term'",
+                    &std::env::temp_dir(),
+                    "/bin/sh",
+                    "-c",
+                ))?;
+                assert!(host_for_turn.owns_open_view(&session.id));
+                let waited = runtime.block_on(procs.wait(&session.id, Some(5)));
+                assert_eq!(waited["status"], "exited", "{waited}");
+                *proc_id_for_turn.lock().unwrap() = Some(session.id.clone());
+                *setup_slot.lock().unwrap() = Some(setup);
+                Ok("done".to_owned())
+            });
+
+        let state = AppState::new(Arc::new(responder));
+        let session = state
+            .create_session(None, None, None, None, None, Vec::new())
+            .session_id;
+        let (owner, mut owner_frames) = state.register_peer_as(PeerKind::DesktopOperator);
+        state.attach_session_owner(&session, owner);
+        let (_stranger, mut stranger_frames) = state.register_peer_as(PeerKind::DesktopOperator);
+
+        let outcome = state.submit_prompt(&session, "run command").unwrap();
+        assert_eq!(outcome.assistant_text, "done");
+        let proc_id = proc_id_slot.lock().unwrap().clone().expect("proc id");
+
+        let mut output_chunks = String::new();
+        let mut saw_output = false;
+        while let Ok(raw) = owner_frames.try_recv() {
+            let frame: Value = serde_json::from_str(&raw).unwrap();
+            if frame["params"]["type"] == "agent.terminal.output" {
+                saw_output = true;
+                assert_eq!(frame["params"]["session_id"], session.as_str());
+                assert_eq!(frame["params"]["payload"]["process_id"], proc_id.as_str());
+                output_chunks.push_str(
+                    frame["params"]["payload"]["chunk"]
+                        .as_str()
+                        .expect("chunk string"),
+                );
+            }
+        }
+        assert!(saw_output, "owner received agent.terminal.output event");
+        assert!(
+            output_chunks.contains("hello-term"),
+            "unexpected output chunks: {output_chunks:?}"
+        );
+        assert!(
+            stranger_frames.try_recv().is_err(),
+            "stranger must not receive terminal output"
+        );
+
+        assert!(host.close_view(&proc_id));
+        assert!(!host.owns_open_view(&proc_id));
+
+        hosts.expire("s1");
+        assert!(host.is_expired());
+        let setup = captured_setup.lock().unwrap().clone().expect("setup");
+        assert!(setup.process_registry().is_none());
+        assert!(setup.install(&HermesToolRegistry::new()).is_err());
     }
 }

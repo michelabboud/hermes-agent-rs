@@ -22,11 +22,14 @@
 //! `acknowledge`; sending them draws the registry's
 //! unknown-argument warning instead of being accepted silently.
 //!
-//! Lifecycle honesty (H3/M8): the registry is per-turn, so
-//! dropping it best-effort SIGKILLs every still-live direct
+//! Lifecycle honesty (H3/M8): default registries are per-turn, so
+//! dropping one best-effort SIGKILLs every still-live direct
 //! child (non-blocking `start_kill`) — background processes do
 //! NOT survive the turn that started them, and their session
-//! ids were unusable after turn end anyway. `kill` reports
+//! ids were unusable after turn end anyway. Desktop hosts may
+//! instead inject a session-owned registry (with an optional
+//! live output sink and open-view set) so tracked processes
+//! outlive individual prompts until the host expires. `kill` reports
 //! `killed` + a real `exit_code` only when the exit is actually
 //! observed within a bounded wait; a delivered-but-unobserved
 //! signal reports `kill_sent_unobserved`, and a failed signal
@@ -35,7 +38,7 @@
 //! evicted. Descendants of a killed shell can still outlive
 //! it (no process-group supervision in this build).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,6 +89,24 @@ pub struct ProcessSession {
     exit_code: Mutex<Option<i64>>,
 }
 
+/// Session-level live output sink invoked as `(process_id, chunk) -> bool`
+/// after each chunk is appended to the rolling tail buffer and its lock is
+/// released. Returning `false` means the owning viewer disconnected or its
+/// bounded queue is full; streaming stops for that sink without stalling
+/// pipe drains.
+pub type OutputSink = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+struct SinkSlot {
+    id: u64,
+    sink: OutputSink,
+}
+
+#[derive(Default)]
+struct OutputSinkState {
+    next_id: u64,
+    slot: Option<SinkSlot>,
+}
+
 /// Append `chunk` to the rolling tail, dropping from the front
 /// once the cap is exceeded.
 fn append_output(buffer: &Arc<Mutex<String>>, chunk: &str) {
@@ -93,13 +114,77 @@ fn append_output(buffer: &Arc<Mutex<String>>, chunk: &str) {
     out.push_str(chunk);
     if out.chars().count() > MAX_OUTPUT_CHARS {
         let excess = out.chars().count() - MAX_OUTPUT_CHARS;
-        let cut = out.char_indices().nth(excess).map(|(i, _)| i).unwrap_or(0);
+        let cut = out.char_indices().nth(excess).map_or(0, |(i, _)| i);
         out.drain(..cut);
     }
 }
 
-/// Spawn one reader task draining `reader` into the shared tail.
-fn spawn_reader<R>(reader: R, output: Arc<Mutex<String>>) -> tokio::task::JoinHandle<()>
+/// Return `text` bounded to its trailing `max_chars` Unicode scalar values
+/// without allocating.
+fn tail_slice(text: &str, max_chars: usize) -> &str {
+    if text.len() <= max_chars {
+        return text;
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text;
+    }
+    let excess = count - max_chars;
+    let cut = text.char_indices().nth(excess).map_or(0, |(i, _)| i);
+    &text[cut..]
+}
+
+/// Forward `chunk` to the session output sink when `process_id` has an open
+/// view. Called only after the rolling tail buffer lock is released; no lock
+/// is held while invoking the sink. A `false` return detaches that exact sink
+/// slot so disconnected or slow viewers stop receiving chunks without
+/// stalling pipe drains or clearing a newer sink installed concurrently.
+fn emit_output(
+    output_sink: &Arc<Mutex<OutputSinkState>>,
+    open_views: &Arc<Mutex<HashSet<String>>>,
+    process_id: &str,
+    chunk: &str,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let (slot_id, sink) = {
+        let guard = output_sink.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = guard.slot.as_ref() else {
+            return;
+        };
+        (slot.id, Arc::clone(&slot.sink))
+    };
+    let is_open = open_views
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(process_id);
+    if !is_open {
+        return;
+    }
+    let bounded = tail_slice(chunk, MAX_OUTPUT_CHARS);
+    if !sink(process_id, bounded) {
+        let mut guard = output_sink.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .slot
+            .as_ref()
+            .is_some_and(|current| current.id == slot_id)
+        {
+            guard.slot = None;
+        }
+    }
+}
+
+/// Spawn one reader task draining `reader` into the shared tail and, once the
+/// tail lock is released, forwarding chunks to the session output sink for
+/// open views.
+fn spawn_reader<R>(
+    reader: R,
+    process_id: String,
+    output: Arc<Mutex<String>>,
+    output_sink: Arc<Mutex<OutputSinkState>>,
+    open_views: Arc<Mutex<HashSet<String>>>,
+) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -112,6 +197,7 @@ where
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buf[..n]);
                     append_output(&output, &text);
+                    emit_output(&output_sink, &open_views, &process_id, &text);
                 }
             }
         }
@@ -126,6 +212,8 @@ where
 pub struct ProcessRegistry {
     sessions: Mutex<HashMap<String, Arc<ProcessSession>>>,
     counter: AtomicU64,
+    output_sink: Arc<Mutex<OutputSinkState>>,
+    open_views: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Drop for ProcessRegistry {
@@ -173,26 +261,85 @@ fn allocate_unique_id(
 /// (M8 retention bound). Caller holds the sessions lock.
 /// Running sessions are never evicted; "finished" means the
 /// exit was actually observed (`refresh_exit` reaps first).
-fn evict_finished_locked(sessions: &mut HashMap<String, Arc<ProcessSession>>) {
+fn evict_finished_locked(sessions: &mut HashMap<String, Arc<ProcessSession>>) -> Vec<String> {
     let mut finished: Vec<(Instant, String)> = sessions
         .values()
         .filter(|s| ProcessRegistry::refresh_exit(s).is_some())
         .map(|s| (s.started_at, s.id.clone()))
         .collect();
     if finished.len() <= MAX_FINISHED_SESSIONS {
-        return;
+        return Vec::new();
     }
     finished.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let excess = finished.len() - MAX_FINISHED_SESSIONS;
+    let mut evicted = Vec::with_capacity(excess);
     for (_, id) in finished.into_iter().take(excess) {
         sessions.remove(&id);
+        evicted.push(id);
     }
+    evicted
 }
 
 impl ProcessRegistry {
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach or replace the session-level live output sink for tracked
+    /// processes. Passing `None` detaches the current sink without affecting
+    /// running processes, pipes, or log polling.
+    pub fn set_output_sink(&self, sink: Option<OutputSink>) {
+        let mut guard = self.output_sink.lock().unwrap_or_else(|p| p.into_inner());
+        match sink {
+            Some(sink) => {
+                guard.next_id = guard.next_id.wrapping_add(1);
+                let id = guard.next_id;
+                guard.slot = Some(SinkSlot { id, sink });
+            }
+            None => {
+                guard.slot = None;
+            }
+        }
+    }
+
+    /// Detach the live output sink (for example, on viewer disconnect).
+    /// Tracked processes, pipes, and log polling continue unaffected.
+    pub fn clear_output_sink(&self) {
+        self.set_output_sink(None);
+    }
+
+    /// Mark an exact tracked process ID as having an open terminal view.
+    /// Returns `false` if this registry does not own `process_id`.
+    pub fn open_view(&self, process_id: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if !sessions.contains_key(process_id) {
+            return false;
+        }
+        self.open_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(process_id.to_owned());
+        true
+    }
+
+    /// Close the terminal view for exact `process_id`, suppressing future
+    /// output-sink chunks while leaving the process, pipes, and log polling
+    /// intact. Returns `true` if the view was previously open.
+    pub fn close_view(&self, process_id: &str) -> bool {
+        self.open_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(process_id)
+    }
+
+    /// Whether exact `process_id` currently has an open terminal view in
+    /// this registry. Prefix matching is deliberately never used.
+    pub fn is_view_open(&self, process_id: &str) -> bool {
+        self.open_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(process_id)
     }
 
     fn next_id(&self) -> String {
@@ -259,19 +406,36 @@ impl ProcessRegistry {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let output = Arc::new(Mutex::new(String::new()));
-        let mut readers = Vec::new();
-        if let Some(out) = stdout {
-            readers.push(spawn_reader(out, output.clone()));
-        }
-        if let Some(err) = stderr {
-            readers.push(spawn_reader(err, output.clone()));
-        }
-        // Allocate the id and insert under the sessions lock
-        // so a collision can never overwrite an existing entry
-        // (M8) even with concurrent starts; then enforce the
-        // finished-entry retention bound.
+        // Allocate the id and open its view under the sessions lock
+        // before spawning readers so a collision can never overwrite
+        // an existing entry (M8) and every emitted chunk carries the
+        // exact issued process registry ID (never the OS PID). Lock
+        // order is always `sessions` -> `open_views`.
         let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let id = allocate_unique_id(&sessions, || self.next_id());
+        self.open_views
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.clone());
+        let mut readers = Vec::new();
+        if let Some(out) = stdout {
+            readers.push(spawn_reader(
+                out,
+                id.clone(),
+                output.clone(),
+                self.output_sink.clone(),
+                self.open_views.clone(),
+            ));
+        }
+        if let Some(err) = stderr {
+            readers.push(spawn_reader(
+                err,
+                id.clone(),
+                output.clone(),
+                self.output_sink.clone(),
+                self.open_views.clone(),
+            ));
+        }
         let session = Arc::new(ProcessSession {
             id,
             command: command.to_string(),
@@ -285,7 +449,13 @@ impl ProcessRegistry {
             exit_code: Mutex::new(None),
         });
         sessions.insert(session.id.clone(), session.clone());
-        evict_finished_locked(&mut sessions);
+        let evicted = evict_finished_locked(&mut sessions);
+        if !evicted.is_empty() {
+            let mut views = self.open_views.lock().unwrap_or_else(|p| p.into_inner());
+            for evicted_id in evicted {
+                views.remove(&evicted_id);
+            }
+        }
         drop(sessions);
         Ok(session)
     }
@@ -824,6 +994,218 @@ mod tests {
         assert!(
             ProcessRegistry::refresh_exit(&session).is_some(),
             "child terminated on registry drop instead of surviving orphaned"
+        );
+    }
+
+    async fn wait_for_chunks(chunks: &Arc<Mutex<Vec<(String, String)>>>, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if chunks.lock().unwrap().len() >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "timed out waiting for {expected} output chunks (got {})",
+            chunks.lock().unwrap().len()
+        );
+    }
+
+    fn attach_memory_reader(
+        registry: &ProcessRegistry,
+        pid: Option<u32>,
+        reader: tokio::io::DuplexStream,
+    ) -> (Arc<ProcessSession>, tokio::task::JoinHandle<()>) {
+        let output = Arc::new(Mutex::new(String::new()));
+        let mut sessions = registry.sessions.lock().unwrap();
+        let id = allocate_unique_id(&sessions, || registry.next_id());
+        registry.open_views.lock().unwrap().insert(id.clone());
+        let handle = spawn_reader(
+            reader,
+            id.clone(),
+            output.clone(),
+            registry.output_sink.clone(),
+            registry.open_views.clone(),
+        );
+        let session = Arc::new(ProcessSession {
+            id,
+            command: "in-memory-reader".to_string(),
+            cwd: PathBuf::from("."),
+            pid,
+            started_at: Instant::now(),
+            child: Mutex::new(None),
+            stdin: tokio::sync::Mutex::new(None),
+            output,
+            readers: Mutex::new(Vec::new()),
+            exit_code: Mutex::new(None),
+        });
+        sessions.insert(session.id.clone(), session.clone());
+        (session, handle)
+    }
+
+    #[tokio::test]
+    async fn desktop_output_stays_with_process_owner() {
+        let reg_a = ProcessRegistry::new();
+        let reg_b = ProcessRegistry::new();
+        let chunks_a: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let chunks_b: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let (mut writer_a, reader_a) = tokio::io::duplex(4096);
+        let (mut writer_b, reader_b) = tokio::io::duplex(4096);
+        let (session_a, handle_a) = attach_memory_reader(&reg_a, Some(42_424), reader_a);
+        let (session_b, handle_b) = attach_memory_reader(&reg_b, Some(53_535), reader_b);
+
+        let rec_a = chunks_a.clone();
+        let out_a_check = session_a.output.clone();
+        reg_a.set_output_sink(Some(Arc::new(move |process_id, chunk| {
+            // The tail buffer lock must already be released when the sink runs.
+            assert!(
+                out_a_check.try_lock().is_ok(),
+                "tail buffer lock held across output sink call"
+            );
+            rec_a
+                .lock()
+                .unwrap()
+                .push((process_id.to_owned(), chunk.to_owned()));
+            true
+        })));
+        let rec_b = chunks_b.clone();
+        reg_b.set_output_sink(Some(Arc::new(move |process_id, chunk| {
+            rec_b
+                .lock()
+                .unwrap()
+                .push((process_id.to_owned(), chunk.to_owned()));
+            true
+        })));
+
+        writer_a.write_all(b"chunk-1\n").await.unwrap();
+        writer_a.flush().await.unwrap();
+        wait_for_chunks(&chunks_a, 1).await;
+        writer_a.write_all(b"chunk-2\n").await.unwrap();
+        writer_a.flush().await.unwrap();
+        wait_for_chunks(&chunks_a, 2).await;
+
+        writer_b.write_all(b"other-1\n").await.unwrap();
+        writer_b.flush().await.unwrap();
+        wait_for_chunks(&chunks_b, 1).await;
+
+        // Exact issued process registry IDs (never shell PIDs) and strict owner isolation.
+        assert!(session_a.id.starts_with("proc_"), "{}", session_a.id);
+        assert!(session_b.id.starts_with("proc_"), "{}", session_b.id);
+        assert_eq!(
+            *chunks_a.lock().unwrap(),
+            vec![
+                (session_a.id.clone(), "chunk-1\n".to_string()),
+                (session_a.id.clone(), "chunk-2\n".to_string()),
+            ]
+        );
+        assert_eq!(
+            *chunks_b.lock().unwrap(),
+            vec![(session_b.id.clone(), "other-1\n".to_string())]
+        );
+        assert!(
+            chunks_a
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(id, chunk)| id != "42424"
+                    && id != &session_b.id
+                    && !chunk.contains("other-"))
+        );
+        assert!(
+            chunks_b
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(id, chunk)| id != "53535"
+                    && id != &session_a.id
+                    && !chunk.contains("chunk-"))
+        );
+
+        // Open-view membership is exact (no prefix matching, no cross-owner visibility).
+        assert!(reg_a.is_view_open(&session_a.id));
+        assert!(!reg_a.is_view_open(&session_b.id));
+        let prefix = &session_a.id[..session_a.id.len() - 1];
+        assert!(!reg_a.is_view_open(prefix));
+        assert!(!reg_a.close_view(prefix));
+        assert!(reg_a.close_view(&session_a.id));
+        assert!(!reg_a.close_view(&session_a.id));
+        assert!(!reg_a.is_view_open(&session_a.id));
+
+        // Closing the view suppresses future streamed chunks while keeping pipe drain and log polling intact.
+        writer_a.write_all(b"after-close\n").await.unwrap();
+        writer_a.flush().await.unwrap();
+        drop(writer_a);
+        drop(writer_b);
+        handle_a.await.unwrap();
+        handle_b.await.unwrap();
+
+        assert_eq!(
+            chunks_a.lock().unwrap().len(),
+            2,
+            "no chunks streamed after closing view"
+        );
+        let log_a = reg_a.log(&session_a.id, None, DEFAULT_LOG_LINES);
+        assert_eq!(
+            log_a["output"], "chunk-1\nchunk-2\nafter-close",
+            "log polling still sees output produced after view close: {log_a}"
+        );
+
+        // Returning false detaches that sink without stalling pipe drain or losing log output.
+        let reg_c = ProcessRegistry::new();
+        let (mut writer_c, reader_c) = tokio::io::duplex(4096);
+        let (session_c, handle_c) = attach_memory_reader(&reg_c, None, reader_c);
+        let calls_c = Arc::new(AtomicU64::new(0));
+        let calls_c_sink = calls_c.clone();
+        reg_c.set_output_sink(Some(Arc::new(move |_id, _chunk| {
+            calls_c_sink.fetch_add(1, Ordering::SeqCst);
+            false
+        })));
+        writer_c.write_all(b"first\n").await.unwrap();
+        writer_c.flush().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && calls_c.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        writer_c.write_all(b"second\n").await.unwrap();
+        writer_c.flush().await.unwrap();
+        drop(writer_c);
+        handle_c.await.unwrap();
+        assert_eq!(
+            calls_c.load(Ordering::SeqCst),
+            1,
+            "sink stopped receiving chunks after returning false"
+        );
+        assert_eq!(
+            reg_c.log(&session_c.id, None, DEFAULT_LOG_LINES)["output"],
+            "first\nsecond"
+        );
+
+        // Clearing the sink suppresses further events while keeping log output intact.
+        let reg_d = ProcessRegistry::new();
+        let (mut writer_d, reader_d) = tokio::io::duplex(4096);
+        let (session_d, handle_d) = attach_memory_reader(&reg_d, None, reader_d);
+        let chunks_d: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_d = chunks_d.clone();
+        reg_d.set_output_sink(Some(Arc::new(move |id, chunk| {
+            rec_d
+                .lock()
+                .unwrap()
+                .push((id.to_owned(), chunk.to_owned()));
+            true
+        })));
+        writer_d.write_all(b"before-clear\n").await.unwrap();
+        writer_d.flush().await.unwrap();
+        wait_for_chunks(&chunks_d, 1).await;
+        reg_d.clear_output_sink();
+        writer_d.write_all(b"after-clear\n").await.unwrap();
+        writer_d.flush().await.unwrap();
+        drop(writer_d);
+        handle_d.await.unwrap();
+        assert_eq!(chunks_d.lock().unwrap().len(), 1);
+        assert_eq!(
+            reg_d.log(&session_d.id, None, DEFAULT_LOG_LINES)["output"],
+            "before-clear\nafter-clear"
         );
     }
 }

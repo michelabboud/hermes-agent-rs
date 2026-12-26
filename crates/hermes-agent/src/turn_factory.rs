@@ -6909,6 +6909,7 @@ fn build_core_tool_registry_with_grant(
         turn_model,
         base_dir,
         None,
+        None,
     )
 }
 
@@ -6918,6 +6919,8 @@ fn build_core_tool_registry_with_grant(
 /// whose platform and bounded sink bind this turn's
 /// `text_to_speech`. Every other entry point passes `None` and
 /// keeps the `default` platform with no destination.
+/// `process_registry` is `Some` only on desktop turns carrying a
+/// session-owned [`hermes_tools::ProcessRegistry`].
 #[allow(clippy::too_many_arguments)]
 fn build_core_tool_registry_with_grant_and_speech(
     skills_roots: &[PathBuf],
@@ -6927,6 +6930,7 @@ fn build_core_tool_registry_with_grant_and_speech(
     turn_model: Option<&str>,
     base_dir: Option<&Path>,
     speech: Option<&speech::ChatSpeech>,
+    process_registry: Option<Arc<hermes_tools::ProcessRegistry>>,
 ) -> Result<
     (
         Arc<HermesToolRegistry>,
@@ -6960,7 +6964,12 @@ fn build_core_tool_registry_with_grant_and_speech(
     let backend = config_terminal_backend_at(profile_home);
     if !terminal_disabled(secrets) {
         if terminal_tool_allowed(&backend) {
-            registry.register_terminal().map_err(|e| e.to_string())?;
+            match process_registry {
+                Some(processes) => registry
+                    .register_terminal_with_processes(processes)
+                    .map_err(|e| e.to_string())?,
+                None => registry.register_terminal().map_err(|e| e.to_string())?,
+            }
         } else {
             TERMINAL_BACKEND_NOTICE.call_once(|| {
                 eprintln!(
@@ -9847,6 +9856,14 @@ pub const DESKTOP_TURN_SOURCE: &str = "tui_gateway";
 pub trait DesktopTurnSetup: Send + Sync {
     fn install(&self, registry: &HermesToolRegistry) -> Result<(), String>;
     fn observer(&self) -> Arc<dyn crate::TurnObserver>;
+    /// Optional session-owned process registry used when registering
+    /// `terminal` and `process_manage` for this desktop turn, so
+    /// tracked background processes outlive individual prompts on
+    /// the long-lived gateway runtime. Default `None` keeps a fresh
+    /// per-turn registry.
+    fn process_registry(&self) -> Option<Arc<hermes_tools::ProcessRegistry>> {
+        None
+    }
 }
 
 /// One desktop turn: the gateway's profile, session and prompt
@@ -10067,6 +10084,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // same model `make_transport` just built the turn transport
     // with; thread it into the registry so the vision tool's
     // main-model fallback cannot diverge from it.
+    let process_registry = desktop.as_ref().and_then(|setup| setup.process_registry());
     let (core, mcp_host) = build_core_tool_registry_with_grant_and_speech(
         skills_roots,
         profile_home,
@@ -10075,6 +10093,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         Some(&model),
         base_dir,
         speech.as_ref(),
+        process_registry,
     )?;
     // Desktop tools enter only through the server's hook, on this
     // turn's own registry, before the gate wraps it.
