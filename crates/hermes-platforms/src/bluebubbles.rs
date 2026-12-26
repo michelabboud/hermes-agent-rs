@@ -8,14 +8,16 @@
 //! bubble. Base URL and password come from config /
 //! `BLUEBUBBLES_SERVER_URL` and `BLUEBUBBLES_PASSWORD`.
 
+use crate::common::intake::{IntakeError, WebhookIntake};
 use crate::common::{
     Inbox, chunk_text, json_str_nonempty, malformed, now_unix_secs, percent_encode, platform_error,
     resolve_setting, trim_base_url,
 };
 use crate::transport::{HttpRequest, HttpTransport, ensure_success, transport_error};
+use hermes_gateway::messaging::{Event, Kind};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +32,12 @@ pub const MAX_MESSAGE_LENGTH: usize = 4000;
 
 /// GUID cache bound (Python evicts oldest beyond this size).
 pub const GUID_CACHE_SIZE: usize = 256;
+
+/// Bounded acknowledged webhook intake capacity.
+pub const WEBHOOK_INTAKE_CAPACITY: usize = 64;
+
+/// FIFO deduplication cache bound for admitted webhook event GUIDs.
+pub const GUID_DEDUP_CACHE_SIZE: usize = 5000;
 
 /// Generate a temporary GUID for an outbound bubble (Python
 /// `_temp_guid`: `temp-{epoch_seconds}` — fractional here to stay unique
@@ -176,14 +184,39 @@ pub fn extract_record(payload: &Value) -> Option<Value> {
     }
 }
 
-/// Normalise one BlueBubbles webhook payload.
-///
-/// Returns `Ok(None)` for non-message event types, own messages
-/// (`isFromMe` family), and tapback reactions; `Err(Malformed)` when
-/// sender/chat/text cannot be resolved (Python answers 400 there).
-/// Attachment downloading is not ported: attachment-only messages get
-/// the `(attachment)` marker text, mirroring Python's fallback label.
-pub fn parse_webhook(payload: &Value) -> Result<Option<InboundMessage>, AdapterError> {
+fn is_group_message(payload: &Value, record: &Value, chat_id: &str) -> bool {
+    if chat_id.contains(";+;") {
+        return true;
+    }
+    let has_flag = |obj: &Value| {
+        ["isGroup", "is_group", "isGroupChat"]
+            .iter()
+            .any(|k| obj.get(*k).and_then(Value::as_bool).unwrap_or(false))
+    };
+    if has_flag(record) || has_flag(payload) {
+        return true;
+    }
+    record
+        .get("chats")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .is_some_and(has_flag)
+}
+
+fn is_mentioned(text: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    patterns.iter().any(|pattern| {
+        let trimmed = pattern.trim();
+        !trimmed.is_empty() && lower.contains(&trimmed.to_lowercase())
+    })
+}
+
+fn parse_webhook_with_meta(
+    payload: &Value,
+) -> Result<Option<(InboundMessage, bool)>, AdapterError> {
     if !payload.is_object() {
         return Err(malformed(PLATFORM, "webhook payload is not an object"));
     }
@@ -277,14 +310,44 @@ pub fn parse_webhook(payload: &Value) -> Result<Option<InboundMessage>, AdapterE
         .and_then(Value::as_f64)
         .map(|ms| ms / 1000.0)
         .unwrap_or_else(now_unix_secs);
-    Ok(Some(InboundMessage {
-        platform: PLATFORM.to_owned(),
-        chat_id,
-        user_id: sender,
-        text,
-        message_id,
-        timestamp,
-    }))
+    let is_group = is_group_message(payload, &record, &chat_id);
+    Ok(Some((
+        InboundMessage {
+            platform: PLATFORM.to_owned(),
+            chat_id,
+            user_id: sender,
+            text,
+            message_id,
+            timestamp,
+        },
+        is_group,
+    )))
+}
+
+/// Normalise one BlueBubbles webhook payload.
+///
+/// Returns `Ok(None)` for non-message event types, own messages
+/// (`isFromMe` family), and tapback reactions; `Err(Malformed)` when
+/// sender/chat/text cannot be resolved (Python answers 400 there).
+/// Attachment downloading is not ported: attachment-only messages get
+/// the `(attachment)` marker text, mirroring Python's fallback label.
+pub fn parse_webhook(payload: &Value) -> Result<Option<InboundMessage>, AdapterError> {
+    Ok(parse_webhook_with_meta(payload)?.map(|(msg, _)| msg))
+}
+
+/// Normalise one BlueBubbles webhook payload into a Plan 01 [`Event`].
+///
+/// Reuses [`parse_webhook`] filtering semantics (skips own messages,
+/// tapbacks/reactions, and non-message events), uses `guid` as the
+/// stable `event_id` and `msg.message_id`, and classifies [`Kind::Group`]
+/// when the payload group flag is true or `chat_id` contains `";+;"`.
+pub fn parse_webhook_event(payload: &Value) -> Result<Option<Event>, AdapterError> {
+    let Some((msg, is_group)) = parse_webhook_with_meta(payload)? else {
+        return Ok(None);
+    };
+    let mut event = Event::legacy(msg);
+    event.route.kind = if is_group { Kind::Group } else { Kind::Dm };
+    Ok(Some(event))
 }
 
 /// BlueBubbles adapter implementing the frozen F3a contract.
@@ -292,6 +355,10 @@ pub struct BlueBubblesAdapter {
     transport: Arc<dyn HttpTransport>,
     config: BlueBubblesConfig,
     inbox: Arc<Inbox>,
+    intake: WebhookIntake,
+    seen_guids: Mutex<VecDeque<String>>,
+    require_mention: bool,
+    mention_patterns: Vec<String>,
     guid_cache: Mutex<HashMap<String, String>>,
     closed: AtomicBool,
 }
@@ -303,9 +370,25 @@ impl BlueBubblesAdapter {
             transport,
             config,
             inbox: Arc::new(Inbox::default()),
+            intake: WebhookIntake::new(WEBHOOK_INTAKE_CAPACITY),
+            seen_guids: Mutex::new(VecDeque::new()),
+            require_mention: false,
+            mention_patterns: Vec::new(),
             guid_cache: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Configure group mention gating applied before queuing events on
+    /// acknowledged webhook intake.
+    pub fn with_mention_gating(
+        mut self,
+        require_mention: bool,
+        mention_patterns: Vec<String>,
+    ) -> Self {
+        self.require_mention = require_mention;
+        self.mention_patterns = mention_patterns;
+        self
     }
 
     /// Shared inbox handle.
@@ -320,6 +403,69 @@ impl BlueBubblesAdapter {
             self.inbox.push(msg.clone());
         }
         Ok(parsed)
+    }
+
+    fn is_guid_seen(&self, guid: &str) -> bool {
+        if guid.is_empty() {
+            return false;
+        }
+        let seen = self.seen_guids.lock().expect("seen_guids lock");
+        seen.iter().any(|existing| existing == guid)
+    }
+
+    fn record_guid(&self, guid: &str) {
+        if guid.is_empty() {
+            return;
+        }
+        let mut seen = self.seen_guids.lock().expect("seen_guids lock");
+        if seen.iter().any(|existing| existing == guid) {
+            return;
+        }
+        seen.push_back(guid.to_owned());
+        while seen.len() > GUID_DEDUP_CACHE_SIZE {
+            seen.pop_front();
+        }
+    }
+
+    /// Submit an already-parsed webhook [`Event`] through acknowledged
+    /// [`WebhookIntake`].
+    ///
+    /// Group messages failing configured mention gating are skipped
+    /// before queuing. `seen_guids` is checked read-only before submit
+    /// and updated only after durable acknowledgment so transient
+    /// refusals never suppress retries.
+    pub async fn submit_webhook_event(&self, event: Event) -> Result<bool, IntakeError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(IntakeError::Closed);
+        }
+        if event.route.kind == Kind::Group
+            && self.require_mention
+            && !is_mentioned(&event.msg.text, &self.mention_patterns)
+        {
+            return Ok(false);
+        }
+        let event_id = event.event_id.clone();
+        if self.is_guid_seen(&event_id) {
+            return Ok(false);
+        }
+        self.intake.submit(vec![event]).await?;
+        self.record_guid(&event_id);
+        Ok(true)
+    }
+
+    /// Parse one webhook payload and submit it through acknowledged
+    /// [`WebhookIntake`].
+    ///
+    /// Returns `Ok(false)` when ignored (non-message event, own message,
+    /// tapback, unaddressed group message under `require_mention`,
+    /// duplicate GUID, or malformed payload). Callers needing 400 vs 200
+    /// should validate with [`parse_webhook_event`] first and pass the
+    /// result to [`Self::submit_webhook_event`].
+    pub async fn submit_webhook_payload(&self, payload: &Value) -> Result<bool, IntakeError> {
+        let Some(event) = parse_webhook_event(payload).ok().flatten() else {
+            return Ok(false);
+        };
+        self.submit_webhook_event(event).await
     }
 
     fn url(&self, path: &str) -> String {
@@ -435,8 +581,23 @@ impl PlatformAdapter for BlueBubblesAdapter {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        self.intake.next().await
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.intake.settled(event_id, accepted);
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
         self.inbox.close();
         self.inbox.clear();
         self.guid_cache.lock().expect("lock").clear();
@@ -454,33 +615,37 @@ fn is_address_like(s: &str) -> bool {
 
 /// Webhook password check (Python `_webhook_token` + secrets match):
 /// token candidates come from query `password`/`guid` and the
-/// `x-password`/`x-guid`/`x-bluebubbles-guid` headers.
+/// `x-password`/`x-guid`/`x-bluebubbles-guid` headers in priority order;
+/// the first nonempty value wins.
 pub fn webhook_authorized(
     query_password: Option<&str>,
     query_guid: Option<&str>,
     headers: &[(String, String)],
     expected_password: &str,
 ) -> bool {
+    if expected_password.is_empty() {
+        return false;
+    }
     let header = |name: &str| {
         headers
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     };
-    for candidate in [
+    let Some(token) = [
         query_password,
         query_guid,
         header("x-password"),
         header("x-guid"),
         header("x-bluebubbles-guid"),
-    ] {
-        if let Some(value) = candidate
-            && crate::common::constant_time_eq(value, expected_password)
-        {
-            return true;
-        }
-    }
-    false
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty()) else {
+        return false;
+    };
+    crate::common::constant_time_eq(token, expected_password)
 }
 
 #[cfg(test)]
@@ -764,6 +929,148 @@ mod tests {
             chunks
                 .iter()
                 .all(|c| c.chars().count() <= MAX_MESSAGE_LENGTH)
+        );
+    }
+
+    #[test]
+    fn webhook_authorized_first_nonempty_wins() {
+        assert!(!webhook_authorized(
+            Some("wrong"),
+            Some("pw123"),
+            &[("x-guid".to_owned(), "pw123".to_owned())],
+            "pw123",
+        ));
+        assert!(webhook_authorized(Some("   "), Some("pw123"), &[], "pw123",));
+        assert!(webhook_authorized(
+            None,
+            None,
+            &[("x-bluebubbles-guid".to_owned(), "pw123".to_owned())],
+            "pw123",
+        ));
+        assert!(!webhook_authorized(Some(""), None, &[], ""));
+    }
+
+    #[test]
+    fn parse_webhook_event_classifies_group_and_dm() {
+        let dm = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "evt-dm-1",
+                "text": "hello dm",
+                "chats": [{"guid": "iMessage;-;alice@example.test"}],
+                "handle": {"address": "alice@example.test"}
+            }
+        });
+        let event = parse_webhook_event(&dm).expect("ok").expect("event");
+        assert_eq!(event.event_id, "evt-dm-1");
+        assert_eq!(event.msg.message_id.as_deref(), Some("evt-dm-1"));
+        assert_eq!(event.route.kind, Kind::Dm);
+
+        let group_by_guid = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "evt-grp-1",
+                "text": "hello group",
+                "chats": [{"guid": "iMessage;+;chat123"}],
+                "handle": {"address": "alice@example.test"}
+            }
+        });
+        let event = parse_webhook_event(&group_by_guid)
+            .expect("ok")
+            .expect("event");
+        assert_eq!(event.event_id, "evt-grp-1");
+        assert_eq!(event.route.kind, Kind::Group);
+
+        let group_by_flag = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "evt-grp-2",
+                "text": "flagged group",
+                "isGroup": true,
+                "chatGuid": "chat-no-marker",
+                "handle": {"address": "bob@example.test"}
+            }
+        });
+        let event = parse_webhook_event(&group_by_flag)
+            .expect("ok")
+            .expect("event");
+        assert_eq!(event.route.kind, Kind::Group);
+    }
+
+    #[tokio::test]
+    async fn submit_webhook_mention_gating_and_dedup_after_ack() {
+        let fake = Arc::new(FakeTransport::with_handler(|_| {
+            HttpResponse::text(200, "{}")
+        }));
+        let adapter = Arc::new(
+            BlueBubblesAdapter::new(fake, cfg())
+                .with_mention_gating(true, vec!["@hermes".to_owned()]),
+        );
+
+        let unmentioned = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "grp-skip-1",
+                "text": "just chatting",
+                "chats": [{"guid": "iMessage;+;room1"}],
+                "handle": {"address": "alice@example.test"}
+            }
+        });
+        assert!(
+            !adapter
+                .submit_webhook_payload(&unmentioned)
+                .await
+                .expect("ok")
+        );
+
+        let mentioned = json!({
+            "type": "new-message",
+            "data": {
+                "guid": "grp-ack-1",
+                "text": "hey @Hermes help",
+                "chats": [{"guid": "iMessage;+;room1"}],
+                "handle": {"address": "alice@example.test"}
+            }
+        });
+
+        // Rejected settlement must NOT record GUID, so retry succeeds.
+        let reader = Arc::clone(&adapter);
+        let reject_task = tokio::spawn(async move {
+            let ev = reader.next_event().await.expect("event");
+            assert_eq!(ev.event_id, "grp-ack-1");
+            reader.settled(&ev.event_id, false).await;
+        });
+        assert_eq!(
+            adapter.submit_webhook_payload(&mentioned).await,
+            Err(IntakeError::Retry)
+        );
+        reject_task.await.expect("join");
+
+        // Retry with same GUID is accepted and then deduplicated.
+        let reader = Arc::clone(&adapter);
+        let accept_task = tokio::spawn(async move {
+            let ev = reader.next_event().await.expect("event");
+            assert_eq!(ev.event_id, "grp-ack-1");
+            reader.settled(&ev.event_id, true).await;
+        });
+        assert!(
+            adapter
+                .submit_webhook_payload(&mentioned)
+                .await
+                .expect("ok")
+        );
+        accept_task.await.expect("join");
+        assert!(
+            !adapter
+                .submit_webhook_payload(&mentioned)
+                .await
+                .expect("ok")
+        );
+
+        adapter.quiesce().await.expect("quiesce");
+        assert_eq!(
+            adapter.submit_webhook_payload(&mentioned).await,
+            Err(IntakeError::Closed)
         );
     }
 }

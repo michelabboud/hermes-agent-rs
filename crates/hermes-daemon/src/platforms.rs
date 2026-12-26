@@ -56,6 +56,7 @@ pub use crate::chat_access::{DmRule, ReplyMode};
 use crate::cron_ticker::ProfileInfo;
 use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
+pub mod bluebubbles;
 pub mod discord;
 pub mod google_chat;
 pub mod line;
@@ -110,6 +111,7 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 /// Every converted platform, keyed by its platform id. Adding a platform
 /// is one module and one tuple here; nothing else switches on platform.
 pub const FACTORIES: &[(&str, Factory)] = &[
+    ("bluebubbles", bluebubbles::build),
     ("discord", discord::build),
     ("google_chat", google_chat::build),
     ("line", line::build),
