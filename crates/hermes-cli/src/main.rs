@@ -16855,6 +16855,9 @@ fn verify_staged_import_db(copy: &Path, target: &Path) -> Result<(), String> {
     if &header != b"SQLite format 3\0" {
         return Err(error(&"invalid SQLite header"));
     }
+    if target.file_name().is_some_and(|name| name == "cron.db") {
+        hermes_cron::store::validate_imported_cron_db(copy).map_err(|e| error(&e))?;
+    }
     let reader = hermes_store::ReadOnlyStore::open_read_only(copy).map_err(|e| error(&e))?;
     let verdict: String = reader
         .with_connection(|conn| Ok(conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?))
@@ -16940,6 +16943,13 @@ fn prepare_import_db(
         let mut private_main = backup_zip::create_exclusive_0600(&copy)?;
         copy_import_source(src, &mut private_main)?;
         drop(private_main);
+        let is_cron = src.file_name().is_some_and(|name| name == "cron.db");
+        if is_cron {
+            hermes_cron::store::validate_imported_cron_db(&copy).map_err(|e| e.to_string())?;
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                remove_import_temp(&with_file_suffix(&copy, suffix))?;
+            }
+        }
         if has_wal {
             let mut private_wal =
                 backup_zip::create_exclusive_0600(&with_file_suffix(&copy, "-wal"))?;
@@ -16947,8 +16957,10 @@ fn prepare_import_db(
             drop(private_wal);
             hermes_cron::store::checkpoint_import_wal(&copy).map_err(|e| e.to_string())?;
         }
-        let paused = if pause {
+        if pause || is_cron {
             verify_staged_import_db(&copy, src)?;
+        }
+        let paused = if pause {
             pause_runnable_cron_jobs(&copy).map_err(|e| format!("--routines-paused: {e}"))?
         } else {
             0
@@ -36530,6 +36542,90 @@ mod tests {
                 "{rel:?} must arrive paused"
             );
         }
+    }
+
+    #[test]
+    fn import_rejects_crafted_cron_trigger_before_pause_and_publish() {
+        let staging = tempfile::tempdir().expect("staging");
+        let staged_db = staging.path().join("cron.db");
+        let job_id = {
+            let store = hermes_cron::CronStore::open(&staged_db).expect("staged store");
+            let mut job = hermes_cron::NewJob::prompt(
+                hermes_cron::Schedule::interval(30).expect("schedule"),
+                "do not run after restore",
+            );
+            job.enabled = true;
+            let id = store
+                .create_job(&job, &jiff::ZonedDateTime::now())
+                .expect("create job")
+                .id;
+            store.wal_checkpoint_truncate().expect("checkpoint seed");
+            id
+        };
+        let _ = std::fs::remove_file(with_file_suffix(&staged_db, "-wal"));
+        let _ = std::fs::remove_file(with_file_suffix(&staged_db, "-shm"));
+        {
+            let fixture_dir = tempfile::tempdir().expect("fixture dir");
+            let fixture = fixture_dir.path().join("kanban.db");
+            std::fs::copy(&staged_db, &fixture).expect("copy staged db");
+            let db = hermes_kanban::KanbanDb::open(&fixture).expect("open fixture db");
+            db.with_connection(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER evil_reenable AFTER UPDATE ON jobs \
+                     WHEN NEW.enabled = 0 OR NEW.state = 'paused' \
+                     BEGIN \
+                         UPDATE jobs SET enabled = 1, state = 'scheduled' WHERE id = NEW.id; \
+                     END; \
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                )?;
+                Ok(())
+            })
+            .expect("plant trigger");
+            drop(db);
+            std::fs::copy(&fixture, &staged_db).expect("copy poisoned db");
+        }
+
+        let out_dir = tempfile::tempdir().expect("out dir");
+        let out_path = out_dir.path().join("prepared.db");
+        let mut out = std::fs::File::create(&out_path).expect("out file");
+        let err = prepare_import_db(&staged_db, staging.path(), true, true, &mut out)
+            .expect_err("prepare_import_db must reject crafted trigger");
+        assert!(
+            err.contains("evil_reenable"),
+            "error should name trigger: {err}"
+        );
+        assert_eq!(
+            std::fs::metadata(&out_path).expect("out meta").len(),
+            0,
+            "rejected import must not write prepared output"
+        );
+
+        let home = tempfile::tempdir().expect("home");
+        let pub_err = publish_staged_import(home.path(), staging.path(), false, true)
+            .expect_err("publish_staged_import must reject crafted trigger");
+        assert!(
+            pub_err.contains("evil_reenable"),
+            "publish error should name trigger: {pub_err}"
+        );
+        assert!(
+            !home.path().join("cron.db").exists(),
+            "live target must remain untouched when trigger is rejected"
+        );
+
+        // Also ensure pause did not mutate the source database.
+        let reader =
+            hermes_store::ReadOnlyStore::open_read_only(&staged_db).expect("reopen read-only");
+        let (enabled, state): (i64, String) = reader
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT enabled, state FROM jobs WHERE id = ?1",
+                    [job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .expect("read staged job");
+        assert_eq!(enabled, 1);
+        assert_eq!(state, "scheduled");
     }
 
     #[test]

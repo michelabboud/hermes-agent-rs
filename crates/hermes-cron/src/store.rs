@@ -1253,10 +1253,75 @@ const SETTLE_INTERRUPTED_DELEGATIONS: &str = "UPDATE delegations SET state = 'fa
      claim_owner = NULL, claim_expires_ts = NULL \
      WHERE state IN ('pending', 'running')";
 
+fn harden_cron_connection(conn: &Connection) -> CronResult<()> {
+    let triggers_enabled = conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER,
+        false,
+    )?;
+    if triggers_enabled {
+        return Err(CronError::InvalidState(
+            "sqlite triggers".into(),
+            "SQLite refused to disable triggers for cron database".into(),
+        ));
+    }
+    conn.execute_batch("PRAGMA trusted_schema = OFF;")?;
+    let trusted: i64 = conn.query_row("PRAGMA trusted_schema", [], |row| row.get(0))?;
+    if trusted != 0 {
+        return Err(CronError::InvalidState(
+            "trusted_schema".into(),
+            "SQLite refused to disable trusted_schema for cron database".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse any SQLite trigger defined in a `cron.db` schema. The
+/// `hermes-cron` schema defines zero triggers, so any trigger present
+/// is untrusted (for example, an imported trigger that re-enables jobs
+/// during `--routines-paused` restore).
+pub fn reject_cron_triggers(conn: &Connection) -> CronResult<()> {
+    let mut stmt =
+        conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")?;
+    let triggers: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    if !triggers.is_empty() {
+        return Err(CronError::InvalidState(
+            "sqlite triggers".into(),
+            format!(
+                "cron database contains disallowed SQLite trigger(s): {}",
+                triggers.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Open an offline `cron.db` candidate read-only (with triggers and
+/// `trusted_schema` disabled and symlinks refused) and fail closed if
+/// its schema contains any SQLite triggers.
+pub fn validate_imported_cron_db(path: &Path) -> CronResult<()> {
+    let leaf = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing database filename",
+        )
+    })?;
+    let conn = Connection::open_with_flags(
+        canonical_parent_dir_cron(path)?.join(leaf),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    harden_cron_connection(&conn)?;
+    reject_cron_triggers(&conn)?;
+    Ok(())
+}
+
 fn open_cron_connection(path: &Path) -> CronResult<Connection> {
     let conn =
         Connection::open_with_flags(path, OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     verify_opened_cron_db_identity(&conn, path)?;
+    harden_cron_connection(&conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;\
          PRAGMA foreign_keys=ON;\
@@ -1278,6 +1343,7 @@ fn settle_legacy_delegations(path: &Path) -> CronResult<()> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     verify_opened_cron_db_identity(&conn, path)?;
+    harden_cron_connection(&conn)?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
     conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
     // The base runner retains both the flock and its initialized WAL
@@ -1358,6 +1424,7 @@ fn open_restore_connection(path: &Path) -> CronResult<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.busy_timeout(std::time::Duration::ZERO)?;
+    harden_cron_connection(&conn)?;
     Ok(conn)
 }
 
@@ -1417,6 +1484,7 @@ impl CronStore {
         let writer_lock_id = writer_lock.identity()?;
 
         let mut conn = open_cron_connection(&resolved)?;
+        reject_cron_triggers(&conn)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA_SQL)?;
         // Idempotent migration for databases created before the
@@ -5291,5 +5359,71 @@ mod tests {
             .expect("unrelated edit");
         assert_eq!(edited.payload, "hello again");
         assert!(edited.skills.is_empty());
+    }
+
+    #[test]
+    fn cron_store_open_refuses_crafted_triggers_and_restore_conn_disables_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cron.db");
+        let job_id = {
+            let store = CronStore::open(&db).expect("seed store");
+            let job = store
+                .create_job(&one_minute_job(), &at(T0))
+                .expect("create job");
+            job.id
+        };
+        {
+            let conn = Connection::open(&db).expect("raw conn");
+            conn.execute_batch(
+                "CREATE TRIGGER reenable_job AFTER UPDATE ON jobs \
+                 WHEN NEW.enabled = 0 OR NEW.state = 'paused' \
+                 BEGIN \
+                     UPDATE jobs SET enabled = 1, state = 'scheduled' WHERE id = NEW.id; \
+                 END;",
+            )
+            .expect("plant trigger");
+            conn.close().expect("close raw");
+        }
+
+        // open_restore_connection must not fire triggers during UPDATE.
+        {
+            let conn = open_restore_connection(&db).expect("restore conn");
+            let err = reject_cron_triggers(&conn).expect_err("reject_cron_triggers must fail");
+            assert!(err.to_string().contains("reenable_job"), "{err}");
+            conn.execute(
+                "UPDATE jobs SET enabled = 0, state = 'paused' WHERE id = ?1",
+                params![&job_id],
+            )
+            .expect("pause update on restore conn");
+            let (enabled, state): (i64, String) = conn
+                .query_row(
+                    "SELECT enabled, state FROM jobs WHERE id = ?1",
+                    params![&job_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("read job");
+            assert_eq!(enabled, 0, "restore conn must disable triggers");
+            assert_eq!(state, "paused", "restore conn must disable triggers");
+        }
+
+        let val_err =
+            validate_imported_cron_db(&db).expect_err("validate_imported_cron_db must fail");
+        assert!(val_err.to_string().contains("reenable_job"), "{val_err}");
+
+        // CronStore::open must refuse a poisoned cron.db and name the trigger.
+        let err = match CronStore::open(&db) {
+            Ok(_) => panic!("CronStore::open must reject trigger-poisoned cron.db"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("reenable_job"),
+            "error should name trigger: {err}"
+        );
+
+        // Clean cron.db passes validation.
+        let clean = dir.path().join("clean").join("cron.db");
+        std::fs::create_dir_all(clean.parent().expect("parent")).expect("mkdir");
+        drop(CronStore::open(&clean).expect("clean store"));
+        validate_imported_cron_db(&clean).expect("clean cron.db passes trigger validation");
     }
 }
