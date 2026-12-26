@@ -58,6 +58,7 @@ use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
 pub mod discord;
 pub mod google_chat;
+pub mod line;
 pub mod matrix;
 pub mod options;
 pub mod other;
@@ -110,6 +111,7 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 pub const FACTORIES: &[(&str, Factory)] = &[
     ("discord", discord::build),
     ("google_chat", google_chat::build),
+    ("line", line::build),
     ("matrix", matrix::build),
     ("signal", signal::build),
     ("slack", slack::build),

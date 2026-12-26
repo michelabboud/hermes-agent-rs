@@ -8,17 +8,19 @@
 //! Non-text inbound media is surfaced as a `[type]` marker (media
 //! download/caching is not ported — see unresolved).
 
+use crate::common::intake::{IntakeError, WebhookIntake};
 use crate::common::{
     Inbox, bearer_header, chunk_text, constant_time_eq, json_str, json_str_nonempty, malformed,
     now_unix_secs, resolve_setting, trim_base_url,
 };
 use crate::transport::{HttpRequest, HttpTransport, ensure_success, transport_error};
 use base64::Engine as _;
+use hermes_gateway::messaging::{Event, Kind, Route};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +44,26 @@ pub const LINE_SAFE_BUBBLE_CHARS: usize = 4500;
 
 /// Max messages per API call.
 pub const MAX_MESSAGES_PER_CALL: usize = 5;
+
+/// Bounded acknowledged webhook intake capacity.
+pub const WEBHOOK_INTAKE_CAPACITY: usize = 64;
+
+/// FIFO deduplication cache capacity for `webhookEventId`.
+pub const WEBHOOK_EVENT_DEDUP_CACHE_SIZE: usize = 5000;
+
+/// Max entries retained in the per-message reply-token cache.
+pub const REPLY_TOKEN_CACHE_MAX_SIZE: usize = 5000;
+
+/// Errors returned by [`LineAdapter::submit_webhook_body`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineWebhookError {
+    /// Missing/blank channel secret or invalid `X-Line-Signature`.
+    Unauthorized,
+    /// Invalid JSON, non-object root, or non-array `events` field.
+    BadJson,
+    /// Acknowledged intake refused or failed to settle the batch.
+    Unavailable(IntakeError),
+}
 
 /// Verify an `X-Line-Signature` webhook signature:
 /// base64(HMAC-SHA256(channel_secret, raw_body)).
@@ -97,6 +119,8 @@ pub struct LineConfig {
     pub channel_access_token: Option<String>,
     /// Channel secret (`LINE_CHANNEL_SECRET`).
     pub channel_secret: Option<String>,
+    /// Bot user id (`LINE_BOT_USER_ID`), verified via `GET /v2/bot/info` on start.
+    pub bot_user_id: Option<String>,
     /// API base override (tests/proxies); defaults to [`DEFAULT_API_BASE`].
     pub api_base: Option<String>,
 }
@@ -104,9 +128,11 @@ pub struct LineConfig {
 impl LineConfig {
     /// Resolve from explicit values and environment variables.
     pub fn from_env() -> Self {
+        let bot_user_id = resolve_setting(None, "LINE_BOT_USER_ID", "");
         Self {
             channel_access_token: Some(resolve_setting(None, "LINE_CHANNEL_ACCESS_TOKEN", "")),
             channel_secret: Some(resolve_setting(None, "LINE_CHANNEL_SECRET", "")),
+            bot_user_id: (!bot_user_id.is_empty()).then_some(bot_user_id),
             api_base: Some(resolve_setting(None, "LINE_API_BASE_URL", DEFAULT_API_BASE)),
         }
     }
@@ -117,6 +143,17 @@ impl LineConfig {
             "LINE_CHANNEL_ACCESS_TOKEN",
             "",
         )
+    }
+
+    fn configured_secret(&self) -> &str {
+        self.channel_secret.as_deref().map(str::trim).unwrap_or("")
+    }
+
+    fn configured_bot_user_id(&self) -> Option<&str> {
+        self.bot_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
     }
 
     fn api_base(&self) -> String {
@@ -199,6 +236,44 @@ pub fn parse_webhook_event(event: &Value) -> Result<Option<InboundMessage>, Adap
     }))
 }
 
+/// Normalise one LINE webhook event into a rich [`Event`] and its
+/// optional single-use reply token. Non-message and lifecycle events
+/// return `Ok(None)`; message events without a resolvable chat are
+/// `Err(Malformed)`.
+pub fn parse_webhook_event_rich(
+    event: &Value,
+) -> Result<Option<(Event, Option<String>)>, AdapterError> {
+    let Some(msg) = parse_webhook_event(event)? else {
+        return Ok(None);
+    };
+    let source = event.get("source").unwrap_or(&Value::Null);
+    let kind = match source.get("type").and_then(Value::as_str) {
+        Some("group") => Kind::Group,
+        Some("room") => Kind::Channel,
+        Some("user") => Kind::Dm,
+        _ => Kind::Dm,
+    };
+    let event_id = json_str_nonempty(event, "webhookEventId")
+        .or_else(|| msg.message_id.clone())
+        .unwrap_or_else(|| Event::legacy(msg.clone()).event_id);
+    let chat = msg.chat_id.clone();
+    let rich = Event {
+        msg,
+        route: Route {
+            chat,
+            kind,
+            thread: None,
+            scope: None,
+        },
+        event_id,
+        files: Vec::new(),
+        addressed: true,
+        callback: None,
+        bot: false,
+    };
+    Ok(Some((rich, event_reply_token(event))))
+}
+
 /// Extract the reply token of a webhook event, if present.
 pub fn event_reply_token(event: &Value) -> Option<String> {
     json_str_nonempty(event, "replyToken")
@@ -209,7 +284,10 @@ pub struct LineAdapter {
     transport: Arc<dyn HttpTransport>,
     config: LineConfig,
     inbox: Arc<Inbox>,
+    intake: WebhookIntake,
+    seen_webhook_events: Mutex<VecDeque<String>>,
     reply_tokens: Mutex<HashMap<String, (String, Instant)>>,
+    reply_tokens_by_msg: Mutex<HashMap<String, (String, Instant)>>,
     closed: AtomicBool,
 }
 
@@ -220,7 +298,10 @@ impl LineAdapter {
             transport,
             config,
             inbox: Arc::new(Inbox::default()),
+            intake: WebhookIntake::new(WEBHOOK_INTAKE_CAPACITY),
+            seen_webhook_events: Mutex::new(VecDeque::new()),
             reply_tokens: Mutex::new(HashMap::new()),
+            reply_tokens_by_msg: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -228,6 +309,166 @@ impl LineAdapter {
     /// Shared inbox handle.
     pub fn inbox(&self) -> Arc<Inbox> {
         self.inbox.clone()
+    }
+
+    /// Verify and submit one raw webhook POST body through acknowledged
+    /// [`WebhookIntake`].
+    ///
+    /// Deduplication keys (`webhookEventId`) are committed only after
+    /// `intake.submit` confirms acceptance, so a transient refusal
+    /// never suppresses LINE's retry. Per-message reply tokens are
+    /// stashed before waiting on settlement so an immediate outbound
+    /// reply after `settled(id, true)` cannot race the HTTP task, and
+    /// removed again if `intake.submit` refuses or times out.
+    pub async fn submit_webhook_body(
+        &self,
+        raw_body: &[u8],
+        signature: &str,
+    ) -> Result<usize, LineWebhookError> {
+        if !verify_line_signature(raw_body, self.config.configured_secret(), signature) {
+            return Err(LineWebhookError::Unauthorized);
+        }
+        let payload: Value =
+            serde_json::from_slice::<Value>(raw_body).map_err(|_| LineWebhookError::BadJson)?;
+        let Some(obj) = payload.as_object() else {
+            return Err(LineWebhookError::BadJson);
+        };
+        let events_val = match obj.get("events") {
+            None => return Ok(0),
+            Some(Value::Array(items)) => items,
+            Some(_) => return Err(LineWebhookError::BadJson),
+        };
+        if events_val.is_empty() {
+            return Ok(0);
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(LineWebhookError::Unavailable(IntakeError::Closed));
+        }
+
+        let bot_id = self.config.configured_bot_user_id();
+        let mut batch_seen: HashSet<String> = HashSet::new();
+        let mut accepted_events: Vec<Event> = Vec::new();
+        let mut accepted_meta: Vec<(Option<String>, Option<String>, Option<String>)> = Vec::new();
+
+        for raw_event in events_val {
+            let Ok(Some((event, reply_token))) = parse_webhook_event_rich(raw_event) else {
+                continue;
+            };
+            if let Some(bot_id) = bot_id
+                && event.msg.user_id == bot_id
+            {
+                continue;
+            }
+            let webhook_event_id = json_str_nonempty(raw_event, "webhookEventId");
+            if let Some(ref wid) = webhook_event_id
+                && (self.is_event_seen(wid) || !batch_seen.insert(wid.clone()))
+            {
+                continue;
+            }
+            accepted_meta.push((webhook_event_id, event.msg.message_id.clone(), reply_token));
+            accepted_events.push(event);
+        }
+
+        if accepted_events.is_empty() {
+            return Ok(0);
+        }
+
+        let count = accepted_events.len();
+        let expires = Instant::now() + Duration::from_secs(REPLY_TOKEN_TTL_SECS);
+        let mut stashed_msg_ids: Vec<String> = Vec::new();
+        for (_, msg_id, reply_token) in &accepted_meta {
+            if let Some(mid) = msg_id
+                && let Some(token) = reply_token
+                && self.stash_reply_token_for_msg_if_absent(mid, token.clone(), expires)
+            {
+                stashed_msg_ids.push(mid.clone());
+            }
+        }
+
+        if let Err(err) = self.intake.submit(accepted_events).await {
+            let mut map = self
+                .reply_tokens_by_msg
+                .lock()
+                .expect("reply tokens by msg lock");
+            for mid in stashed_msg_ids {
+                map.remove(&mid);
+            }
+            return Err(LineWebhookError::Unavailable(err));
+        }
+
+        for (webhook_event_id, _, _) in accepted_meta {
+            if let Some(wid) = webhook_event_id {
+                self.record_event_id(&wid);
+            }
+        }
+        Ok(count)
+    }
+
+    fn is_event_seen(&self, webhook_event_id: &str) -> bool {
+        if webhook_event_id.is_empty() {
+            return false;
+        }
+        self.seen_webhook_events
+            .lock()
+            .expect("seen webhook events lock")
+            .iter()
+            .any(|existing| existing == webhook_event_id)
+    }
+
+    fn record_event_id(&self, webhook_event_id: &str) {
+        if webhook_event_id.is_empty() {
+            return;
+        }
+        let mut seen = self
+            .seen_webhook_events
+            .lock()
+            .expect("seen webhook events lock");
+        if seen.iter().any(|existing| existing == webhook_event_id) {
+            return;
+        }
+        seen.push_back(webhook_event_id.to_owned());
+        while seen.len() > WEBHOOK_EVENT_DEDUP_CACHE_SIZE {
+            seen.pop_front();
+        }
+    }
+
+    fn stash_reply_token_for_msg_if_absent(
+        &self,
+        message_id: &str,
+        token: String,
+        expires: Instant,
+    ) -> bool {
+        if message_id.is_empty() || token.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut map = self
+            .reply_tokens_by_msg
+            .lock()
+            .expect("reply tokens by msg lock");
+        map.retain(|_, (_, exp)| now < *exp);
+        if map.contains_key(message_id) {
+            return false;
+        }
+        if map.len() >= REPLY_TOKEN_CACHE_MAX_SIZE
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, exp))| *exp)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+        map.insert(message_id.to_owned(), (token, expires));
+        true
+    }
+
+    fn consume_reply_token_for_msg(&self, message_id: &str) -> Option<String> {
+        let mut map = self
+            .reply_tokens_by_msg
+            .lock()
+            .expect("reply tokens by msg lock");
+        let (token, expires) = map.remove(message_id)?;
+        (Instant::now() < expires).then_some(token)
     }
 
     /// Normalise one webhook event, stash its reply token, and queue it.
@@ -301,8 +542,20 @@ impl PlatformAdapter for LineAdapter {
             .collect();
         let batches: Vec<&[Value]> = messages.chunks(MAX_MESSAGES_PER_CALL).collect();
         let mut start = 0usize;
-        // Single-use reply token first (batch only), mirroring Python.
-        if let Some(token) = self.consume_reply_token(&msg.chat_id) {
+        // Single-use reply token first (first batch only), mirroring Python.
+        // When `reply_to` names a message id, consume only that message's
+        // token; never steal another message's token in the same chat.
+        // Legacy callers without `reply_to` keep the per-chat map.
+        let reply_token = match msg
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(msg_id) => self.consume_reply_token_for_msg(msg_id),
+            None => self.consume_reply_token(&msg.chat_id),
+        };
+        if let Some(token) = reply_token {
             let payload = build_reply_payload(&token, batches[0]);
             match self.post("reply", &payload).await {
                 Ok(()) => {
@@ -323,15 +576,73 @@ impl PlatformAdapter for LineAdapter {
         Ok(String::new())
     }
 
+    async fn start(&self) -> Result<(), AdapterError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(AdapterError::Unavailable(
+                "line adapter shut down".to_owned(),
+            ));
+        }
+        let Some(expected_bot_id) = self.config.configured_bot_user_id() else {
+            return Ok(());
+        };
+        if let Some(reason) = self.config.unavailable_reason() {
+            return Err(AdapterError::Unavailable(reason));
+        }
+        let url = format!("{}/v2/bot/info", self.config.api_base());
+        let req = HttpRequest::new("GET", &url).header("Authorization", self.auth_header());
+        let resp = self
+            .transport
+            .request(req)
+            .await
+            .map_err(|e| transport_error(PLATFORM, &e))?;
+        let ok = ensure_success(PLATFORM, resp)?;
+        let info: Value =
+            serde_json::from_slice::<Value>(&ok.body).map_err(|_| AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "invalid JSON from /v2/bot/info".to_owned(),
+            })?;
+        let actual = info
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if actual != expected_bot_id {
+            return Err(AdapterError::Platform {
+                platform: PLATFORM.to_owned(),
+                message: "LINE bot_user_id does not match /v2/bot/info userId".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     async fn next_inbound(&self) -> Option<InboundMessage> {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        self.intake.next().await
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.intake.settled(event_id, accepted);
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
         self.inbox.close();
         self.inbox.clear();
         self.reply_tokens.lock().expect("lock").clear();
+        self.reply_tokens_by_msg
+            .lock()
+            .expect("reply tokens by msg lock")
+            .clear();
     }
 }
 
@@ -344,6 +655,7 @@ mod tests {
         LineConfig {
             channel_access_token: Some("channel-token".to_owned()),
             channel_secret: Some("channel-secret".to_owned()),
+            bot_user_id: None,
             api_base: Some("http://line.test".to_owned()),
         }
     }

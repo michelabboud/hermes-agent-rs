@@ -136,6 +136,7 @@ mod tests {
                     channel_access_token: Some("tok".to_owned()),
                     channel_secret: None,
                     api_base: Some("http://line.test".to_owned()),
+                    bot_user_id: None,
                 },
             )),
             Box::new(mattermost::MattermostAdapter::new(
