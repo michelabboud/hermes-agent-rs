@@ -23,17 +23,19 @@
 //!   adapter tracks it for [`WhatsAppCloudAdapter::send_typing`]
 //!   callers, but no background receipt is sent automatically.
 
+use crate::common::intake::{IntakeError, WebhookIntake};
 use crate::common::{
     Inbox, bearer_header, chunk_text, json_str, malformed, now_millis_string, now_unix_secs,
     platform_error, trim_base_url,
 };
 use crate::transport::{HttpRequest, HttpTransport, transport_error};
+use hermes_gateway::messaging::{Event, Kind};
 use hermes_gateway::{
     AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId,
     verify_hmac_sha256_hex,
 };
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -502,10 +504,67 @@ pub fn parse_webhook_payload(
 /// webhook HTTP listener itself is gateway wiring: callers feed raw
 /// bodies to [`WhatsAppCloudAdapter::handle_webhook_body`], which
 /// verifies, deduplicates and queues inbound messages.
+/// Bounded capacity for live acknowledged webhook intake.
+const WEBHOOK_INTAKE_CAPACITY: usize = 64;
+
+/// Structured refusal from verified webhook submission (mapped to HTTP status).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebhookSubmitError {
+    /// Body exceeded [`WEBHOOK_MAX_BODY_BYTES`] (HTTP 413).
+    PayloadTooLarge,
+    /// `X-Hub-Signature-256` verification failed (HTTP 401).
+    Unauthorized,
+    /// Authenticated body was not valid JSON or not an object (HTTP 400).
+    BadRequest,
+    /// App secret missing, adapter quiesced, or intake unavailable/unacked (HTTP 503).
+    Unavailable(Option<IntakeError>),
+}
+
+enum WebhookParseError {
+    PayloadTooLarge(usize),
+    AppSecretMissing,
+    Unauthorized,
+    BadJson(String),
+    NotObject,
+}
+
+impl WebhookParseError {
+    fn into_adapter_error(self) -> AdapterError {
+        match self {
+            Self::PayloadTooLarge(len) => malformed(
+                PLATFORM,
+                format!("webhook body {len} bytes exceeds {WEBHOOK_MAX_BODY_BYTES} cap"),
+            ),
+            Self::AppSecretMissing => AdapterError::Unavailable(
+                "whatsapp_cloud app_secret is not set; webhook POSTs refused \
+                 (WHATSAPP_CLOUD_APP_SECRET upstream)"
+                    .to_owned(),
+            ),
+            Self::Unauthorized => {
+                platform_error(PLATFORM, "rejected webhook: invalid X-Hub-Signature-256")
+            }
+            Self::BadJson(err) => {
+                malformed(PLATFORM, format!("webhook body is not valid JSON: {err}"))
+            }
+            Self::NotObject => malformed(PLATFORM, "webhook payload is not an object"),
+        }
+    }
+
+    fn into_submit_error(self) -> WebhookSubmitError {
+        match self {
+            Self::PayloadTooLarge(_) => WebhookSubmitError::PayloadTooLarge,
+            Self::AppSecretMissing => WebhookSubmitError::Unavailable(None),
+            Self::Unauthorized => WebhookSubmitError::Unauthorized,
+            Self::BadJson(_) | Self::NotObject => WebhookSubmitError::BadRequest,
+        }
+    }
+}
+
 pub struct WhatsAppCloudAdapter {
     transport: Arc<dyn HttpTransport>,
     config: WhatsAppCloudConfig,
     inbox: Arc<Inbox>,
+    intake: WebhookIntake,
     closed: AtomicBool,
     seen_wamids: Mutex<VecDeque<String>>,
     last_inbound_wamid_by_chat: Mutex<std::collections::HashMap<String, String>>,
@@ -518,6 +577,7 @@ impl WhatsAppCloudAdapter {
             transport,
             config,
             inbox: Arc::new(Inbox::default()),
+            intake: WebhookIntake::new(WEBHOOK_INTAKE_CAPACITY),
             closed: AtomicBool::new(false),
             seen_wamids: Mutex::new(VecDeque::new()),
             last_inbound_wamid_by_chat: Mutex::new(std::collections::HashMap::new()),
@@ -561,6 +621,113 @@ impl WhatsAppCloudAdapter {
         false
     }
 
+    fn is_wamid_seen(&self, wamid: &str) -> bool {
+        if wamid.is_empty() {
+            return false;
+        }
+        let seen = self.seen_wamids.lock().expect("wamid lock");
+        seen.iter().any(|existing| existing == wamid)
+    }
+
+    fn record_wamid(&self, wamid: &str) {
+        if wamid.is_empty() {
+            return;
+        }
+        let mut seen = self.seen_wamids.lock().expect("wamid lock");
+        if seen.iter().any(|existing| existing == wamid) {
+            return;
+        }
+        seen.push_back(wamid.to_owned());
+        while seen.len() > WAMID_DEDUP_CACHE_SIZE {
+            seen.pop_front();
+        }
+    }
+
+    fn verify_and_parse_webhook_body(
+        &self,
+        raw_body: &[u8],
+        signature_header: &str,
+    ) -> Result<Vec<InboundMessage>, WebhookParseError> {
+        if raw_body.len() > WEBHOOK_MAX_BODY_BYTES {
+            return Err(WebhookParseError::PayloadTooLarge(raw_body.len()));
+        }
+        if !self.config.webhook_auth_configured() {
+            return Err(WebhookParseError::AppSecretMissing);
+        }
+        if !verify_signature(
+            nonempty(&self.config.app_secret).as_deref(),
+            raw_body,
+            signature_header,
+        ) {
+            return Err(WebhookParseError::Unauthorized);
+        }
+        let payload: Value = serde_json::from_slice(raw_body)
+            .map_err(|e| WebhookParseError::BadJson(e.to_string()))?;
+        if !payload.is_object() {
+            return Err(WebhookParseError::NotObject);
+        }
+        let phone_id = nonempty(&self.config.phone_number_id).unwrap_or_default();
+        Ok(parse_webhook_payload(
+            &payload,
+            &phone_id,
+            nonempty(&self.config.waba_id).as_deref(),
+        ))
+    }
+
+    /// Verify and submit one raw webhook POST body through acknowledged
+    /// [`WebhookIntake`] for live Plan 01 delivery.
+    ///
+    /// Deduplication and typing-receipt wamid tracking are committed only
+    /// after `intake.submit` confirms durable acceptance, so a transient
+    /// refusal (503) never suppresses Meta's retry.
+    pub async fn submit_webhook_body(
+        &self,
+        raw_body: &[u8],
+        signature_header: &str,
+    ) -> Result<usize, WebhookSubmitError> {
+        let parsed = self
+            .verify_and_parse_webhook_body(raw_body, signature_header)
+            .map_err(WebhookParseError::into_submit_error)?;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(WebhookSubmitError::Unavailable(Some(IntakeError::Closed)));
+        }
+        let mut batch_seen: HashSet<String> = HashSet::new();
+        let mut fresh: Vec<InboundMessage> = Vec::new();
+        for msg in parsed {
+            let wamid = msg.message_id.clone().unwrap_or_default();
+            if !wamid.is_empty() && (self.is_wamid_seen(&wamid) || !batch_seen.insert(wamid)) {
+                continue;
+            }
+            fresh.push(msg);
+        }
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        let events: Vec<Event> = fresh
+            .iter()
+            .cloned()
+            .map(|msg| {
+                let mut event = Event::legacy(msg);
+                event.route.kind = Kind::Dm;
+                event
+            })
+            .collect();
+        self.intake
+            .submit(events)
+            .await
+            .map_err(|err| WebhookSubmitError::Unavailable(Some(err)))?;
+        for msg in &fresh {
+            if let Some(wamid) = msg.message_id.as_deref().filter(|s| !s.is_empty()) {
+                self.record_wamid(wamid);
+                self.last_inbound_wamid_by_chat
+                    .lock()
+                    .expect("wamid-by-chat lock")
+                    .insert(msg.chat_id.clone(), wamid.to_owned());
+            }
+        }
+        Ok(fresh.len())
+    }
+
     /// Verify and ingest one raw webhook POST body (upstream
     /// `_handle_webhook` + `_dispatch_payload` + `_ingest_message`
     /// without the HTTP response plumbing). Signature is verified over
@@ -571,46 +738,9 @@ impl WhatsAppCloudAdapter {
         raw_body: &[u8],
         signature_header: &str,
     ) -> Result<Vec<InboundMessage>, AdapterError> {
-        if raw_body.len() > WEBHOOK_MAX_BODY_BYTES {
-            return Err(malformed(
-                PLATFORM,
-                format!(
-                    "webhook body {} bytes exceeds {} cap",
-                    raw_body.len(),
-                    WEBHOOK_MAX_BODY_BYTES
-                ),
-            ));
-        }
-        if !self.config.webhook_auth_configured() {
-            // Upstream refuses with 503: without the app secret the
-            // sender cannot be authenticated.
-            return Err(AdapterError::Unavailable(
-                "whatsapp_cloud app_secret is not set; webhook POSTs refused \
-                 (WHATSAPP_CLOUD_APP_SECRET upstream)"
-                    .to_owned(),
-            ));
-        }
-        if !verify_signature(
-            nonempty(&self.config.app_secret).as_deref(),
-            raw_body,
-            signature_header,
-        ) {
-            return Err(platform_error(
-                PLATFORM,
-                "rejected webhook: invalid X-Hub-Signature-256",
-            ));
-        }
-        let payload: Value = serde_json::from_slice(raw_body)
-            .map_err(|e| malformed(PLATFORM, format!("webhook body is not valid JSON: {e}")))?;
-        if !payload.is_object() {
-            return Err(malformed(PLATFORM, "webhook payload is not an object"));
-        }
-        let phone_id = nonempty(&self.config.phone_number_id).unwrap_or_default();
-        let parsed = parse_webhook_payload(
-            &payload,
-            &phone_id,
-            nonempty(&self.config.waba_id).as_deref(),
-        );
+        let parsed = self
+            .verify_and_parse_webhook_body(raw_body, signature_header)
+            .map_err(WebhookParseError::into_adapter_error)?;
         let mut queued = Vec::new();
         for msg in parsed {
             let wamid = msg.message_id.clone().unwrap_or_default();
@@ -872,8 +1002,23 @@ impl PlatformAdapter for WhatsAppCloudAdapter {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        self.intake.next().await
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.intake.settled(event_id, accepted);
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
         self.inbox.close();
         self.inbox.clear();
     }

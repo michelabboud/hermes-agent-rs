@@ -63,6 +63,7 @@ pub mod other;
 pub mod slack;
 pub mod telegram;
 pub mod whatsapp;
+pub mod whatsapp_cloud;
 
 /// What a factory may read for one profile.
 pub struct Boot<'a> {
@@ -109,6 +110,7 @@ pub const FACTORIES: &[(&str, Factory)] = &[
     ("slack", slack::build),
     ("telegram", telegram::build),
     ("whatsapp", whatsapp::build),
+    ("whatsapp_cloud", whatsapp_cloud::build),
 ];
 
 /// Whether `name` is the platform id of a converted platform. Ids are
