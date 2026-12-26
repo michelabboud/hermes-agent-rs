@@ -53,6 +53,7 @@ mod catalog;
 mod clarify;
 mod coerce;
 pub mod computer_use;
+pub mod computer_use_capture;
 mod connections;
 mod discord;
 mod execute_code;
@@ -102,6 +103,9 @@ pub use clarify::{
 pub use coerce::coerce_tool_args;
 pub use computer_use::{
     COMPUTER_USE_NAME, ComputerUseCall, CuaConfig, CuaTransport, computer_use_spec,
+};
+pub use computer_use_capture::{
+    Capture, CuaTarget, WindowInfo, capture, list, resolve_focus_target,
 };
 pub use connections::{
     ConnectionAction, ConnectionRequest, ConnectorGateway, HostedTarget, LocalMcpConnections,
