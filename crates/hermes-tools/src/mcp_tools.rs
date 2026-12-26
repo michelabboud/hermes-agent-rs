@@ -1381,67 +1381,7 @@ impl McpClient {
         }
         let env = build_child_env(&self.spec.env);
         let program = resolve_program(&self.spec.command, &env);
-        let mut command = Command::new(&program);
-        command
-            .args(&self.spec.args)
-            .env_clear()
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("mcp server '{name}' failed to spawn '{program}': {e}"))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("mcp server '{name}' stdin missing after spawn"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("mcp server '{name}' stdout missing after spawn"))?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Value, String>>(MAX_PENDING_MESSAGES);
-        let reader_name = name.clone();
-        std::thread::Builder::new()
-            .name(format!("mcp-reader-{reader_name}"))
-            .spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    match read_line_capped(&mut reader, MAX_LINE_BYTES, &reader_name) {
-                        Ok(None) => break,
-                        Ok(Some(line)) => {
-                            let trimmed = line.trim();
-                            if trimmed.is_empty() {
-                                continue;
-                            }
-                            let parsed = serde_json::from_str::<Value>(trimmed).map_err(|e| {
-                                format!("invalid JSON line from mcp server '{reader_name}': {e}")
-                            });
-                            if tx.send(parsed).is_err() {
-                                break;
-                            }
-                        }
-                        Err(detail) => {
-                            // Oversize line / read failure: deliver
-                            // the named error once, then stop — the
-                            // stream position is unrecoverable and
-                            // the caller resets the connection.
-                            let _ = tx.send(Err(detail));
-                            break;
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("mcp server '{name}' failed to start reader thread: {e}"))?;
-        let mut conn = Conn {
-            server_name: name.clone(),
-            wire: Wire::Stdio {
-                child: Some(child),
-                writer: Some(Arc::new(Mutex::new(BufWriter::new(stdin)))),
-            },
-            rx,
-            next_id: 0,
-        };
+        let mut conn = spawn_stdio_conn(name, &program, &self.spec.args, &env)?;
         let mut capabilities = serde_json::Map::new();
         if let Some(access) = self.elicitation_access()
             && access.host.is_some()
@@ -1545,109 +1485,36 @@ impl McpClient {
         let (conn, sampling_negotiated) = self.ensure_conn(state, deadline)?;
         let elicitation = self.elicitation_access();
         let sampling = self.sampling_access();
-        let mut tools = Vec::new();
-        let mut accounted_bytes: usize = 0;
-        let mut cursor: Option<String> = None;
-        for _page in 0..MAX_LIST_PAGES {
-            let params = match &cursor {
-                Some(next) => json!({"cursor": next}),
-                None => json!({}),
-            };
-            let result = match conn.exchange_inner(
-                "tools/list",
-                params,
-                deadline,
-                saw_list_changed,
-                elicitation.as_ref(),
-                SamplingCall {
-                    access: sampling.as_ref(),
-                    negotiated: sampling_negotiated,
-                },
-            ) {
-                Ok(result) => result,
-                Err(RpcFailure::Message(detail)) => return Err(detail),
-                Err(RpcFailure::Died(detail)) => {
-                    let message = format!(
-                        "mcp server '{}' died during tools/list: {detail}",
-                        self.spec.name
-                    );
-                    Self::forget_conn(state, message.clone());
-                    return Err(message);
-                }
-                Err(RpcFailure::Timeout) => {
-                    let message = format!(
-                        "mcp server '{}' tools/list timed out after {:?}",
-                        self.spec.name, self.spec.timeout
-                    );
-                    Self::forget_conn(state, message.clone());
-                    return Err(message);
-                }
-            };
-            let Some(entries) = result.get("tools").and_then(Value::as_array) else {
-                return Err(format!(
-                    "mcp server '{}' tools/list returned no tools array",
+        match list_tools_paginated(
+            conn,
+            &self.spec.name,
+            deadline,
+            saw_list_changed,
+            elicitation.as_ref(),
+            SamplingCall {
+                access: sampling.as_ref(),
+                negotiated: sampling_negotiated,
+            },
+        ) {
+            Ok(tools) => Ok(tools),
+            Err(RpcFailure::Message(detail)) => Err(detail),
+            Err(RpcFailure::Died(detail)) => {
+                let message = format!(
+                    "mcp server '{}' died during tools/list: {detail}",
                     self.spec.name
-                ));
-            };
-            for entry in entries {
-                let Some(raw_name) = entry.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                if tools.len() >= MAX_DISCOVERED_TOOLS {
-                    return Err(format!(
-                        "mcp server '{}' tools/list discovery budget exceeded and was \
-                         truncated: more than {MAX_DISCOVERED_TOOLS} tools listed; \
-                         refusing to accumulate further tools",
-                        self.spec.name
-                    ));
-                }
-                let cost = raw_name
-                    .len()
-                    .saturating_add(
-                        entry
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map_or(0, |d| d.len()),
-                    )
-                    .saturating_add(entry.get("inputSchema").map_or(4, json_accounted_bytes));
-                if accounted_bytes.saturating_add(cost) > MAX_DISCOVERY_BYTES {
-                    return Err(format!(
-                        "mcp server '{}' tools/list discovery budget exceeded and was \
-                         truncated: accounted {accounted_bytes} bytes of tool \
-                         names/descriptions/schemas so far, next tool adds {cost} bytes, \
-                         exceeding the {MAX_DISCOVERY_BYTES}-byte discovery cap; \
-                         refusing to accumulate further tools",
-                        self.spec.name
-                    ));
-                }
-                accounted_bytes = accounted_bytes.saturating_add(cost);
-                tools.push(ListedTool {
-                    raw_name: raw_name.to_string(),
-                    description: entry
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    schema: entry.get("inputSchema").cloned().unwrap_or(Value::Null),
-                    read_only_hint: entry
-                        .get("annotations")
-                        .and_then(|a| a.get("readOnlyHint"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                });
+                );
+                Self::forget_conn(state, message.clone());
+                Err(message)
             }
-            cursor = result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|next| !next.is_empty())
-                .map(str::to_string);
-            if cursor.is_none() {
-                return Ok(tools);
+            Err(RpcFailure::Timeout) => {
+                let message = format!(
+                    "mcp server '{}' tools/list timed out after {:?}",
+                    self.spec.name, self.spec.timeout
+                );
+                Self::forget_conn(state, message.clone());
+                Err(message)
             }
         }
-        Err(format!(
-            "mcp server '{}' tools/list exceeded {MAX_LIST_PAGES} pages; refusing to follow further cursors",
-            self.spec.name
-        ))
     }
 
     /// One `tools/call` with a deadline taken at call start, so
@@ -2487,6 +2354,1424 @@ impl HermesToolRegistry {
                 "mcp server(s) failed to register: {}",
                 failures.join("; ")
             )))
+        }
+    }
+}
+
+/// Spawn a stdio MCP child with a cleared/scrubbed environment and
+/// the bounded NDJSON reader thread shared by [`McpClient`] and
+/// [`CuaTransport`]. Kills and reaps the child if the reader thread
+/// cannot be started.
+fn spawn_stdio_conn(
+    server_name: &str,
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<Conn, String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("mcp server '{server_name}' failed to spawn '{program}': {e}"))?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "mcp server '{server_name}' stdin missing after spawn"
+        ));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "mcp server '{server_name}' stdout missing after spawn"
+        ));
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Value, String>>(MAX_PENDING_MESSAGES);
+    let reader_name = server_name.to_string();
+    if let Err(e) = std::thread::Builder::new()
+        .name(format!("mcp-reader-{reader_name}"))
+        .spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_line_capped(&mut reader, MAX_LINE_BYTES, &reader_name) {
+                    Ok(None) => break,
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let parsed = serde_json::from_str::<Value>(trimmed).map_err(|e| {
+                            format!("invalid JSON line from mcp server '{reader_name}': {e}")
+                        });
+                        if tx.send(parsed).is_err() {
+                            break;
+                        }
+                    }
+                    Err(detail) => {
+                        // Oversize line / read failure: deliver the named error
+                        // once, then stop — the stream position is unrecoverable
+                        // and the caller resets the connection.
+                        let _ = tx.send(Err(detail));
+                        break;
+                    }
+                }
+            }
+        })
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "mcp server '{server_name}' failed to start reader thread: {e}"
+        ));
+    }
+    Ok(Conn {
+        server_name: server_name.to_string(),
+        wire: Wire::Stdio {
+            child: Some(child),
+            writer: Some(Arc::new(Mutex::new(BufWriter::new(stdin)))),
+        },
+        rx,
+        next_id: 0,
+    })
+}
+
+/// Paginated `tools/list` enforcing [`MAX_LIST_PAGES`],
+/// [`MAX_DISCOVERED_TOOLS`], and [`MAX_DISCOVERY_BYTES`], shared by
+/// [`McpClient`] and [`CuaTransport`].
+fn list_tools_paginated(
+    conn: &mut Conn,
+    server_name: &str,
+    deadline: Instant,
+    saw_list_changed: &mut bool,
+    elicitation: Option<&server_requests::ElicitationAccess>,
+    sampling: SamplingCall<'_>,
+) -> Result<Vec<ListedTool>, RpcFailure> {
+    let mut tools = Vec::new();
+    let mut accounted_bytes: usize = 0;
+    let mut cursor: Option<String> = None;
+    for _page in 0..MAX_LIST_PAGES {
+        let params = match &cursor {
+            Some(next) => json!({"cursor": next}),
+            None => json!({}),
+        };
+        let result = conn.exchange_inner(
+            "tools/list",
+            params,
+            deadline,
+            saw_list_changed,
+            elicitation,
+            SamplingCall {
+                access: sampling.access,
+                negotiated: sampling.negotiated,
+            },
+        )?;
+        let Some(entries) = result.get("tools").and_then(Value::as_array) else {
+            return Err(RpcFailure::Message(format!(
+                "mcp server '{server_name}' tools/list returned no tools array"
+            )));
+        };
+        for entry in entries {
+            let Some(raw_name) = entry.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if tools.len() >= MAX_DISCOVERED_TOOLS {
+                return Err(RpcFailure::Message(format!(
+                    "mcp server '{server_name}' tools/list discovery budget exceeded and was \
+                     truncated: more than {MAX_DISCOVERED_TOOLS} tools listed; \
+                     refusing to accumulate further tools"
+                )));
+            }
+            let cost = raw_name
+                .len()
+                .saturating_add(
+                    entry
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map_or(0, |d| d.len()),
+                )
+                .saturating_add(entry.get("inputSchema").map_or(4, json_accounted_bytes));
+            if accounted_bytes.saturating_add(cost) > MAX_DISCOVERY_BYTES {
+                return Err(RpcFailure::Message(format!(
+                    "mcp server '{server_name}' tools/list discovery budget exceeded and was \
+                     truncated: accounted {accounted_bytes} bytes of tool \
+                     names/descriptions/schemas so far, next tool adds {cost} bytes, \
+                     exceeding the {MAX_DISCOVERY_BYTES}-byte discovery cap; \
+                     refusing to accumulate further tools"
+                )));
+            }
+            accounted_bytes = accounted_bytes.saturating_add(cost);
+            tools.push(ListedTool {
+                raw_name: raw_name.to_string(),
+                description: entry
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                schema: entry.get("inputSchema").cloned().unwrap_or(Value::Null),
+                read_only_hint: entry
+                    .get("annotations")
+                    .and_then(|a| a.get("readOnlyHint"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        cursor = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .filter(|next| !next.is_empty())
+            .map(str::to_string);
+        if cursor.is_none() {
+            return Ok(tools);
+        }
+    }
+    Err(RpcFailure::Message(format!(
+        "mcp server '{server_name}' tools/list exceeded {MAX_LIST_PAGES} pages; refusing to follow further cursors"
+    )))
+}
+
+// ── Private cua-driver transport (plan 10 D02) ───────────────────────────
+
+const CUA_DRIVER_CMD_ENV: &str = "HERMES_CUA_DRIVER_CMD";
+const CUA_DRIVER_DEFAULT_CMD: &str = "cua-driver";
+const CUA_TELEMETRY_ENV_VAR: &str = "CUA_DRIVER_RS_TELEMETRY_ENABLED";
+const CUA_NATIVE_WAYLAND_ENV_VAR: &str = "CUA_DRIVER_RS_ENABLE_WAYLAND";
+const CUA_PERMISSION_MODE_ENV_VAR: &str = "CUA_DRIVER_PERMISSION_MODE";
+const CUA_DRIVER_CONTRACT_MIN: (u64, u64, u64) = (0, 20, 0);
+const CUA_MANIFEST_TIMEOUT: Duration = Duration::from_secs(6);
+const CUA_HELP_TIMEOUT: Duration = Duration::from_secs(3);
+const CUA_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const CUA_END_SESSION_TIMEOUT: Duration = Duration::from_secs(3);
+const CUA_DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
+const CUA_DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CUA_DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const CUA_MAX_PROBE_BYTES: usize = 1024 * 1024;
+const CUA_DAEMON_STDERR_LINES: usize = 20;
+
+/// Approved native display environment variables inherited by `cua-driver`
+/// on top of the scrubbed MCP baseline.
+const CUA_DISPLAY_ENV_KEYS: [&str; 6] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+/// Idempotent read tools safe to replay once after a broken transport
+/// (exact Python `_TRANSPORT_REPLAY_SAFE_TOOLS`).
+const CUA_TRANSPORT_REPLAY_SAFE_TOOLS: [&str; 6] = [
+    "get_cursor_position",
+    "get_displays",
+    "get_screen_size",
+    "get_window_state",
+    "list_apps",
+    "list_windows",
+];
+
+/// Required `cua-driver` 0.20 contract subcommands and sorted flags
+/// (exact Python `_CUA_DRIVER_RUNTIME_CONTRACT_ARGS`).
+const CUA_REQUIRED_CONTRACT_ARGS: &[(&str, &[&str])] = &[
+    ("mcp", &["--grant", "--socket"]),
+    (
+        "serve",
+        &[
+            "--approve-capability-manifest",
+            "--capability-manifest",
+            "--embedded",
+            "--permission-mode",
+            "--socket",
+        ],
+    ),
+    ("stop", &["--socket"]),
+];
+
+fn cua_install_hint() -> &'static str {
+    "cua-driver is not installed. Install the pinned driver with:\n  hermes computer-use install\nOr run `hermes tools` and enable the Computer Use toolset to install it automatically."
+}
+
+fn has_path_separator(value: &str) -> bool {
+    value.contains('/') || value.contains('\\')
+}
+
+fn cua_on_path_executable(
+    program: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let path_var = path_var?;
+    std::env::split_paths(path_var).find_map(|dir| {
+        let candidate = dir.join(program);
+        is_executable_file(&candidate).then_some(candidate)
+    })
+}
+
+/// Resolve the `cua-driver` binary with `dashboard_api_ext`'s override
+/// semantics: an explicit override (or `HERMES_CUA_DRIVER_CMD`) is used
+/// exclusively and never falls back to `PATH` when missing.
+fn resolve_cua_driver_cmd(
+    override_cmd: Option<&std::ffi::OsStr>,
+) -> Result<std::path::PathBuf, String> {
+    let env_override = if override_cmd.is_none() {
+        std::env::var_os(CUA_DRIVER_CMD_ENV)
+    } else {
+        None
+    };
+    let raw_override = override_cmd
+        .or(env_override.as_deref())
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+    let path_var = std::env::var_os("PATH");
+    if let Some(configured) = raw_override {
+        let home = std::env::var_os("HOME").map(|v| v.to_string_lossy().into_owned());
+        let expanded = expand_home(&configured, home.as_deref());
+        let expanded_path = std::path::PathBuf::from(&expanded);
+        if has_path_separator(&expanded) || expanded_path.components().count() > 1 {
+            if is_executable_file(&expanded_path) {
+                return Ok(expanded_path);
+            }
+        } else if let Some(found) = cua_on_path_executable(&configured, path_var.as_deref()) {
+            return Ok(found);
+        }
+        return Err(format!(
+            "computer_use backend unavailable: driver binary '{}' was not found. Update the binary selected by {CUA_DRIVER_CMD_ENV} or remove that override.",
+            mcp_notice_text(&configured)
+        ));
+    }
+    cua_on_path_executable(CUA_DRIVER_DEFAULT_CMD, path_var.as_deref())
+        .ok_or_else(|| format!("computer_use backend unavailable: {}", cua_install_hint()))
+}
+
+/// Build the scrubbed `cua-driver` child environment from an arbitrary
+/// parent environment iterator (keeps tests free of `unsafe` env mutation).
+fn build_cua_child_env_from<I>(
+    config: &crate::computer_use::CuaConfig,
+    parent: I,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_key, raw_value) in parent {
+        let key = raw_key.to_string_lossy();
+        let keep = SAFE_ENV_KEYS.contains(&key.as_ref())
+            || key.starts_with("XDG_")
+            || CUA_DISPLAY_ENV_KEYS.contains(&key.as_ref());
+        if keep {
+            env.insert(key.into_owned(), raw_value.to_string_lossy().into_owned());
+        }
+    }
+    if !config.cua_telemetry {
+        env.insert(CUA_TELEMETRY_ENV_VAR.to_string(), "0".to_string());
+    }
+    if cfg!(target_os = "linux")
+        && config.native_wayland
+        && env
+            .get("WAYLAND_DISPLAY")
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        env.insert(CUA_NATIVE_WAYLAND_ENV_VAR.to_string(), "1".to_string());
+    }
+    env
+}
+
+fn build_cua_child_env(config: &crate::computer_use::CuaConfig) -> BTreeMap<String, String> {
+    build_cua_child_env_from(config, std::env::vars_os())
+}
+
+fn is_wsl_host() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/version")
+            .map(|text| {
+                let lower = text.to_ascii_lowercase();
+                lower.contains("microsoft") || lower.contains("wsl")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Overlay policy mirroring Python `_cua_no_overlay`.
+fn cua_no_overlay(config: &crate::computer_use::CuaConfig, env: &BTreeMap<String, String>) -> bool {
+    if let Some(explicit) = config.no_overlay {
+        return explicit;
+    }
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    if is_wsl_host() || env.get("DISPLAY").is_none_or(String::is_empty) {
+        return true;
+    }
+    let is_wayland_session = env.get("XDG_SESSION_TYPE").map(String::as_str) == Some("wayland");
+    let has_wayland_display = env.get("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    !is_wayland_session && !has_wayland_display
+}
+
+struct CuaProbeOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn read_stream_capped<R: std::io::Read>(mut stream: R, cap: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn run_cua_probe(
+    program: &std::path::Path,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<CuaProbeOutput, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .spawn()
+        .map_err(|e| format!("failed to spawn '{}': {e}", program.display()))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = stdout_pipe
+        .map(|pipe| std::thread::spawn(move || read_stream_capped(pipe, CUA_MAX_PROBE_BYTES)));
+    let err_reader = stderr_pipe
+        .map(|pipe| std::thread::spawn(move || read_stream_capped(pipe, CUA_MAX_PROBE_BYTES)));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "probe timed out after {timeout:?} for '{}'",
+                        program.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("waiting on '{}' failed: {e}", program.display()));
+            }
+        }
+    };
+    let stdout = out_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(CuaProbeOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn driver_supports_no_overlay(
+    driver_path: &std::path::Path,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    run_cua_probe(driver_path, &["--help"], env, CUA_HELP_TIMEOUT)
+        .is_ok_and(|out| out.stdout.contains("--no-overlay") || out.stderr.contains("--no-overlay"))
+}
+
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b))
+            && meta_a.dev() == meta_b.dev()
+            && meta_a.ino() == meta_b.ino()
+        {
+            return true;
+        }
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn cua_semver_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
+            .expect("static semver regex compiles")
+    })
+}
+
+/// Enforce Python's 0.20 runtime contract (`_manifest_contract_reason`),
+/// validate `mcp_invocation.args` as a string vector, and pin executable
+/// resolution to `driver_path` with a same-file check for any absolute alias.
+fn validate_cua_manifest(
+    manifest: &Value,
+    driver_path: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let Some(obj) = manifest.as_object() else {
+        return Err(
+            "computer_use backend unavailable: driver manifest is missing or invalid".to_string(),
+        );
+    };
+    let version_text = obj
+        .get("binary_version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let Some(caps) = cua_semver_regex().captures(version_text) else {
+        return Err(
+            "computer_use backend unavailable: driver manifest does not report a semantic version"
+                .to_string(),
+        );
+    };
+    let parsed_version = (
+        caps.get(1).and_then(|m| m.as_str().parse::<u64>().ok()),
+        caps.get(2).and_then(|m| m.as_str().parse::<u64>().ok()),
+        caps.get(3).and_then(|m| m.as_str().parse::<u64>().ok()),
+    );
+    let (Some(major), Some(minor), Some(patch)) = parsed_version else {
+        return Err(
+            "computer_use backend unavailable: driver manifest does not report a semantic version"
+                .to_string(),
+        );
+    };
+    if (major, minor, patch) < CUA_DRIVER_CONTRACT_MIN {
+        return Err(
+            "computer_use backend unavailable: Hermes computer use requires cua-driver 0.20.0 or newer"
+                .to_string(),
+        );
+    }
+    let invocation = obj.get("mcp_invocation").and_then(Value::as_object);
+    let Some(args) = invocation
+        .and_then(|inv| inv.get("args"))
+        .and_then(Value::as_array)
+        .filter(|items| items.iter().all(Value::is_string))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+    else {
+        return Err(
+            "computer_use backend unavailable: driver manifest does not provide an MCP launch command"
+                .to_string(),
+        );
+    };
+    let mut advertised: HashMap<&str, HashSet<&str>> = HashMap::new();
+    if let Some(subcommands) = obj.get("subcommands").and_then(Value::as_array) {
+        for command in subcommands {
+            if let Some(cmd_obj) = command.as_object()
+                && let Some(cmd_name) = cmd_obj.get("name").and_then(Value::as_str)
+            {
+                let entry = advertised.entry(cmd_name).or_default();
+                if let Some(cmd_args) = cmd_obj.get("args").and_then(Value::as_array) {
+                    for arg in cmd_args {
+                        if let Some(arg_name) = arg
+                            .as_object()
+                            .and_then(|a| a.get("name"))
+                            .and_then(Value::as_str)
+                        {
+                            entry.insert(arg_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut missing = Vec::new();
+    for (command, required) in CUA_REQUIRED_CONTRACT_ARGS {
+        let present = advertised.get(command);
+        for flag in *required {
+            if !present.is_some_and(|set| set.contains(flag)) {
+                missing.push(format!("{command} {flag}"));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "computer_use backend unavailable: driver manifest is missing: {}",
+            missing.join(", ")
+        ));
+    }
+    match invocation.and_then(|inv| inv.get("command")) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw_cmd)) => {
+            let trimmed = raw_cmd.trim();
+            if !trimmed.is_empty() && has_path_separator(trimmed) {
+                let candidate = std::path::Path::new(trimmed);
+                if !candidate.is_absolute() || !same_file(driver_path, candidate) {
+                    return Err(format!(
+                        "computer_use backend unavailable: driver manifest command '{}' does not match selected driver '{}'",
+                        mcp_notice_text(trimmed),
+                        driver_path.display()
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(
+                "computer_use backend unavailable: driver manifest mcp_invocation.command must be a string"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(args)
+}
+
+fn fresh_uuid_v4() -> String {
+    use std::io::Read as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let pid = u64::from(std::process::id());
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let lo = (nanos as u64) ^ pid.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let hi = ((nanos >> 64) as u64) ^ seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bytes[..8].copy_from_slice(&lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&hi.to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn validate_bounded_manifest_path(
+    manifest: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let raw = manifest
+        .map(|p| p.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "computer_use backend unavailable: bounded permission mode requires computer_use.capability_manifest"
+                .to_string()
+        })?;
+    let home = std::env::var_os("HOME").map(|v| v.to_string_lossy().into_owned());
+    let expanded = std::path::PathBuf::from(expand_home(&raw, home.as_deref()));
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                format!("computer_use backend unavailable: cannot resolve manifest path: {e}")
+            })?
+            .join(expanded)
+    };
+    if !absolute.is_file() {
+        return Err(format!(
+            "computer_use backend unavailable: capability manifest not found: {}",
+            absolute.display()
+        ));
+    }
+    Ok(absolute)
+}
+
+fn schema_map_has_property(schemas: &BTreeMap<String, Value>, tool: &str, property: &str) -> bool {
+    schemas
+        .get(tool)
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)
+        .is_some_and(|props| props.contains_key(property))
+}
+
+fn cua_outcome_unknown(tool: &str, code: &str, detail: &str) -> Value {
+    let message = if code == "timeout_outcome_unknown" {
+        format!(
+            "cua-driver MCP call {tool} timed out; the action outcome is unknown and may still have \
+             taken effect on the remote screen. The session has been marked suspect and will be \
+             recreated before the next computer-use call. Take fresh state before deciding \
+             whether to act again."
+        )
+    } else {
+        format!(
+            "cua-driver transport failed during {tool}; the action outcome is unknown, so Hermes \
+             did not replay it. Take fresh state before deciding whether to act again."
+        )
+    };
+    json!({
+        "content": [{"type": "text", "text": message}],
+        "structuredContent": {
+            "ok": false,
+            "code": code,
+            "message": message,
+            "operation": tool,
+            "next_step": "fresh_state",
+            "detail": short_error(detail),
+        },
+        "isError": true,
+    })
+}
+
+/// Validate and enforce the existing MCP result size limits on a raw
+/// `tools/call` result while keeping `content`, `structuredContent`, and
+/// `isError` intact.
+fn validate_and_cap_raw_result(mut result: Value) -> Result<Value, String> {
+    let Some(map) = result.as_object_mut() else {
+        return Err("computer_use tool returned a non-object MCP result".to_string());
+    };
+    if let Some(candidate) = map.get("structuredContent").filter(|v| !v.is_null()) {
+        let serialized_len = candidate.to_string().len();
+        if serialized_len > MAX_STRUCTURED_CONTENT_BYTES {
+            return Err(format!(
+                "mcp structuredContent exceeds the {MAX_STRUCTURED_CONTENT_BYTES}-byte \
+                 cap ({serialized_len} bytes); refusing oversized structured content"
+            ));
+        }
+    }
+    if let Some(Value::Array(blocks)) = map.get_mut("content") {
+        let mut remaining_chars = HARD_RESULT_CAP_CHARS;
+        for block in blocks {
+            if let Some(block_obj) = block.as_object_mut()
+                && block_obj.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(Value::String(text)) = block_obj.get_mut("text")
+            {
+                let len = text.chars().count();
+                if len > remaining_chars {
+                    if remaining_chars == 0 {
+                        text.clear();
+                    } else {
+                        *text = truncate_head_tail(text, remaining_chars, "MCP RESULT");
+                    }
+                    remaining_chars = 0;
+                } else {
+                    remaining_chars -= len;
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+struct CuaLaunch {
+    config: crate::computer_use::CuaConfig,
+    driver_path: std::path::PathBuf,
+    mcp_args: Vec<String>,
+    child_env: BTreeMap<String, String>,
+    want_no_overlay: bool,
+    overlay_flag: bool,
+    manifest_path: Option<std::path::PathBuf>,
+}
+
+struct EmbeddedCuaDaemon {
+    driver_path: std::path::PathBuf,
+    socket_path: std::path::PathBuf,
+    env: BTreeMap<String, String>,
+    child: Option<Child>,
+}
+
+impl EmbeddedCuaDaemon {
+    fn start(launch: &CuaLaunch, manifest_path: &std::path::Path) -> Result<Self, String> {
+        let token: String = fresh_uuid_v4()
+            .chars()
+            .filter(|c| *c != '-')
+            .take(12)
+            .collect();
+        #[cfg(windows)]
+        let socket_path = std::path::PathBuf::from(format!(r"\\.\pipe\hermes-cua-{token}"));
+        #[cfg(not(windows))]
+        let socket_path = std::env::temp_dir().join(format!("hc-{token}.sock"));
+        #[cfg(not(windows))]
+        if socket_path.exists() {
+            return Err(
+                "computer_use backend unavailable: private daemon socket path already exists"
+                    .to_string(),
+            );
+        }
+        let socket_str = socket_path.to_string_lossy().into_owned();
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        let mut serve_args = vec![
+            "serve".to_string(),
+            "--embedded".to_string(),
+            "--socket".to_string(),
+            socket_str.clone(),
+            "--no-permissions-gate".to_string(),
+            "--permission-mode".to_string(),
+            "bounded".to_string(),
+            "--capability-manifest".to_string(),
+            manifest_str,
+            "--approve-capability-manifest".to_string(),
+        ];
+        if launch.overlay_flag {
+            serve_args.push("--no-overlay".to_string());
+        }
+        let mut env = launch.child_env.clone();
+        env.insert(
+            CUA_PERMISSION_MODE_ENV_VAR.to_string(),
+            "bounded".to_string(),
+        );
+        let mut child = Command::new(&launch.driver_path)
+            .args(&serve_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "computer_use backend unavailable: failed to spawn private bounded daemon: {e}"
+                )
+            })?;
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(
+            CUA_DAEMON_STDERR_LINES,
+        )));
+        if let Some(stderr_pipe) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr_pipe);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty()
+                        && let Ok(mut buf) = tail.lock()
+                    {
+                        if buf.len() >= CUA_DAEMON_STDERR_LINES {
+                            buf.pop_front();
+                        }
+                        buf.push_back(short_error(trimmed));
+                    }
+                }
+            });
+        }
+        let mut daemon = Self {
+            driver_path: launch.driver_path.clone(),
+            socket_path,
+            env,
+            child: Some(child),
+        };
+        let deadline = Instant::now() + CUA_DAEMON_START_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(child_ref) = daemon.child.as_mut()
+                && let Ok(Some(_)) = child_ref.try_wait()
+            {
+                let summary = daemon_stderr_summary(&stderr_tail);
+                daemon.child = None;
+                daemon.cleanup_socket();
+                return Err(format!(
+                    "computer_use backend unavailable: embedded cua-driver exited during startup: {summary}"
+                ));
+            }
+            let ready = run_cua_probe(
+                &daemon.driver_path,
+                &["status", "--socket", &socket_str],
+                &daemon.env,
+                CUA_DAEMON_PROBE_TIMEOUT,
+            )
+            .is_ok_and(|out| out.status.success());
+            if ready {
+                return Ok(daemon);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let summary = daemon_stderr_summary(&stderr_tail);
+        daemon.stop();
+        Err(format!(
+            "computer_use backend unavailable: embedded cua-driver startup timed out: {summary}"
+        ))
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    fn proxy_args(&self, mcp_args: &[String]) -> Vec<String> {
+        let mut args = mcp_args.to_vec();
+        args.push("--embedded".to_string());
+        args.push("--socket".to_string());
+        args.push(self.socket_path.to_string_lossy().into_owned());
+        args
+    }
+
+    fn cleanup_socket(&self) {
+        #[cfg(not(windows))]
+        if self.socket_path.exists() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let socket_str = self.socket_path.to_string_lossy().into_owned();
+            let _ = run_cua_probe(
+                &self.driver_path,
+                &["stop", "--socket", &socket_str],
+                &self.env,
+                CUA_DAEMON_STOP_TIMEOUT,
+            );
+            let wait_deadline = Instant::now() + Duration::from_secs(5);
+            let mut exited = false;
+            while Instant::now() < wait_deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => {
+                        exited = true;
+                        break;
+                    }
+                }
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.cleanup_socket();
+        }
+    }
+}
+
+fn daemon_stderr_summary(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
+    let lines: Vec<String> = tail
+        .lock()
+        .map(|buf| buf.iter().cloned().collect())
+        .unwrap_or_default();
+    if lines.is_empty() {
+        "no diagnostic output".to_string()
+    } else {
+        lines.join("; ")
+    }
+}
+
+struct CuaState {
+    closed: bool,
+    conn: Option<Conn>,
+    session_id: Option<String>,
+    daemon: Option<EmbeddedCuaDaemon>,
+}
+
+struct CuaInner {
+    launch: CuaLaunch,
+    state: Mutex<CuaState>,
+    schemas: RwLock<BTreeMap<String, Value>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for CuaInner {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(conn) = state.conn.take() {
+                shutdown_conn(conn);
+            }
+            if let Some(mut daemon) = state.daemon.take() {
+                daemon.stop();
+            }
+        }
+    }
+}
+
+impl CuaInner {
+    fn schema_has_property(&self, tool: &str, property: &str) -> bool {
+        self.schemas
+            .read()
+            .ok()
+            .and_then(|map| {
+                map.get(tool)
+                    .and_then(|schema| schema.get("properties"))
+                    .and_then(Value::as_object)
+                    .map(|props| props.contains_key(property))
+            })
+            .unwrap_or(false)
+    }
+
+    fn reset_on_loss_locked(&self, state: &mut CuaState) {
+        if let Some(conn) = state.conn.take() {
+            shutdown_conn(conn);
+        }
+        state.session_id = None;
+        if let Ok(mut slot) = self.schemas.write() {
+            slot.clear();
+        }
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn best_effort_tool(
+        conn: &mut Conn,
+        tool: &str,
+        args: Value,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let mut saw_list_changed = false;
+        match conn.exchange(
+            "tools/call",
+            json!({"name": tool, "arguments": args}),
+            deadline,
+            &mut saw_list_changed,
+        ) {
+            Ok(_) | Err(RpcFailure::Message(_)) => Ok(()),
+            Err(RpcFailure::Died(detail)) => {
+                Err(format!("cua-driver died during '{tool}': {detail}"))
+            }
+            Err(RpcFailure::Timeout) => Err(format!(
+                "cua-driver '{tool}' timed out after {CUA_CALL_TIMEOUT:?}"
+            )),
+        }
+    }
+
+    fn connect_locked(&self, state: &mut CuaState, deadline: Instant) -> Result<(), String> {
+        let mut started_new_daemon = false;
+        if self.launch.config.permission_mode == "bounded" {
+            let alive = state
+                .daemon
+                .as_mut()
+                .is_some_and(EmbeddedCuaDaemon::is_alive);
+            if !alive {
+                if let Some(mut old) = state.daemon.take() {
+                    old.stop();
+                }
+                let manifest_path = self.launch.manifest_path.as_deref().ok_or_else(|| {
+                    "computer_use backend unavailable: bounded permission mode requires computer_use.capability_manifest"
+                        .to_string()
+                })?;
+                let daemon = EmbeddedCuaDaemon::start(&self.launch, manifest_path)?;
+                state.daemon = Some(daemon);
+                started_new_daemon = true;
+            }
+        }
+        let (spawn_args, spawn_env) = match state.daemon.as_ref() {
+            Some(daemon) => (daemon.proxy_args(&self.launch.mcp_args), daemon.env.clone()),
+            None => (self.launch.mcp_args.clone(), self.launch.child_env.clone()),
+        };
+        let program = self.launch.driver_path.to_string_lossy().into_owned();
+        let mut conn = match spawn_stdio_conn("cua-driver", &program, &spawn_args, &spawn_env) {
+            Ok(conn) => conn,
+            Err(detail) => {
+                if started_new_daemon && let Some(mut daemon) = state.daemon.take() {
+                    daemon.stop();
+                }
+                return Err(format!("computer_use backend unavailable: {detail}"));
+            }
+        };
+        let setup_result: Result<(BTreeMap<String, Value>, String), String> = (|| {
+            initialize_handshake(&mut conn, "cua-driver", CUA_CALL_TIMEOUT, deadline)?;
+            let mut saw_list_changed = false;
+            let listed = list_tools_paginated(
+                &mut conn,
+                "cua-driver",
+                deadline,
+                &mut saw_list_changed,
+                None,
+                SamplingCall {
+                    access: None,
+                    negotiated: false,
+                },
+            )
+            .map_err(|failure| match failure {
+                RpcFailure::Message(msg) | RpcFailure::Died(msg) => msg,
+                RpcFailure::Timeout => {
+                    format!("cua-driver tools/list timed out after {CUA_CALL_TIMEOUT:?}")
+                }
+            })?;
+            let mut schemas = BTreeMap::new();
+            for tool in listed {
+                let schema = if tool.schema.is_object() {
+                    tool.schema
+                } else {
+                    json!({})
+                };
+                schemas.insert(tool.raw_name, schema);
+            }
+            let session_id = fresh_uuid_v4();
+            Self::best_effort_tool(
+                &mut conn,
+                "start_session",
+                json!({"session": &session_id}),
+                deadline,
+            )?;
+            if let Some(max_dim) = self.launch.config.max_image_dimension
+                && max_dim > 0
+                && schemas.contains_key("set_config")
+            {
+                let mut cfg_args = serde_json::Map::new();
+                cfg_args.insert("max_image_dimension".to_string(), json!(max_dim));
+                if schema_map_has_property(&schemas, "set_config", "session") {
+                    cfg_args.insert("session".to_string(), json!(&session_id));
+                }
+                Self::best_effort_tool(&mut conn, "set_config", Value::Object(cfg_args), deadline)?;
+            }
+            if self.launch.want_no_overlay && schemas.contains_key("set_agent_cursor_enabled") {
+                let mut cur_args = serde_json::Map::new();
+                cur_args.insert("enabled".to_string(), json!(false));
+                cur_args.insert("cursor_id".to_string(), json!(&session_id));
+                if schema_map_has_property(&schemas, "set_agent_cursor_enabled", "session") {
+                    cur_args.insert("session".to_string(), json!(&session_id));
+                }
+                Self::best_effort_tool(
+                    &mut conn,
+                    "set_agent_cursor_enabled",
+                    Value::Object(cur_args),
+                    deadline,
+                )?;
+            }
+            Ok((schemas, session_id))
+        })();
+        match setup_result {
+            Ok((schemas, session_id)) => {
+                if let Ok(mut slot) = self.schemas.write() {
+                    *slot = schemas;
+                }
+                state.conn = Some(conn);
+                state.session_id = Some(session_id);
+                self.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(())
+            }
+            Err(detail) => {
+                shutdown_conn(conn);
+                if started_new_daemon && let Some(mut daemon) = state.daemon.take() {
+                    daemon.stop();
+                }
+                Err(format!("computer_use backend unavailable: {detail}"))
+            }
+        }
+    }
+
+    fn call_blocking(&self, tool: &str, args: Value) -> Result<Value, String> {
+        let deadline = Instant::now() + CUA_CALL_TIMEOUT;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "computer_use transport lock poisoned".to_string())?;
+        if state.closed {
+            return Err("computer_use transport is closed".to_string());
+        }
+        if state.conn.is_none() {
+            self.connect_locked(&mut state, deadline)?;
+        }
+        let mut call_args = args;
+        let mut injected_session = false;
+        if tool != "start_session"
+            && tool != "end_session"
+            && let Some(map) = call_args.as_object_mut()
+            && !map.contains_key("session")
+            && self.schema_has_property(tool, "session")
+            && let Some(sid) = state.session_id.as_deref()
+        {
+            map.insert("session".to_string(), Value::String(sid.to_string()));
+            injected_session = true;
+        }
+        let replay_safe = CUA_TRANSPORT_REPLAY_SAFE_TOOLS.contains(&tool);
+        let first_outcome = {
+            let Some(conn) = state.conn.as_mut() else {
+                return Err("computer_use transport connection missing".to_string());
+            };
+            let mut saw_list_changed = false;
+            conn.exchange(
+                "tools/call",
+                json!({"name": tool, "arguments": &call_args}),
+                deadline,
+                &mut saw_list_changed,
+            )
+        };
+        match first_outcome {
+            Ok(result) => validate_and_cap_raw_result(result),
+            Err(RpcFailure::Message(detail)) => Err(detail),
+            Err(RpcFailure::Timeout) => {
+                self.reset_on_loss_locked(&mut state);
+                Ok(cua_outcome_unknown(
+                    tool,
+                    "timeout_outcome_unknown",
+                    &format!("call timed out after {CUA_CALL_TIMEOUT:?}"),
+                ))
+            }
+            Err(RpcFailure::Died(detail)) => {
+                self.reset_on_loss_locked(&mut state);
+                if !replay_safe {
+                    return Ok(cua_outcome_unknown(
+                        tool,
+                        "transport_outcome_unknown",
+                        &detail,
+                    ));
+                }
+                self.connect_locked(&mut state, deadline)?;
+                if injected_session && let Some(map) = call_args.as_object_mut() {
+                    if self.schema_has_property(tool, "session")
+                        && let Some(sid) = state.session_id.as_deref()
+                    {
+                        map.insert("session".to_string(), Value::String(sid.to_string()));
+                    } else {
+                        map.remove("session");
+                    }
+                }
+                let retry_outcome = {
+                    let Some(conn) = state.conn.as_mut() else {
+                        return Err("computer_use transport connection missing".to_string());
+                    };
+                    let mut saw_list_changed = false;
+                    conn.exchange(
+                        "tools/call",
+                        json!({"name": tool, "arguments": &call_args}),
+                        deadline,
+                        &mut saw_list_changed,
+                    )
+                };
+                match retry_outcome {
+                    Ok(result) => validate_and_cap_raw_result(result),
+                    Err(RpcFailure::Message(msg)) => Err(msg),
+                    Err(RpcFailure::Timeout) => {
+                        self.reset_on_loss_locked(&mut state);
+                        Ok(cua_outcome_unknown(
+                            tool,
+                            "timeout_outcome_unknown",
+                            &format!("replay timed out after {CUA_CALL_TIMEOUT:?}"),
+                        ))
+                    }
+                    Err(RpcFailure::Died(retry_detail)) => {
+                        self.reset_on_loss_locked(&mut state);
+                        Ok(cua_outcome_unknown(
+                            tool,
+                            "transport_outcome_unknown",
+                            &retry_detail,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_blocking(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        if let Some(mut conn) = state.conn.take() {
+            if let Some(session_id) = state.session_id.take() {
+                let mut saw_list_changed = false;
+                let _ = conn.exchange(
+                    "tools/call",
+                    json!({"name": "end_session", "arguments": {"session": session_id}}),
+                    Instant::now() + CUA_END_SESSION_TIMEOUT,
+                    &mut saw_list_changed,
+                );
+            }
+            shutdown_conn(conn);
+        } else {
+            state.session_id = None;
+        }
+        if let Some(mut daemon) = state.daemon.take() {
+            daemon.stop();
+        }
+        if let Ok(mut slot) = self.schemas.write() {
+            slot.clear();
+        }
+    }
+}
+
+/// Private stdio MCP transport for one `computer_use` session (plan 10 D02).
+pub struct CuaTransport {
+    inner: Arc<CuaInner>,
+}
+
+impl CuaTransport {
+    /// Open a private `cua-driver` session using `HERMES_CUA_DRIVER_CMD` ahead
+    /// of `PATH`.
+    pub async fn open(config: &crate::computer_use::CuaConfig) -> Result<Self, String> {
+        Self::open_inner(config.clone(), None).await
+    }
+
+    /// Open a private `cua-driver` session using an explicit executable
+    /// override without reading or mutating `HERMES_CUA_DRIVER_CMD`.
+    pub async fn open_with_cmd(
+        config: &crate::computer_use::CuaConfig,
+        driver_cmd: &std::ffi::OsStr,
+    ) -> Result<Self, String> {
+        Self::open_inner(config.clone(), Some(driver_cmd.to_os_string())).await
+    }
+
+    async fn open_inner(
+        config: crate::computer_use::CuaConfig,
+        driver_override: Option<std::ffi::OsString>,
+    ) -> Result<Self, String> {
+        let joined = tokio::task::spawn_blocking(move || {
+            let backend = config.backend.trim();
+            if backend != "cua" {
+                return Err(format!(
+                    "computer_use backend unavailable: unsupported backend '{}'",
+                    mcp_notice_text(backend)
+                ));
+            }
+            let manifest_path = match config.permission_mode.as_str() {
+                "standard" => None,
+                "bounded" => Some(validate_bounded_manifest_path(
+                    config.capability_manifest.as_deref(),
+                )?),
+                other => {
+                    return Err(format!(
+                        "computer_use backend unavailable: unsupported permission mode '{}' (only 'standard' and 'bounded' are allowed)",
+                        mcp_notice_text(other)
+                    ));
+                }
+            };
+            let driver_path = resolve_cua_driver_cmd(driver_override.as_deref())?;
+            let child_env = build_cua_child_env(&config);
+            let manifest_probe = run_cua_probe(
+                &driver_path,
+                &["manifest"],
+                &child_env,
+                CUA_MANIFEST_TIMEOUT,
+            )
+            .map_err(|e| format!("computer_use backend unavailable: manifest check failed: {e}"))?;
+            if !manifest_probe.status.success() {
+                let raw = if manifest_probe.stderr.trim().is_empty() {
+                    manifest_probe.stdout.as_str()
+                } else {
+                    manifest_probe.stderr.as_str()
+                };
+                let last_line = raw
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("manifest command failed");
+                let clipped: String = short_error(last_line).chars().take(200).collect();
+                return Err(format!("computer_use backend unavailable: {clipped}"));
+            }
+            let manifest: Value = serde_json::from_str::<Value>(manifest_probe.stdout.trim())
+                .map_err(|_| {
+                    "computer_use backend unavailable: driver manifest is missing or invalid"
+                        .to_string()
+                })?;
+            let mut mcp_args = validate_cua_manifest(&manifest, &driver_path)?;
+            let want_no_overlay = cua_no_overlay(&config, &child_env);
+            let overlay_flag =
+                want_no_overlay && driver_supports_no_overlay(&driver_path, &child_env);
+            if overlay_flag && !mcp_args.iter().any(|arg| arg == "--no-overlay") {
+                mcp_args.push("--no-overlay".to_string());
+            }
+            let inner = Arc::new(CuaInner {
+                launch: CuaLaunch {
+                    config,
+                    driver_path,
+                    mcp_args,
+                    child_env,
+                    want_no_overlay,
+                    overlay_flag,
+                    manifest_path,
+                },
+                state: Mutex::new(CuaState {
+                    closed: false,
+                    conn: None,
+                    session_id: None,
+                    daemon: None,
+                }),
+                schemas: RwLock::new(BTreeMap::new()),
+                generation: std::sync::atomic::AtomicU64::new(0),
+            });
+            let deadline = Instant::now() + CUA_CALL_TIMEOUT;
+            let mut state = inner
+                .state
+                .lock()
+                .map_err(|_| "computer_use transport lock poisoned".to_string())?;
+            inner.connect_locked(&mut state, deadline)?;
+            drop(state);
+            Ok(Self { inner })
+        })
+        .await;
+        match joined {
+            Ok(result) => result,
+            Err(join_err) => Err(format!(
+                "computer_use backend unavailable: transport startup worker failed: {join_err}"
+            )),
+        }
+    }
+
+    /// Invoke one driver MCP tool on the serialized session lane with a 30s
+    /// deadline, returning the raw MCP result JSON (`content`,
+    /// `structuredContent`, `isError`). Never replays mutations after
+    /// transport loss.
+    pub async fn call(&self, tool: &str, args: Value) -> Result<Value, String> {
+        let inner = Arc::clone(&self.inner);
+        let tool = tool.to_string();
+        match tokio::task::spawn_blocking(move || inner.call_blocking(&tool, args)).await {
+            Ok(result) => result,
+            Err(join_err) => Err(format!("computer_use transport worker failed: {join_err}")),
+        }
+    }
+
+    /// Return the discovered `inputSchema` JSON for `tool`, if advertised.
+    pub fn schema(&self, tool: &str) -> Option<Value> {
+        self.inner.schemas.read().ok()?.get(tool).cloned()
+    }
+
+    /// Current connection generation (starts at `1` after `open`, advances on
+    /// transport loss and on each fresh handshake).
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Send best-effort `end_session`, terminate only the child process(es)
+    /// owned by this transport, and mark it closed. Idempotent.
+    pub async fn close(&self) -> Result<(), String> {
+        let inner = Arc::clone(&self.inner);
+        match tokio::task::spawn_blocking(move || inner.close_blocking()).await {
+            Ok(()) => Ok(()),
+            Err(join_err) => Err(format!("computer_use transport close failed: {join_err}")),
         }
     }
 }
@@ -4225,6 +5510,609 @@ while True:
             host.call_count(),
             0,
             "host never consulted when unnegotiated"
+        );
+    }
+
+    // ── Private cua-driver transport tests (plan 10 D02) ─────────────────
+
+    const FAKE_CUA_DRIVER_SRC: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+SELF_PATH = __SELF_PATH__
+LOG_PATH = __LOG_PATH__
+STATE_PATH = __STATE_PATH__
+MODE = __MODE__
+
+def log_event(name):
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(name + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def load_state():
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    return {"list_windows_calls": 0, "sessions": []}
+
+def save_state(state):
+    with open(STATE_PATH, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+
+def flag_value(args, name):
+    for i, item in enumerate(args):
+        if item == name and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+args = sys.argv[1:]
+if args == ["--help"]:
+    sys.stdout.write("fake cua-driver help\n")
+    sys.exit(0)
+if args == ["manifest"]:
+    manifest = {
+        "binary_version": "0.20.0",
+        "mcp_invocation": {"command": SELF_PATH, "args": ["mcp"]},
+        "subcommands": [
+            {"name": "mcp", "args": [{"name": "--socket"}, {"name": "--grant"}]},
+            {"name": "serve", "args": [
+                {"name": "--socket"},
+                {"name": "--permission-mode"},
+                {"name": "--capability-manifest"},
+                {"name": "--approve-capability-manifest"},
+                {"name": "--embedded"},
+            ]},
+            {"name": "stop", "args": [{"name": "--socket"}]},
+        ],
+    }
+    sys.stdout.write(json.dumps(manifest) + "\n")
+    sys.exit(0)
+if args and args[0] == "serve":
+    sock = flag_value(args, "--socket")
+    pm = flag_value(args, "--permission-mode")
+    mf = flag_value(args, "--capability-manifest")
+    if (not sock or pm != "bounded" or not mf or not os.path.isfile(mf)
+            or "--embedded" not in args or "--approve-capability-manifest" not in args
+            or "--dangerously-bypass-approvals" in args):
+        sys.stderr.write("invalid bounded serve args\n")
+        sys.exit(2)
+    log_event("serve")
+    with open(sock, "w", encoding="utf-8") as fh:
+        fh.write("ready")
+    while os.path.exists(sock):
+        time.sleep(0.02)
+    sys.exit(0)
+if args and args[0] == "status":
+    sock = flag_value(args, "--socket")
+    sys.exit(0 if sock and os.path.exists(sock) else 1)
+if args and args[0] == "stop":
+    sock = flag_value(args, "--socket")
+    if sock and os.path.exists(sock):
+        os.remove(sock)
+    log_event("stop")
+    sys.exit(0)
+if args and args[0] == "mcp":
+    if MODE == "bounded":
+        sock = flag_value(args, "--socket")
+        if not sock or "--embedded" not in args or not os.path.exists(sock):
+            sys.stderr.write("missing bounded proxy socket\n")
+            sys.exit(2)
+    active_session = None
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            break
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method")
+        mid = msg.get("id")
+        if method == "initialize":
+            log_event("initialize")
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-cua", "version": "0.20.0"}}})
+        elif method == "tools/list":
+            log_event("tools/list")
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": "ping", "description": "Read-only probe",
+                 "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}}}},
+                {"name": "click", "description": "Click mutation",
+                 "inputSchema": {"type": "object", "properties": {
+                     "x": {"type": "integer"}, "y": {"type": "integer"}, "session": {"type": "string"}}}},
+                {"name": "list_windows", "description": "List windows",
+                 "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}}}},
+            ]}})
+        elif method == "tools/call":
+            params = msg.get("params") or {}
+            name = params.get("name") or ""
+            targs = params.get("arguments") or {}
+            log_event(name)
+            if name == "start_session":
+                active_session = targs.get("session")
+                state = load_state()
+                state["sessions"].append(active_session)
+                save_state(state)
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "started"}],
+                    "structuredContent": {"ok": True},
+                    "isError": False}})
+            elif name == "end_session":
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "ended"}],
+                    "structuredContent": {"ok": True},
+                    "isError": False}})
+            elif name == "click" and MODE == "exit_on_click":
+                os._exit(3)
+            elif name == "list_windows" and MODE == "exit_first_list":
+                state = load_state()
+                state["list_windows_calls"] += 1
+                save_state(state)
+                if state["list_windows_calls"] == 1:
+                    os._exit(3)
+                same = active_session is not None and targs.get("session") == active_session
+                distinct = len(set(state["sessions"])) == 2
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": {"windows": [], "session_ok": same, "distinct_sessions": distinct},
+                    "isError": False}})
+            elif name == "ping":
+                same = active_session is not None and targs.get("session") == active_session
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "pong"}],
+                    "structuredContent": {"ok": True, "session_ok": same},
+                    "isError": False}})
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": "ok"}],
+                    "structuredContent": {"ok": True},
+                    "isError": False}})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32601, "message": "method not found"}})
+    sys.exit(0)
+sys.stderr.write("unexpected args\n")
+sys.exit(1)
+"#;
+
+    struct FakeCuaDriver {
+        dir: tempfile::TempDir,
+        bin_path: std::path::PathBuf,
+        log_path: std::path::PathBuf,
+    }
+
+    impl FakeCuaDriver {
+        fn new(mode: &str) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bin_path = dir.path().join("fake_cua_driver.py");
+            let log_path = dir.path().join("methods.log");
+            let state_path = dir.path().join("state.json");
+            let script = FAKE_CUA_DRIVER_SRC
+                .replace(
+                    "__SELF_PATH__",
+                    &serde_json::to_string(&bin_path.to_string_lossy().into_owned())
+                        .expect("json string"),
+                )
+                .replace(
+                    "__LOG_PATH__",
+                    &serde_json::to_string(&log_path.to_string_lossy().into_owned())
+                        .expect("json string"),
+                )
+                .replace(
+                    "__STATE_PATH__",
+                    &serde_json::to_string(&state_path.to_string_lossy().into_owned())
+                        .expect("json string"),
+                )
+                .replace(
+                    "__MODE__",
+                    &serde_json::to_string(mode).expect("json string"),
+                );
+            std::fs::write(&bin_path, script).expect("write fake cua driver");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mut perms = std::fs::metadata(&bin_path)
+                    .expect("stat fake cua driver")
+                    .permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&bin_path, perms).expect("chmod fake cua driver");
+            }
+            Self {
+                dir,
+                bin_path,
+                log_path,
+            }
+        }
+
+        fn methods(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    fn test_cua_config() -> crate::computer_use::CuaConfig {
+        crate::computer_use::CuaConfig {
+            no_overlay: Some(false),
+            ..crate::computer_use::CuaConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn cua_child_starts_and_ends_session() {
+        let driver = FakeCuaDriver::new("normal");
+        let transport =
+            CuaTransport::open_with_cmd(&test_cua_config(), driver.bin_path.as_os_str())
+                .await
+                .expect("open cua transport");
+        assert_eq!(transport.generation(), 1);
+        assert!(transport.schema("ping").is_some());
+        assert!(transport.schema("does_not_exist").is_none());
+
+        let result = transport
+            .call("ping", json!({}))
+            .await
+            .expect("ping call succeeds");
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(result["content"][0]["text"], json!("pong"), "{result}");
+        assert_eq!(
+            result["structuredContent"],
+            json!({"ok": true, "session_ok": true}),
+            "{result}"
+        );
+
+        transport.close().await.expect("close succeeds");
+        // Explicit close is idempotent.
+        transport.close().await.expect("second close succeeds");
+        assert!(
+            transport.call("ping", json!({})).await.is_err(),
+            "call after close must fail"
+        );
+        assert_eq!(
+            driver.methods(),
+            vec![
+                "initialize".to_string(),
+                "tools/list".to_string(),
+                "start_session".to_string(),
+                "ping".to_string(),
+                "end_session".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cua_lost_mutation_result_is_never_replayed() {
+        let driver = FakeCuaDriver::new("exit_on_click");
+        let transport =
+            CuaTransport::open_with_cmd(&test_cua_config(), driver.bin_path.as_os_str())
+                .await
+                .expect("open cua transport");
+        let gen_before = transport.generation();
+        assert_eq!(gen_before, 1);
+
+        let click_result = transport
+            .call("click", json!({"x": 10, "y": 20}))
+            .await
+            .expect("lost mutation returns structured outcome_unknown");
+        assert_eq!(click_result["isError"], json!(true), "{click_result}");
+        assert!(
+            click_result.to_string().contains("outcome_unknown"),
+            "lost mutation must report outcome_unknown: {click_result}"
+        );
+        let gen_after_click = transport.generation();
+        assert!(
+            gen_after_click > gen_before,
+            "generation must advance on transport loss before any follow-up call ({gen_before} -> {gen_after_click})"
+        );
+        assert_eq!(
+            driver
+                .methods()
+                .iter()
+                .filter(|m| m.as_str() == "click")
+                .count(),
+            1,
+            "mutation must never be replayed: {:?}",
+            driver.methods()
+        );
+
+        // Next call opens a fresh generation with a new handshake.
+        let ping_result = transport
+            .call("ping", json!({}))
+            .await
+            .expect("ping reconnects cleanly");
+        assert_eq!(ping_result["isError"], json!(false), "{ping_result}");
+        assert!(
+            transport.generation() > gen_after_click,
+            "reconnect must advance generation"
+        );
+        assert_eq!(
+            driver
+                .methods()
+                .iter()
+                .filter(|m| m.as_str() == "click")
+                .count(),
+            1,
+            "still exactly one click after reconnect: {:?}",
+            driver.methods()
+        );
+        assert_eq!(
+            driver
+                .methods()
+                .iter()
+                .filter(|m| m.as_str() == "initialize")
+                .count(),
+            2
+        );
+        transport.close().await.expect("close succeeds");
+    }
+
+    #[tokio::test]
+    async fn cua_replay_safe_tool_reconnects_once() {
+        let driver = FakeCuaDriver::new("exit_first_list");
+        let transport =
+            CuaTransport::open_with_cmd(&test_cua_config(), driver.bin_path.as_os_str())
+                .await
+                .expect("open cua transport");
+        let gen_before = transport.generation();
+
+        let result = transport
+            .call("list_windows", json!({}))
+            .await
+            .expect("replay-safe read reconnects and succeeds");
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(
+            result["structuredContent"]["session_ok"],
+            json!(true),
+            "{result}"
+        );
+        assert_eq!(
+            result["structuredContent"]["distinct_sessions"],
+            json!(true),
+            "reconnected generation must mint a fresh session UUID: {result}"
+        );
+        assert!(transport.generation() > gen_before);
+        let methods = driver.methods();
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|m| m.as_str() == "list_windows")
+                .count(),
+            2,
+            "replay-safe tool retried once: {methods:?}"
+        );
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|m| m.as_str() == "start_session")
+                .count(),
+            2,
+            "retry runs only after a new handshake: {methods:?}"
+        );
+        transport.close().await.expect("close succeeds");
+    }
+
+    #[test]
+    fn cua_env_scrubbing_and_flags() {
+        let parent: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/tester"),
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XAUTHORITY", "/tmp/xauth"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("OPENAI_API_KEY", "not-for-driver"),
+            ("HERMES_TOKEN", "not-for-driver"),
+            ("CUA_DRIVER_RS_TELEMETRY_ENABLED", "1"),
+            ("CUA_DRIVER_RS_ENABLE_WAYLAND", "1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+        .collect();
+
+        let default_cfg = crate::computer_use::CuaConfig::default();
+        let env = build_cua_child_env_from(&default_cfg, parent.clone());
+        for key in CUA_DISPLAY_ENV_KEYS {
+            assert!(env.contains_key(key), "missing display key {key}");
+        }
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        assert!(!env.contains_key("HERMES_TOKEN"));
+        assert_eq!(
+            env.get(CUA_TELEMETRY_ENV_VAR).map(String::as_str),
+            Some("0")
+        );
+        assert!(!env.contains_key(CUA_NATIVE_WAYLAND_ENV_VAR));
+
+        let opted_in = crate::computer_use::CuaConfig {
+            cua_telemetry: true,
+            native_wayland: true,
+            ..crate::computer_use::CuaConfig::default()
+        };
+        let opted_env = build_cua_child_env_from(&opted_in, parent);
+        assert!(!opted_env.contains_key(CUA_TELEMETRY_ENV_VAR));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                opted_env
+                    .get(CUA_NATIVE_WAYLAND_ENV_VAR)
+                    .map(String::as_str),
+                Some("1")
+            );
+        } else {
+            assert!(!opted_env.contains_key(CUA_NATIVE_WAYLAND_ENV_VAR));
+        }
+
+        // Empty WAYLAND_DISPLAY never sets CUA_DRIVER_RS_ENABLE_WAYLAND.
+        let empty_wayland = vec![(
+            std::ffi::OsString::from("WAYLAND_DISPLAY"),
+            std::ffi::OsString::from("   "),
+        )];
+        let empty_env = build_cua_child_env_from(&opted_in, empty_wayland);
+        assert!(!empty_env.contains_key(CUA_NATIVE_WAYLAND_ENV_VAR));
+    }
+
+    #[test]
+    fn cua_manifest_contract_and_pinning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chosen = dir.path().join("cua-driver");
+        let other = dir.path().join("other-driver");
+        std::fs::write(&chosen, b"stub").expect("write chosen");
+        std::fs::write(&other, b"stub").expect("write other");
+        let valid_subcommands = json!([
+            {"name": "mcp", "args": [{"name": "--socket"}, {"name": "--grant"}]},
+            {"name": "serve", "args": [
+                {"name": "--socket"},
+                {"name": "--permission-mode"},
+                {"name": "--capability-manifest"},
+                {"name": "--approve-capability-manifest"},
+                {"name": "--embedded"},
+            ]},
+            {"name": "stop", "args": [{"name": "--socket"}]},
+        ]);
+
+        let ok_manifest = json!({
+            "binary_version": "0.20.0",
+            "mcp_invocation": {"command": chosen.to_string_lossy(), "args": ["mcp"]},
+            "subcommands": valid_subcommands,
+        });
+        assert_eq!(
+            validate_cua_manifest(&ok_manifest, &chosen).expect("valid manifest"),
+            vec!["mcp".to_string()]
+        );
+
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("cua-alias");
+            std::os::unix::fs::symlink(&chosen, &alias).expect("symlink alias");
+            let alias_manifest = json!({
+                "binary_version": "0.20.1",
+                "mcp_invocation": {"command": alias.to_string_lossy(), "args": ["mcp"]},
+                "subcommands": valid_subcommands,
+            });
+            assert!(validate_cua_manifest(&alias_manifest, &chosen).is_ok());
+        }
+
+        let bare_manifest = json!({
+            "binary_version": "0.21.0",
+            "mcp_invocation": {"command": "cua-driver", "args": ["mcp"]},
+            "subcommands": valid_subcommands,
+        });
+        assert!(validate_cua_manifest(&bare_manifest, &chosen).is_ok());
+
+        let old = json!({
+            "binary_version": "0.19.9",
+            "mcp_invocation": {"args": ["mcp"]},
+            "subcommands": valid_subcommands,
+        });
+        assert!(
+            validate_cua_manifest(&old, &chosen)
+                .unwrap_err()
+                .contains("0.20.0")
+        );
+
+        let bad_args = json!({
+            "binary_version": "0.20.0",
+            "mcp_invocation": {"args": ["mcp", 1]},
+            "subcommands": valid_subcommands,
+        });
+        assert!(
+            validate_cua_manifest(&bad_args, &chosen)
+                .unwrap_err()
+                .contains("MCP launch command")
+        );
+
+        let mismatch = json!({
+            "binary_version": "0.20.0",
+            "mcp_invocation": {"command": other.to_string_lossy(), "args": ["mcp"]},
+            "subcommands": valid_subcommands,
+        });
+        assert!(
+            validate_cua_manifest(&mismatch, &chosen)
+                .unwrap_err()
+                .contains("does not match selected driver")
+        );
+
+        let missing_flag = json!({
+            "binary_version": "0.20.0",
+            "mcp_invocation": {"args": ["mcp"]},
+            "subcommands": [
+                {"name": "mcp", "args": [{"name": "--socket"}, {"name": "--grant"}]},
+                {"name": "serve", "args": [{"name": "--socket"}, {"name": "--embedded"}]},
+                {"name": "stop", "args": [{"name": "--socket"}]},
+            ],
+        });
+        assert!(
+            validate_cua_manifest(&missing_flag, &chosen)
+                .unwrap_err()
+                .contains("serve --capability-manifest")
+        );
+    }
+
+    #[tokio::test]
+    async fn cua_bounded_mode_requires_manifest_and_launches_private_daemon() {
+        let driver = FakeCuaDriver::new("bounded");
+
+        // Missing manifest refuses before spawn.
+        let missing = crate::computer_use::CuaConfig {
+            permission_mode: "bounded".to_string(),
+            capability_manifest: None,
+            ..test_cua_config()
+        };
+        let err = match CuaTransport::open_with_cmd(&missing, driver.bin_path.as_os_str()).await {
+            Ok(_) => panic!("bounded without manifest must fail"),
+            Err(err) => err,
+        };
+        assert!(err.contains("computer_use backend unavailable"), "{err}");
+        assert!(err.contains("capability_manifest"), "{err}");
+        assert!(!driver.log_path.exists(), "must refuse before spawning");
+
+        // Unrestricted mode is never substituted or allowed.
+        let unrestricted = crate::computer_use::CuaConfig {
+            permission_mode: "unrestricted".to_string(),
+            ..test_cua_config()
+        };
+        let err =
+            match CuaTransport::open_with_cmd(&unrestricted, driver.bin_path.as_os_str()).await {
+                Ok(_) => panic!("unrestricted mode must fail"),
+                Err(err) => err,
+            };
+        assert!(err.contains("unsupported permission mode"), "{err}");
+        assert!(!driver.log_path.exists(), "must refuse before spawning");
+
+        // Valid manifest starts private daemon and connects MCP proxy to it.
+        let manifest_file = driver.dir.path().join("cap.yaml");
+        std::fs::write(&manifest_file, "version: 3\n").expect("write manifest");
+        let bounded = crate::computer_use::CuaConfig {
+            permission_mode: "bounded".to_string(),
+            capability_manifest: Some(manifest_file),
+            ..test_cua_config()
+        };
+        let transport = CuaTransport::open_with_cmd(&bounded, driver.bin_path.as_os_str())
+            .await
+            .expect("bounded transport starts private daemon");
+        let res = transport
+            .call("ping", json!({}))
+            .await
+            .expect("ping through bounded proxy succeeds");
+        assert_eq!(res["isError"], json!(false), "{res}");
+        transport.close().await.expect("close stops daemon");
+        assert_eq!(
+            driver.methods(),
+            vec![
+                "serve".to_string(),
+                "initialize".to_string(),
+                "tools/list".to_string(),
+                "start_session".to_string(),
+                "ping".to_string(),
+                "end_session".to_string(),
+                "stop".to_string(),
+            ]
         );
     }
 }

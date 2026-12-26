@@ -13,6 +13,134 @@ use serde_json::{Map, Value, json};
 
 use hermes_contracts::ToolSpec;
 
+pub use crate::mcp_tools::CuaTransport;
+
+/// Default bound on the driver's accessibility-tree walk per capture
+/// (Python `_DEFAULT_AX_MAX_ELEMENTS`). `0` uses the driver default.
+pub const DEFAULT_AX_MAX_ELEMENTS: usize = 200;
+
+/// Default longest-edge screenshot dimension cap (Python
+/// `_computer_use_max_image_dimension`). `0` disables the override (`None`).
+pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 1456;
+
+/// Configuration for the private `cua-driver` transport (plan 10 D02),
+/// read from the server-owned profile's `computer_use` config block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CuaConfig {
+    pub backend: String,
+    pub no_overlay: Option<bool>,
+    pub cua_telemetry: bool,
+    pub native_wayland: bool,
+    pub permission_mode: String,
+    pub capability_manifest: Option<std::path::PathBuf>,
+    pub ax_max_elements: usize,
+    pub max_image_dimension: Option<u32>,
+    pub capture_after_mode: String,
+}
+
+impl Default for CuaConfig {
+    fn default() -> Self {
+        Self {
+            backend: "cua".to_string(),
+            no_overlay: None,
+            cua_telemetry: false,
+            native_wayland: false,
+            permission_mode: "standard".to_string(),
+            capability_manifest: None,
+            ax_max_elements: DEFAULT_AX_MAX_ELEMENTS,
+            max_image_dimension: Some(DEFAULT_MAX_IMAGE_DIMENSION),
+            capture_after_mode: "som".to_string(),
+        }
+    }
+}
+
+/// Parse an integer-like JSON value (integer or numeric string), returning
+/// `None` for booleans, floats, null, or malformed text.
+fn parse_i64_setting(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(num)) => num.as_i64(),
+        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+impl CuaConfig {
+    /// Read `computer_use` settings from a server-owned profile config JSON
+    /// value, normalizing invalid or out-of-range values to safe defaults.
+    pub fn from_config(config: &Value) -> Self {
+        let Some(block) = config.get("computer_use").and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let backend = block
+            .get("backend")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("cua")
+            .to_owned();
+        let no_overlay = match block.get("no_overlay") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(other) => Some(truthy(Some(other))),
+        };
+        let cua_telemetry = truthy(block.get("cua_telemetry"));
+        let native_wayland = truthy(block.get("native_wayland"));
+        let permission_mode = match block.get("permission_mode").and_then(Value::as_str) {
+            Some(raw) if raw.trim().eq_ignore_ascii_case("bounded") => "bounded".to_string(),
+            _ => "standard".to_string(),
+        };
+        let capability_manifest = block
+            .get("capability_manifest")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .map(std::path::PathBuf::from);
+        let ax_max_elements = match block.get("ax_max_elements") {
+            None => DEFAULT_AX_MAX_ELEMENTS,
+            Some(value) => match parse_i64_setting(Some(value)) {
+                Some(n) if n <= 0 => 0,
+                Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                None => value
+                    .as_u64()
+                    .map(|u| usize::try_from(u).unwrap_or(usize::MAX))
+                    .unwrap_or(DEFAULT_AX_MAX_ELEMENTS),
+            },
+        };
+        let max_image_dimension = match block.get("max_image_dimension") {
+            None => Some(DEFAULT_MAX_IMAGE_DIMENSION),
+            Some(value) => match parse_i64_setting(Some(value)) {
+                Some(n) if n <= 0 => None,
+                Some(n) => Some(u32::try_from(n).unwrap_or(u32::MAX)),
+                None => value
+                    .as_u64()
+                    .map(|u| Some(u32::try_from(u).unwrap_or(u32::MAX)))
+                    .unwrap_or(Some(DEFAULT_MAX_IMAGE_DIMENSION)),
+            },
+        };
+        let capture_after_mode = match block
+            .get("capture_after_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("vision") => "vision".to_string(),
+            Some("ax") => "ax".to_string(),
+            _ => "som".to_string(),
+        };
+        Self {
+            backend,
+            no_overlay,
+            cua_telemetry,
+            native_wayland,
+            permission_mode,
+            capability_manifest,
+            ax_max_elements,
+            max_image_dimension,
+            capture_after_mode,
+        }
+    }
+}
+
 /// Tool name exposed to the model.
 pub const COMPUTER_USE_NAME: &str = "computer_use";
 
@@ -462,8 +590,88 @@ mod tests {
     use hermes_contracts::{ToolCall, ToolRegistry};
     use serde_json::{Value, json};
 
-    use super::{ComputerUseCall, computer_use_spec};
+    use super::{ComputerUseCall, CuaConfig, computer_use_spec};
     use crate::registry::{HermesToolRegistry, handler_fn};
+
+    #[test]
+    fn cua_config_defaults_and_normalization() {
+        let empty = CuaConfig::from_config(&json!({}));
+        assert_eq!(empty.backend, "cua");
+        assert_eq!(empty.no_overlay, None);
+        assert!(!empty.cua_telemetry);
+        assert!(!empty.native_wayland);
+        assert_eq!(empty.permission_mode, "standard");
+        assert_eq!(empty.capability_manifest, None);
+        assert_eq!(empty.ax_max_elements, 200);
+        assert_eq!(empty.max_image_dimension, Some(1456));
+        assert_eq!(empty.capture_after_mode, "som");
+        assert_eq!(empty, CuaConfig::default());
+
+        // Root-level keys outside `computer_use` must not leak in.
+        let root_only = CuaConfig::from_config(&json!({"backend": "other", "no_overlay": true}));
+        assert_eq!(root_only, CuaConfig::default());
+
+        // Explicit valid overrides including bounded mode and manifest.
+        let bounded = CuaConfig::from_config(&json!({
+            "computer_use": {
+                "backend": " cua ",
+                "no_overlay": false,
+                "cua_telemetry": true,
+                "native_wayland": true,
+                "permission_mode": " BOUNDED ",
+                "capability_manifest": " /tmp/cap.yaml ",
+                "ax_max_elements": "0",
+                "max_image_dimension": 0,
+                "capture_after_mode": " AX ",
+            }
+        }));
+        assert_eq!(bounded.backend, "cua");
+        assert_eq!(bounded.no_overlay, Some(false));
+        assert!(bounded.cua_telemetry);
+        assert!(bounded.native_wayland);
+        assert_eq!(bounded.permission_mode, "bounded");
+        assert_eq!(
+            bounded.capability_manifest,
+            Some(std::path::PathBuf::from("/tmp/cap.yaml"))
+        );
+        assert_eq!(bounded.ax_max_elements, 0);
+        assert_eq!(bounded.max_image_dimension, None);
+        assert_eq!(bounded.capture_after_mode, "ax");
+
+        // Unknown permission_mode (including "unrestricted"), invalid
+        // capture_after_mode, negative image dim, and unparseable ints normalize safely.
+        let normalized = CuaConfig::from_config(&json!({
+            "computer_use": {
+                "backend": "   ",
+                "no_overlay": null,
+                "permission_mode": "unrestricted",
+                "capability_manifest": "   ",
+                "ax_max_elements": "nope",
+                "max_image_dimension": -10,
+                "capture_after_mode": "3d",
+            }
+        }));
+        assert_eq!(normalized.backend, "cua");
+        assert_eq!(normalized.no_overlay, None);
+        assert_eq!(normalized.permission_mode, "standard");
+        assert_eq!(normalized.capability_manifest, None);
+        assert_eq!(normalized.ax_max_elements, 200);
+        assert_eq!(normalized.max_image_dimension, None);
+        assert_eq!(normalized.capture_after_mode, "som");
+
+        let vision = CuaConfig::from_config(&json!({
+            "computer_use": {
+                "permission_mode": "bogus",
+                "ax_max_elements": -5,
+                "max_image_dimension": "bad",
+                "capture_after_mode": "vision",
+            }
+        }));
+        assert_eq!(vision.permission_mode, "standard");
+        assert_eq!(vision.ax_max_elements, 0);
+        assert_eq!(vision.max_image_dimension, Some(1456));
+        assert_eq!(vision.capture_after_mode, "vision");
+    }
 
     #[test]
     fn schema_matches_action_order() {

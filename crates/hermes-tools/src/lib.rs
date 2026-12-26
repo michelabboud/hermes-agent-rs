@@ -100,7 +100,9 @@ pub use clarify::{
     normalize_questions, questions_to_json, strip_recommended,
 };
 pub use coerce::coerce_tool_args;
-pub use computer_use::{COMPUTER_USE_NAME, ComputerUseCall, computer_use_spec};
+pub use computer_use::{
+    COMPUTER_USE_NAME, ComputerUseCall, CuaConfig, CuaTransport, computer_use_spec,
+};
 pub use connections::{
     ConnectionAction, ConnectionRequest, ConnectorGateway, HostedTarget, LocalMcpConnections,
     MANAGE_CATALOG_NAME, MANAGE_CONNECTIONS_NAME, manage_catalog_spec, manage_connections_spec,
