@@ -55,6 +55,7 @@ mod coerce;
 pub mod computer_use;
 pub mod computer_use_capture;
 pub mod computer_use_input;
+pub mod computer_use_output;
 mod connections;
 mod discord;
 mod execute_code;
@@ -109,6 +110,7 @@ pub use computer_use_capture::{
     Capture, CuaTarget, WindowInfo, capture, list, resolve_focus_target,
 };
 pub use computer_use_input::{action_payload, input};
+pub use computer_use_output::CapturePresenter;
 pub use connections::{
     ConnectionAction, ConnectionRequest, ConnectorGateway, HostedTarget, LocalMcpConnections,
     MANAGE_CATALOG_NAME, MANAGE_CONNECTIONS_NAME, manage_catalog_spec, manage_connections_spec,
