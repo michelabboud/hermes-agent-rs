@@ -25,8 +25,9 @@
 //! name the problem class only — never raw records, keys or ciphertext.
 
 use super::{
-    CredentialVaultBackend, CredentialVaultError, REQUIRED_ADDRESS_FIELDS, REQUIRED_PAYMENT_FIELDS,
-    VaultItemMeta, VaultKind, VaultSecret, normalize_origin,
+    CredentialVaultBackend, CredentialVaultError, LOGIN_IDENTIFIER_TYPES, LoginIdentifier,
+    REQUIRED_ADDRESS_FIELDS, REQUIRED_PAYMENT_FIELDS, VaultItemMeta, VaultKind, VaultSecret,
+    normalize_origin,
 };
 use hermes_security::CredentialStore;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -111,8 +112,154 @@ pub struct VaultKeyLocation {
     pub has_ciphertext: bool,
 }
 
-/// One stored login record (the encrypted payload shape).
+/// Metadata-only view of a local vault record including creation and
+/// update timestamps. Never contains secret values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalVaultRecordMeta {
+    pub id: String,
+    pub kind: VaultKind,
+    pub label: String,
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    pub identifier: Option<String>,
+    pub identifier_type: Option<String>,
+    pub has_otp: bool,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Typed login record input for [`LocalCredentialVault::add_login_record`].
+/// `Debug` omits secret values.
+pub struct LoginInput {
+    pub label: String,
+    pub origin: String,
+    pub identifier_type: Option<String>,
+    pub identifier: String,
+    pub password: SecretString,
+    pub otp_secret: Option<SecretString>,
+}
+
+impl std::fmt::Debug for LoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginInput")
+            .field("label", &self.label)
+            .field("origin", &self.origin)
+            .field("identifier_type", &self.identifier_type)
+            .field("identifier", &self.identifier)
+            .field("has_password", &!self.password.expose_secret().is_empty())
+            .field(
+                "has_otp",
+                &self
+                    .otp_secret
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().trim().is_empty()),
+            )
+            .finish()
+    }
+}
+
+/// Typed payment record input for [`LocalCredentialVault::add_payment`].
+/// `Debug` omits secret values.
+pub struct PaymentInput {
+    pub label: String,
+    pub origin: Option<String>,
+    pub card_number: SecretString,
+    pub cardholder_name: Option<SecretString>,
+    pub exp_month: SecretString,
+    pub exp_year: SecretString,
+    pub cvc: SecretString,
+    pub billing_postal_code: Option<SecretString>,
+}
+
+impl std::fmt::Debug for PaymentInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaymentInput")
+            .field("label", &self.label)
+            .field("origin", &self.origin)
+            .field(
+                "has_card_number",
+                &!self.card_number.expose_secret().trim().is_empty(),
+            )
+            .field(
+                "has_cardholder_name",
+                &self
+                    .cardholder_name
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().trim().is_empty()),
+            )
+            .field(
+                "has_exp_month",
+                &!self.exp_month.expose_secret().trim().is_empty(),
+            )
+            .field(
+                "has_exp_year",
+                &!self.exp_year.expose_secret().trim().is_empty(),
+            )
+            .field("has_cvc", &!self.cvc.expose_secret().trim().is_empty())
+            .field(
+                "has_billing_postal_code",
+                &self
+                    .billing_postal_code
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().trim().is_empty()),
+            )
+            .finish()
+    }
+}
+
+/// Typed address record input for [`LocalCredentialVault::add_address`].
+/// `Debug` omits secret values.
+pub struct AddressInput {
+    pub label: String,
+    pub origin: Option<String>,
+    pub address_line1: SecretString,
+    pub address_line2: Option<SecretString>,
+    pub city: SecretString,
+    pub state: Option<SecretString>,
+    pub postal_code: SecretString,
+    pub country: SecretString,
+}
+
+impl std::fmt::Debug for AddressInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressInput")
+            .field("label", &self.label)
+            .field("origin", &self.origin)
+            .field(
+                "has_address_line1",
+                &!self.address_line1.expose_secret().trim().is_empty(),
+            )
+            .field(
+                "has_address_line2",
+                &self
+                    .address_line2
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().trim().is_empty()),
+            )
+            .field("has_city", &!self.city.expose_secret().trim().is_empty())
+            .field(
+                "has_state",
+                &self
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().trim().is_empty()),
+            )
+            .field(
+                "has_postal_code",
+                &!self.postal_code.expose_secret().trim().is_empty(),
+            )
+            .field(
+                "has_country",
+                &!self.country.expose_secret().trim().is_empty(),
+            )
+            .finish()
+    }
+}
+
+/// One stored vault record (the encrypted payload shape).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredRecord {
     id: String,
     kind: String,
@@ -126,6 +273,24 @@ struct StoredRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updated_at: Option<String>,
     secret: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for StoredRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret_fields: Vec<&str> = self.secret.keys().map(String::as_str).collect();
+        f.debug_struct("StoredRecord")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("label", &self.label)
+            .field("origin", &self.origin)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("identifier_type", &self.identifier_type)
+            .field("identifier", &self.identifier)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .field("secret_fields", &secret_fields)
+            .finish()
+    }
 }
 
 /// Encrypted payload: versioned record list.
@@ -239,6 +404,79 @@ impl LocalCredentialVault {
         )
     }
 
+    /// Validate and append a typed login record (with optional
+    /// explicit `identifier_type` and optional TOTP seed) under the
+    /// exclusive vault lock.
+    pub fn add_login_record(
+        &self,
+        input: LoginInput,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
+        let mut secret_fields = BTreeMap::new();
+        secret_fields.insert("password".to_string(), input.password);
+        if let Some(id_type) = input.identifier_type {
+            secret_fields.insert(
+                "identifier_type".to_string(),
+                SecretString::new(id_type.into_boxed_str()),
+            );
+        }
+        if let Some(otp) = input.otp_secret {
+            secret_fields.insert("otp_secret".to_string(), otp);
+        }
+        self.add_item_secret(
+            VaultKind::Login,
+            &input.label,
+            Some(&input.origin),
+            Some(&input.identifier),
+            secret_fields,
+        )
+    }
+
+    /// Validate and append a typed payment record under the exclusive
+    /// vault lock.
+    pub fn add_payment(&self, input: PaymentInput) -> Result<VaultItemMeta, CredentialVaultError> {
+        let mut secret_fields = BTreeMap::new();
+        secret_fields.insert("card_number".to_string(), input.card_number);
+        secret_fields.insert("exp_month".to_string(), input.exp_month);
+        secret_fields.insert("exp_year".to_string(), input.exp_year);
+        secret_fields.insert("cvc".to_string(), input.cvc);
+        if let Some(name) = input.cardholder_name {
+            secret_fields.insert("cardholder_name".to_string(), name);
+        }
+        if let Some(postal) = input.billing_postal_code {
+            secret_fields.insert("billing_postal_code".to_string(), postal);
+        }
+        self.add_item_secret(
+            VaultKind::Payment,
+            &input.label,
+            input.origin.as_deref(),
+            None,
+            secret_fields,
+        )
+    }
+
+    /// Validate and append a typed address record under the exclusive
+    /// vault lock.
+    pub fn add_address(&self, input: AddressInput) -> Result<VaultItemMeta, CredentialVaultError> {
+        let mut secret_fields = BTreeMap::new();
+        secret_fields.insert("address_line1".to_string(), input.address_line1);
+        secret_fields.insert("city".to_string(), input.city);
+        secret_fields.insert("postal_code".to_string(), input.postal_code);
+        secret_fields.insert("country".to_string(), input.country);
+        if let Some(line2) = input.address_line2 {
+            secret_fields.insert("address_line2".to_string(), line2);
+        }
+        if let Some(state) = input.state {
+            secret_fields.insert("state".to_string(), state);
+        }
+        self.add_item_secret(
+            VaultKind::Address,
+            &input.label,
+            input.origin.as_deref(),
+            None,
+            secret_fields,
+        )
+    }
+
     /// Validate and append any of the three vault kinds (login,
     /// payment, address) under the lock, returning its metadata.
     /// `fields` is the caller-supplied secret map: unknown and blank
@@ -255,16 +493,27 @@ impl LocalCredentialVault {
         identifier: Option<&str>,
         fields: BTreeMap<String, String>,
     ) -> Result<VaultItemMeta, CredentialVaultError> {
+        let secret_fields: BTreeMap<String, SecretString> = fields
+            .into_iter()
+            .map(|(name, value)| (name, SecretString::new(value.into_boxed_str())))
+            .collect();
+        self.add_item_secret(kind, label, origin, identifier, secret_fields)
+    }
+
+    fn add_item_secret(
+        &self,
+        kind: VaultKind,
+        label: &str,
+        origin: Option<&str>,
+        identifier: Option<&str>,
+        mut secret_fields: BTreeMap<String, SecretString>,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
         let label = label.trim();
         if label.is_empty() {
             return Err(CredentialVaultError::InvalidItem(
                 "label is required".to_string(),
             ));
         }
-        let mut secret_fields: BTreeMap<String, SecretString> = fields
-            .into_iter()
-            .map(|(name, value)| (name, SecretString::new(value.into_boxed_str())))
-            .collect();
         match kind {
             VaultKind::Login => {
                 let origin = normalize_origin(origin.unwrap_or(""))?;
@@ -274,10 +523,22 @@ impl LocalCredentialVault {
                         "login items require identifier and password".to_string(),
                     ));
                 }
+                let identifier_type = match secret_fields.remove("identifier_type") {
+                    Some(raw) => LoginIdentifier::new(raw.expose_secret().trim(), identifier)?
+                        .identifier_type()
+                        .to_string(),
+                    None => infer_identifier_type(identifier).to_string(),
+                };
                 let password = secret_fields
                     .remove("password")
                     .unwrap_or_else(|| SecretString::new(String::new().into_boxed_str()));
-                let otp = secret_fields.remove("otp_secret");
+                let otp = match secret_fields.remove("otp_secret") {
+                    Some(seed) if !seed.expose_secret().trim().is_empty() => {
+                        normalize_otp_secret(seed.expose_secret())?;
+                        Some(seed)
+                    }
+                    _ => None,
+                };
                 let validated = VaultSecret::login(password, otp)?;
                 self.append_record(StoredRecord {
                     id: String::new(),
@@ -285,7 +546,7 @@ impl LocalCredentialVault {
                     label: label.to_string(),
                     origin: Some(origin),
                     allowed_origins: Vec::new(),
-                    identifier_type: Some(infer_identifier_type(identifier).to_string()),
+                    identifier_type: Some(identifier_type),
                     identifier: Some(identifier.to_string()),
                     created_at: rfc3339_now(),
                     updated_at: None,
@@ -323,6 +584,311 @@ impl LocalCredentialVault {
                 })
             }
         }
+    }
+
+    /// Edit a local vault item in place under the exclusive lock.
+    ///
+    /// `None` keeps the stored `label` / `origin`. `secret_patch` is a
+    /// partial map: omitted keys keep their stored values; `None` or an
+    /// empty/whitespace value removes optional fields (`otp_secret`,
+    /// `address_line2`, ...) and rejects required fields (`password`,
+    /// `identifier`, `card_number`, ...). `id`, `kind`, and `created_at`
+    /// never change; `updated_at` is set to the current UTC timestamp.
+    pub fn update_item(
+        &self,
+        handle: &str,
+        label: Option<&str>,
+        origin: Option<&str>,
+        secret_patch: &BTreeMap<String, Option<SecretString>>,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
+        self.update_item_inner(None, handle, label, origin, secret_patch)
+    }
+
+    /// Edit a local login record in place under the exclusive lock,
+    /// refusing handles belonging to another kind.
+    pub fn update_login(
+        &self,
+        handle: &str,
+        label: Option<&str>,
+        origin: Option<&str>,
+        secret_patch: &BTreeMap<String, Option<SecretString>>,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
+        self.update_item_inner(Some(VaultKind::Login), handle, label, origin, secret_patch)
+    }
+
+    /// Edit a local payment record in place under the exclusive lock,
+    /// refusing handles belonging to another kind.
+    pub fn update_payment(
+        &self,
+        handle: &str,
+        label: Option<&str>,
+        origin: Option<&str>,
+        secret_patch: &BTreeMap<String, Option<SecretString>>,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
+        self.update_item_inner(
+            Some(VaultKind::Payment),
+            handle,
+            label,
+            origin,
+            secret_patch,
+        )
+    }
+
+    /// Edit a local address record in place under the exclusive lock,
+    /// refusing handles belonging to another kind.
+    pub fn update_address(
+        &self,
+        handle: &str,
+        label: Option<&str>,
+        origin: Option<&str>,
+        secret_patch: &BTreeMap<String, Option<SecretString>>,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
+        self.update_item_inner(
+            Some(VaultKind::Address),
+            handle,
+            label,
+            origin,
+            secret_patch,
+        )
+    }
+
+    fn update_item_inner(
+        &self,
+        expected_kind: Option<VaultKind>,
+        handle: &str,
+        label: Option<&str>,
+        origin: Option<&str>,
+        secret_patch: &BTreeMap<String, Option<SecretString>>,
+    ) -> Result<VaultItemMeta, CredentialVaultError> {
+        let handle = handle.trim();
+        if handle.is_empty() {
+            return Err(CredentialVaultError::InvalidItem(
+                "id is required".to_string(),
+            ));
+        }
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        let mut records = self.read_records_locked()?;
+        let Some(index) = records.iter().position(|record| record.id == handle) else {
+            return Err(CredentialVaultError::NotFound(handle.to_string()));
+        };
+        let actual_kind = parse_record_kind(&records[index].kind)?;
+        if let Some(expected) = expected_kind
+            && actual_kind != expected
+        {
+            return Err(CredentialVaultError::InvalidItem(format!(
+                "vault item kind mismatch: expected {}, found {}",
+                expected.as_str(),
+                actual_kind.as_str()
+            )));
+        }
+        let next_label = match label {
+            None => records[index].label.trim().to_string(),
+            Some(raw) => raw.trim().to_string(),
+        };
+        if next_label.is_empty() {
+            return Err(CredentialVaultError::InvalidItem(
+                "label is required".to_string(),
+            ));
+        }
+        let next_origin = match actual_kind {
+            VaultKind::Login => Some(normalize_origin(
+                origin.or(records[index].origin.as_deref()).unwrap_or(""),
+            )?),
+            VaultKind::Payment | VaultKind::Address => match origin {
+                None => records[index].origin.clone(),
+                Some(raw) => normalize_optional_origin(Some(raw))?,
+            },
+        };
+        let mut merged: BTreeMap<String, SecretString> = records[index]
+            .secret
+            .iter()
+            .map(|(k, v)| (k.clone(), SecretString::new(v.clone().into_boxed_str())))
+            .collect();
+        let (next_identifier, next_identifier_type, validated) = match actual_kind {
+            VaultKind::Login => {
+                let mut next_identifier = records[index].identifier.clone();
+                let mut next_identifier_type = records[index].identifier_type.clone();
+                for (key, value) in secret_patch {
+                    match key.as_str() {
+                        "identifier" => match value {
+                            Some(val) if !val.expose_secret().trim().is_empty() => {
+                                next_identifier = Some(val.expose_secret().trim().to_string());
+                            }
+                            _ => {
+                                return Err(CredentialVaultError::InvalidItem(
+                                    "login items require identifier and password".to_string(),
+                                ));
+                            }
+                        },
+                        "identifier_type" => match value {
+                            Some(val)
+                                if LOGIN_IDENTIFIER_TYPES.contains(&val.expose_secret().trim()) =>
+                            {
+                                next_identifier_type = Some(val.expose_secret().trim().to_string());
+                            }
+                            _ => {
+                                return Err(CredentialVaultError::InvalidItem(format!(
+                                    "identifier_type must be one of {LOGIN_IDENTIFIER_TYPES:?}"
+                                )));
+                            }
+                        },
+                        "password" => match value {
+                            Some(val) if !val.expose_secret().is_empty() => {
+                                merged.insert(
+                                    "password".to_string(),
+                                    SecretString::new(
+                                        val.expose_secret().to_owned().into_boxed_str(),
+                                    ),
+                                );
+                            }
+                            _ => {
+                                merged.remove("password");
+                            }
+                        },
+                        "otp_secret" => match value {
+                            Some(val) if !val.expose_secret().trim().is_empty() => {
+                                merged.insert(
+                                    "otp_secret".to_string(),
+                                    SecretString::new(
+                                        val.expose_secret().to_owned().into_boxed_str(),
+                                    ),
+                                );
+                            }
+                            _ => {
+                                merged.remove("otp_secret");
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                let identifier = next_identifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CredentialVaultError::InvalidItem(
+                            "login items require identifier and password".to_string(),
+                        )
+                    })?
+                    .to_string();
+                let identifier_type = match next_identifier_type {
+                    Some(raw) => LoginIdentifier::new(raw.trim(), &identifier)?
+                        .identifier_type()
+                        .to_string(),
+                    None => infer_identifier_type(&identifier).to_string(),
+                };
+                let password = merged
+                    .remove("password")
+                    .unwrap_or_else(|| SecretString::new(String::new().into_boxed_str()));
+                let otp = match merged.remove("otp_secret") {
+                    Some(seed) if !seed.expose_secret().trim().is_empty() => {
+                        normalize_otp_secret(seed.expose_secret())?;
+                        Some(seed)
+                    }
+                    _ => None,
+                };
+                (
+                    Some(identifier),
+                    Some(identifier_type),
+                    VaultSecret::login(password, otp)?,
+                )
+            }
+            VaultKind::Payment | VaultKind::Address => {
+                for (key, value) in secret_patch {
+                    match value {
+                        Some(val) if !val.expose_secret().trim().is_empty() => {
+                            merged.insert(
+                                key.clone(),
+                                SecretString::new(val.expose_secret().to_owned().into_boxed_str()),
+                            );
+                        }
+                        _ => {
+                            merged.remove(key);
+                        }
+                    }
+                }
+                let validated = if actual_kind == VaultKind::Payment {
+                    VaultSecret::payment(merged)?
+                } else {
+                    VaultSecret::address(merged)?
+                };
+                (None, None, validated)
+            }
+        };
+        let updated = StoredRecord {
+            id: records[index].id.clone(),
+            kind: records[index].kind.clone(),
+            label: next_label,
+            origin: next_origin,
+            allowed_origins: records[index].allowed_origins.clone(),
+            identifier_type: next_identifier_type,
+            identifier: next_identifier,
+            created_at: records[index].created_at.clone(),
+            updated_at: Some(rfc3339_now()),
+            secret: kept_fields(&validated),
+        };
+        validate_record(&updated)?;
+        let meta = record_meta(&updated);
+        records[index] = updated;
+        self.write_records_locked(&records)?;
+        Ok(meta)
+    }
+
+    /// Remove the local record with exact `handle` and `kind` under the
+    /// lock. Returns `Ok(true)` when removed (and rewritten),
+    /// `Ok(false)` when absent (writing nothing), or
+    /// [`CredentialVaultError::InvalidItem`] on a kind mismatch (writing
+    /// nothing).
+    pub fn remove_item_of_kind(
+        &self,
+        kind: VaultKind,
+        handle: &str,
+    ) -> Result<bool, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        let mut records = self.read_records_locked()?;
+        let Some(index) = records.iter().position(|record| record.id == handle) else {
+            return Ok(false);
+        };
+        let actual_kind = parse_record_kind(&records[index].kind)?;
+        if actual_kind != kind {
+            return Err(CredentialVaultError::InvalidItem(format!(
+                "vault item kind mismatch: expected {}, found {}",
+                kind.as_str(),
+                actual_kind.as_str()
+            )));
+        }
+        records.remove(index);
+        self.write_records_locked(&records)?;
+        Ok(true)
+    }
+
+    /// Metadata-only listing (including creation/update timestamps)
+    /// under the exclusive lock. Never contains secret values.
+    pub fn list_record_metadata(&self) -> Result<Vec<LocalVaultRecordMeta>, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        Ok(self
+            .read_records_locked()?
+            .iter()
+            .map(local_record_meta)
+            .collect())
+    }
+
+    /// Metadata-only view (including creation/update timestamps) for
+    /// one handle under the exclusive lock. Never contains secret values.
+    pub fn record_metadata(
+        &self,
+        handle: &str,
+    ) -> Result<Option<LocalVaultRecordMeta>, CredentialVaultError> {
+        let _lock = self.acquire_lock()?;
+        self.check_paths()?;
+        Ok(self
+            .read_records_locked()?
+            .iter()
+            .find(|r| r.id == handle)
+            .map(local_record_meta))
     }
 
     /// Append one already-validated record under the lock with a
@@ -1019,6 +1585,17 @@ fn normalize_optional_origin(origin: Option<&str>) -> Result<Option<String>, Cre
     }
 }
 
+fn parse_record_kind(raw: &str) -> Result<VaultKind, CredentialVaultError> {
+    match raw {
+        "login" => Ok(VaultKind::Login),
+        "payment" => Ok(VaultKind::Payment),
+        "address" => Ok(VaultKind::Address),
+        _ => Err(CredentialVaultError::Corrupt(
+            "vault record is malformed".to_string(),
+        )),
+    }
+}
+
 fn record_meta(record: &StoredRecord) -> VaultItemMeta {
     let kind = match record.kind.as_str() {
         "payment" => VaultKind::Payment,
@@ -1034,6 +1611,26 @@ fn record_meta(record: &StoredRecord) -> VaultItemMeta {
         identifier: record.identifier.clone(),
         identifier_type: record.identifier_type.clone(),
         has_otp: record.secret.contains_key("otp_secret"),
+    }
+}
+
+fn local_record_meta(record: &StoredRecord) -> LocalVaultRecordMeta {
+    let kind = match record.kind.as_str() {
+        "payment" => VaultKind::Payment,
+        "address" => VaultKind::Address,
+        _ => VaultKind::Login,
+    };
+    LocalVaultRecordMeta {
+        id: record.id.clone(),
+        kind,
+        label: record.label.clone(),
+        origin: record.origin.clone(),
+        allowed_origins: record.allowed_origins.clone(),
+        identifier: record.identifier.clone(),
+        identifier_type: record.identifier_type.clone(),
+        has_otp: record.secret.contains_key("otp_secret"),
+        created_at: record.created_at.clone(),
+        updated_at: record.updated_at.clone(),
     }
 }
 
@@ -2329,5 +2926,345 @@ mod tests {
             "s3cr3t-Migrate-Happy-9963"
         );
         assert_no_python_vault_files(&profile);
+    }
+
+    #[test]
+    fn vault_local_typed_crud_preserves_created_at_under_lock() {
+        use crate::credential_vault::VaultKind;
+        use crate::credential_vault::local::{
+            AddressInput, LoginInput, PaymentInput, StoredRecord,
+        };
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profile = dir.path().join("profile-a");
+        let vault = open_file(&profile);
+
+        let pw_sentinel = ["pw", "typed", "9971"].join("-");
+        let otp_sentinel = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let card_sentinel = ["4242", "9971", "0000", "4242"].join("-");
+        let cvc_sentinel = "741";
+        let addr_sentinel = "742 Secret Terrace";
+
+        let login_input = LoginInput {
+            label: "  Portal  ".to_string(),
+            origin: "https://Portal.Example.com/login".to_string(),
+            identifier_type: Some("email".to_string()),
+            identifier: "  ada@example.com  ".to_string(),
+            password: secret(&pw_sentinel),
+            otp_secret: Some(secret(otp_sentinel)),
+        };
+        let login_dbg = format!("{login_input:?}");
+        assert!(!login_dbg.contains(&pw_sentinel), "debug leaked password");
+        assert!(!login_dbg.contains(otp_sentinel), "debug leaked otp");
+        let login_meta = vault
+            .add_login_record(login_input)
+            .expect("add login record");
+        assert!(login_meta.has_otp);
+        assert_eq!(
+            login_meta.origin.as_deref(),
+            Some("https://portal.example.com")
+        );
+
+        let payment_input = PaymentInput {
+            label: "Corp Card".to_string(),
+            origin: Some("https://shop.example.com/pay".to_string()),
+            card_number: secret(&card_sentinel),
+            cardholder_name: Some(secret("Ada Lovelace")),
+            exp_month: secret("08"),
+            exp_year: secret("2031"),
+            cvc: secret(cvc_sentinel),
+            billing_postal_code: Some(secret("10001")),
+        };
+        let payment_dbg = format!("{payment_input:?}");
+        assert!(!payment_dbg.contains(&card_sentinel), "debug leaked card");
+        assert!(!payment_dbg.contains(cvc_sentinel), "debug leaked cvc");
+        let payment_meta = vault.add_payment(payment_input).expect("add payment");
+        assert_eq!(payment_meta.kind, VaultKind::Payment);
+
+        let address_input = AddressInput {
+            label: "Home".to_string(),
+            origin: Some("https://shop.example.com".to_string()),
+            address_line1: secret(addr_sentinel),
+            address_line2: Some(secret("Apt 9")),
+            city: secret("Boston"),
+            state: Some(secret("MA")),
+            postal_code: secret("02101"),
+            country: secret("US"),
+        };
+        let address_dbg = format!("{address_input:?}");
+        assert!(!address_dbg.contains(addr_sentinel), "debug leaked address");
+        let address_meta = vault.add_address(address_input).expect("add address");
+        assert_eq!(address_meta.kind, VaultKind::Address);
+
+        let before_login = vault
+            .record_metadata(&login_meta.handle)
+            .expect("login meta")
+            .expect("login present");
+        let before_payment = vault
+            .record_metadata(&payment_meta.handle)
+            .expect("payment meta")
+            .expect("payment present");
+        let before_address = vault
+            .record_metadata(&address_meta.handle)
+            .expect("address meta")
+            .expect("address present");
+        assert!(before_login.updated_at.is_none());
+        assert!(before_payment.updated_at.is_none());
+        assert!(before_address.updated_at.is_none());
+
+        let listed_json =
+            serde_json::to_string(&vault.list_record_metadata().expect("list record meta"))
+                .expect("serialize meta");
+        for sentinel in [
+            pw_sentinel.as_str(),
+            otp_sentinel,
+            card_sentinel.as_str(),
+            cvc_sentinel,
+            addr_sentinel,
+        ] {
+            assert!(!listed_json.contains(sentinel), "metadata leaked secret");
+        }
+
+        // StoredRecord::Debug prints field names only, never values.
+        let rec_dbg = format!(
+            "{:?}",
+            StoredRecord {
+                id: "vault_0123456789ab".to_string(),
+                kind: "login".to_string(),
+                label: "Portal".to_string(),
+                origin: Some("https://portal.example.com".to_string()),
+                allowed_origins: Vec::new(),
+                identifier_type: Some("email".to_string()),
+                identifier: Some("ada@example.com".to_string()),
+                created_at: before_login.created_at.clone(),
+                updated_at: None,
+                secret: BTreeMap::from([("password".to_string(), pw_sentinel.clone())]),
+            }
+        );
+        assert!(rec_dbg.contains("password"), "field name listed");
+        assert!(!rec_dbg.contains(&pw_sentinel), "stored debug leaked value");
+
+        std::thread::sleep(Duration::from_millis(2));
+
+        // Update login: omit password (keep stored), clear otp_secret, change label/origin/identifier.
+        let mut login_patch = BTreeMap::new();
+        login_patch.insert("identifier".to_string(), Some(secret("+48 600 100 200")));
+        login_patch.insert("identifier_type".to_string(), Some(secret("phone")));
+        login_patch.insert("otp_secret".to_string(), Some(secret("  ")));
+        let updated_login = vault
+            .update_login(
+                &login_meta.handle,
+                Some("Portal Renamed"),
+                Some("https://portal2.example.com"),
+                &login_patch,
+            )
+            .expect("update login");
+        assert_eq!(updated_login.label, "Portal Renamed");
+        assert_eq!(
+            updated_login.origin.as_deref(),
+            Some("https://portal2.example.com")
+        );
+        assert_eq!(updated_login.identifier.as_deref(), Some("+48 600 100 200"));
+        assert_eq!(updated_login.identifier_type.as_deref(), Some("phone"));
+        assert!(!updated_login.has_otp);
+
+        // Update payment: omit required fields (kept), remove optional billing_postal_code.
+        let mut payment_patch = BTreeMap::new();
+        payment_patch.insert("billing_postal_code".to_string(), None);
+        let updated_payment = vault
+            .update_payment(
+                &payment_meta.handle,
+                Some("Primary Card"),
+                None,
+                &payment_patch,
+            )
+            .expect("update payment");
+        assert_eq!(updated_payment.label, "Primary Card");
+        assert_eq!(
+            updated_payment.origin.as_deref(),
+            Some("https://shop.example.com")
+        );
+
+        // Update address: clear optional origin and address_line2, update city.
+        let mut address_patch = BTreeMap::new();
+        address_patch.insert("city".to_string(), Some(secret("Cambridge")));
+        address_patch.insert("address_line2".to_string(), Some(secret("")));
+        let updated_address = vault
+            .update_address(&address_meta.handle, None, Some(""), &address_patch)
+            .expect("update address");
+        assert!(updated_address.origin.is_none());
+        assert!(!updated_address.fill_available());
+
+        // Reopen from disk and verify created_at stayed identical and updated_at was recorded.
+        let reopened = open_file(&profile);
+        for (handle, before) in [
+            (&login_meta.handle, &before_login),
+            (&payment_meta.handle, &before_payment),
+            (&address_meta.handle, &before_address),
+        ] {
+            let after = reopened
+                .record_metadata(handle)
+                .expect("reopen meta")
+                .expect("present");
+            assert_eq!(after.created_at, before.created_at, "created_at preserved");
+            assert!(after.updated_at.is_some(), "updated_at recorded");
+            assert_ne!(
+                after.updated_at.as_deref(),
+                Some(before.created_at.as_str())
+            );
+        }
+
+        let login_secret = reopened.resolve(&login_meta.handle).expect("resolve login");
+        assert_eq!(
+            login_secret.get("password").unwrap().expose_secret(),
+            pw_sentinel
+        );
+        assert!(login_secret.get("otp_secret").is_none());
+
+        let payment_secret = reopened
+            .resolve(&payment_meta.handle)
+            .expect("resolve payment");
+        assert_eq!(
+            payment_secret.get("card_number").unwrap().expose_secret(),
+            card_sentinel
+        );
+        assert_eq!(
+            payment_secret.get("cvc").unwrap().expose_secret(),
+            cvc_sentinel
+        );
+        assert!(payment_secret.get("billing_postal_code").is_none());
+
+        let address_secret = reopened
+            .resolve(&address_meta.handle)
+            .expect("resolve address");
+        assert_eq!(
+            address_secret.get("address_line1").unwrap().expose_secret(),
+            addr_sentinel
+        );
+        assert_eq!(
+            address_secret.get("city").unwrap().expose_secret(),
+            "Cambridge"
+        );
+        assert!(address_secret.get("address_line2").is_none());
+
+        // Ciphertext must contain zero secret sentinels (skip the bare
+        // 3-digit `cvc_sentinel` because random hex ciphertext can
+        // contain any 3-digit run by chance).
+        let disk = std::fs::read_to_string(vault_file(&profile)).expect("read ciphertext");
+        assert!(!disk.contains("cvc"), "ciphertext leaked field name");
+        for sentinel in [
+            pw_sentinel.as_str(),
+            otp_sentinel,
+            card_sentinel.as_str(),
+            addr_sentinel,
+        ] {
+            assert!(!disk.contains(sentinel), "ciphertext leaked secret: {sentinel}");
+        }
+
+        // Refuse wrong-kind update, empty required fields, bad otp, bad origin, unknown id,
+        // and wrong-kind remove cleanly without modifying disk.
+        let snapshot_before = std::fs::read(vault_file(&profile)).expect("snapshot");
+        assert!(matches!(
+            reopened.update_login(&payment_meta.handle, Some("Bad"), None, &BTreeMap::new()),
+            Err(CredentialVaultError::InvalidItem(_))
+        ));
+        assert!(matches!(
+            reopened.update_payment(
+                &payment_meta.handle,
+                None,
+                None,
+                &BTreeMap::from([("cvc".to_string(), None)])
+            ),
+            Err(CredentialVaultError::InvalidItem(_))
+        ));
+        assert!(matches!(
+            reopened.update_address(
+                &address_meta.handle,
+                None,
+                None,
+                &BTreeMap::from([("postal_code".to_string(), Some(secret("   ")))])
+            ),
+            Err(CredentialVaultError::InvalidItem(_))
+        ));
+        assert!(matches!(
+            reopened.update_login(
+                &login_meta.handle,
+                None,
+                None,
+                &BTreeMap::from([("password".to_string(), Some(secret("")))])
+            ),
+            Err(CredentialVaultError::InvalidItem(_))
+        ));
+        assert!(matches!(
+            reopened.update_login(&login_meta.handle, None, Some(""), &BTreeMap::new()),
+            Err(CredentialVaultError::InvalidOrigin(_))
+        ));
+        let bad_otp_err = reopened
+            .update_login(
+                &login_meta.handle,
+                None,
+                None,
+                &BTreeMap::from([("otp_secret".to_string(), Some(secret("not!base32")))]),
+            )
+            .expect_err("bad otp must fail");
+        assert!(!bad_otp_err.to_string().contains("not!base32"));
+        assert!(matches!(
+            reopened.update_item("vault_unknown000", Some("Nope"), None, &BTreeMap::new()),
+            Err(CredentialVaultError::NotFound(_))
+        ));
+        assert!(matches!(
+            reopened.add_login_record(LoginInput {
+                label: "Bad".to_string(),
+                origin: "https://example.com".to_string(),
+                identifier_type: Some("badge".to_string()),
+                identifier: "ada".to_string(),
+                password: secret("pw-ok"),
+                otp_secret: None,
+            }),
+            Err(CredentialVaultError::InvalidItem(_))
+        ));
+        assert!(matches!(
+            reopened.remove_item_of_kind(VaultKind::Login, &payment_meta.handle),
+            Err(CredentialVaultError::InvalidItem(_))
+        ));
+        assert_eq!(
+            std::fs::read(vault_file(&profile)).expect("snapshot after refusals"),
+            snapshot_before
+        );
+
+        // Copying ciphertext + key into another profile fails AAD binding cleanly.
+        let other = dir.path().join("profile-b");
+        std::fs::create_dir_all(vault_dir(&other)).expect("other vault dir");
+        std::fs::copy(vault_file(&profile), vault_file(&other)).expect("copy ciphertext");
+        std::fs::copy(key_file(&profile), key_file(&other)).expect("copy key");
+        assert!(matches!(
+            open_file_err(&other),
+            CredentialVaultError::Corrupt(_)
+        ));
+
+        // Exact-kind remove deletes all three records.
+        assert!(
+            reopened
+                .remove_item_of_kind(VaultKind::Login, &login_meta.handle)
+                .expect("remove login")
+        );
+        assert!(
+            reopened
+                .remove_item_of_kind(VaultKind::Payment, &payment_meta.handle)
+                .expect("remove payment")
+        );
+        assert!(
+            reopened
+                .remove_item_of_kind(VaultKind::Address, &address_meta.handle)
+                .expect("remove address")
+        );
+        assert!(
+            reopened
+                .list_record_metadata()
+                .expect("empty list")
+                .is_empty()
+        );
     }
 }

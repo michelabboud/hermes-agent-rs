@@ -9,6 +9,7 @@
 //! owns no database file; all state is in memory (hard constraint 1).
 
 pub mod connection_ops;
+pub mod vault;
 
 use crate::inventory::SERVER_REQUEST_METHODS;
 use serde_json::{Map, Value, json};
@@ -821,6 +822,7 @@ pub struct AppState {
     config: Config,
     epoch: String,
     profile: Option<String>,
+    vault: Option<Arc<dyn vault::VaultRpcBackend>>,
 }
 
 fn now_epoch_seconds() -> f64 {
@@ -846,7 +848,16 @@ impl AppState {
             config,
             epoch: uuid::Uuid::new_v4().simple().to_string(),
             profile: None,
+            vault: None,
         }
+    }
+
+    /// Attach an injected credential-vault RPC backend for desktop
+    /// Settings vault handlers (`vault.list`, `vault.sources`,
+    /// `vault.add`, `vault.update`, `vault.remove`).
+    pub fn with_vault_backend(mut self, backend: Arc<dyn vault::VaultRpcBackend>) -> Self {
+        self.vault = Some(backend);
+        self
     }
 
     /// Bind this gateway instance to one served profile name. RPC

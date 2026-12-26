@@ -226,6 +226,11 @@ fn dispatch_method(
         "connection.respond" => connection_respond(method, params, state, caller),
         "connectors.operation.status" => connectors_operation_status(method, params, state, caller),
         "connectors.operation.wake" => connectors_operation_wake(method, params, state, caller),
+        "vault.list" => vault_list(method, params, state, caller),
+        "vault.sources" => vault_sources(method, params, state, caller),
+        "vault.add" => vault_add(method, params, state, caller),
+        "vault.update" => vault_update(method, params, state, caller),
+        "vault.remove" => vault_remove(method, params, state, caller),
         _ if method.starts_with("plugin.") => Err(not_implemented(method)),
         _ if is_inventoried(method) => Err(not_implemented(method)),
         _ => Err(unknown_method(method)),
@@ -1085,6 +1090,64 @@ fn connectors_operation_wake(
     reject_extra(method, params, &["owner", "op_id", "profile"])?;
     state.check_profile(params.get("profile"))?;
     state.wake_connection_op(caller, params)
+}
+
+fn vault_list(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(method, params, &["profile"])?;
+    state.vault_list(caller, params)
+}
+
+fn vault_sources(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(method, params, &["profile"])?;
+    state.vault_sources(caller, params)
+}
+
+fn vault_add(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(
+        method,
+        params,
+        &["profile", "kind", "label", "origin", "secret"],
+    )?;
+    state.vault_add(caller, params)
+}
+
+fn vault_update(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(
+        method,
+        params,
+        &["profile", "id", "label", "origin", "secret"],
+    )?;
+    state.vault_update(caller, params)
+}
+
+fn vault_remove(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(method, params, &["profile", "id", "confirm"])?;
+    state.vault_remove(caller, params)
 }
 
 #[cfg(test)]
