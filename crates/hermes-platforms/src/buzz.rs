@@ -15,6 +15,7 @@ use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdap
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Platform id for this adapter.
 pub const PLATFORM: &str = "buzz";
@@ -43,21 +44,82 @@ pub trait BuzzCliTransport: Send + Sync {
     async fn run(&self, args: &[String], stdin: &str) -> Result<CliOutput, String>;
 }
 
+/// Scoped-transport deadline covering stdin write, both output
+/// drains and the final wait (plan P03-15a).
+const SCOPED_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Per-stream output cap for the scoped transport (1 MiB).
+const MAX_SCOPED_OUTPUT_BYTES: usize = 1024 * 1024;
+
+const ERR_BUZZ_SPAWN: &str = "buzz CLI spawn failed";
+const ERR_BUZZ_TIMEOUT: &str = "buzz CLI timed out";
+const ERR_BUZZ_OUTPUT_LIMIT: &str = "buzz CLI output exceeded 1 MiB limit";
+const ERR_BUZZ_FAILED: &str = "buzz CLI failed";
+
+/// Credentials and endpoint handed to a scoped child through its
+/// environment only (Python `_resolve_private_key`/`_resolve_auth_tag`
+/// values, resolved by the caller).
+struct ScopedBuzzEnv {
+    relay: String,
+    key: String,
+    auth_tag: Option<String>,
+}
+
 /// Production transport spawning the real `buzz` binary from
 /// `BUZZ_CLI_PATH` (or `buzz` on PATH).
 pub struct CommandBuzzTransport {
     binary: String,
+    scope: Option<ScopedBuzzEnv>,
+    deadline: Duration,
 }
 
 impl CommandBuzzTransport {
-    /// Transport using the given binary path.
+    /// Legacy transport using the given binary path.
+    ///
+    /// The child inherits the full parent environment and output is
+    /// unbounded, matching the pre-scoped behaviour for old callers.
+    /// This constructor must not be used by the gateway to carry
+    /// credentials: use [`CommandBuzzTransport::scoped`], which is
+    /// the only gateway constructor.
     pub fn new(binary: impl Into<String>) -> Self {
         Self {
             binary: binary.into(),
+            scope: None,
+            deadline: SCOPED_DEADLINE,
         }
     }
 
-    /// Transport resolving `BUZZ_CLI_PATH`/`buzz` like Python.
+    /// Scoped gateway transport (plan P03-15a).
+    ///
+    /// The child is spawned directly (never through a shell) with
+    /// `env_clear`, plus `PATH` only when `binary` is a PATH-based
+    /// name (an absolute or relative path needs no `PATH`; prefer an
+    /// absolute configured executable for nonstandard installs), plus
+    /// `BUZZ_RELAY_URL`, `BUZZ_PRIVATE_KEY` and, when present,
+    /// `BUZZ_AUTH_TAG`. Plaintext is supplied through piped stdin.
+    /// Output on each stream is capped at 1 MiB, the whole exchange
+    /// has a 30 s deadline, and errors are fixed strings that never
+    /// include stdout, stderr, the key, or argv content.
+    pub fn scoped(binary: String, relay: String, key: String, auth_tag: Option<String>) -> Self {
+        Self {
+            binary,
+            scope: Some(ScopedBuzzEnv {
+                relay,
+                key,
+                auth_tag,
+            }),
+            deadline: SCOPED_DEADLINE,
+        }
+    }
+
+    /// Whether this transport carries the scoped gateway environment.
+    pub fn is_scoped(&self) -> bool {
+        self.scope.is_some()
+    }
+
+    /// Legacy transport resolving `BUZZ_CLI_PATH`/`buzz` like Python
+    /// (`_configured_cli_path`). Ambient environment only; see
+    /// [`CommandBuzzTransport::new`].
     pub fn from_env() -> Self {
         Self::new(resolve_setting(None, "BUZZ_CLI_PATH", "buzz"))
     }
@@ -69,9 +131,62 @@ impl Default for CommandBuzzTransport {
     }
 }
 
+/// A binary with no path separator is looked up on `PATH`.
+fn is_path_based(binary: &str) -> bool {
+    !binary.contains('/') && !binary.contains('\\')
+}
+
+enum DrainError {
+    Limited,
+    Io,
+}
+
+async fn drain_bounded<R>(mut reader: R) -> Result<Vec<u8>, DrainError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await.map_err(|_| DrainError::Io)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len() + n > MAX_SCOPED_OUTPUT_BYTES {
+            return Err(DrainError::Limited);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+async fn write_scoped_stdin(
+    mut stdin: tokio::process::ChildStdin,
+    bytes: Vec<u8>,
+) -> Result<(), ()> {
+    use tokio::io::AsyncWriteExt;
+    stdin.write_all(&bytes).await.map_err(|_| ())?;
+    let _ = stdin.shutdown().await;
+    Ok(())
+}
+
+async fn kill_and_reap(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 #[async_trait]
 impl BuzzCliTransport for CommandBuzzTransport {
     async fn run(&self, args: &[String], stdin: &str) -> Result<CliOutput, String> {
+        match &self.scope {
+            Some(scope) => self.run_scoped(scope, args, stdin).await,
+            None => self.run_legacy(args, stdin).await,
+        }
+    }
+}
+
+impl CommandBuzzTransport {
+    async fn run_legacy(&self, args: &[String], stdin: &str) -> Result<CliOutput, String> {
         use tokio::io::AsyncWriteExt;
         let mut child = tokio::process::Command::new(&self.binary)
             .args(args)
@@ -92,6 +207,138 @@ impl BuzzCliTransport for CommandBuzzTransport {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+
+    async fn run_scoped(
+        &self,
+        scope: &ScopedBuzzEnv,
+        args: &[String],
+        stdin: &str,
+    ) -> Result<CliOutput, String> {
+        let mut command = tokio::process::Command::new(&self.binary);
+        command
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .env_clear();
+        if is_path_based(&self.binary)
+            && let Some(path) = std::env::var_os("PATH")
+        {
+            command.env("PATH", path);
+        }
+        command
+            .env("BUZZ_RELAY_URL", &scope.relay)
+            .env("BUZZ_PRIVATE_KEY", &scope.key);
+        if let Some(auth_tag) = &scope.auth_tag {
+            command.env("BUZZ_AUTH_TAG", auth_tag);
+        }
+        let mut child = command.spawn().map_err(|_| ERR_BUZZ_SPAWN.to_owned())?;
+        let (Some(child_stdin), Some(child_stdout), Some(child_stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            kill_and_reap(&mut child).await;
+            return Err(ERR_BUZZ_FAILED.to_owned());
+        };
+        let mut write_task =
+            tokio::spawn(write_scoped_stdin(child_stdin, stdin.as_bytes().to_vec()));
+        let mut stdout_task = tokio::spawn(drain_bounded(child_stdout));
+        let mut stderr_task = tokio::spawn(drain_bounded(child_stderr));
+
+        enum RunFail {
+            Limited,
+            Failed,
+        }
+
+        let collect = async {
+            let mut write_done = false;
+            let mut stdout_result: Option<Result<Vec<u8>, DrainError>> = None;
+            let mut stderr_result: Option<Result<Vec<u8>, DrainError>> = None;
+            loop {
+                if write_done && stdout_result.is_some() && stderr_result.is_some() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    r = &mut write_task, if !write_done => {
+                        write_done = true;
+                        // A broken stdin pipe (child exited early) is
+                        // judged by the exit status and drained output,
+                        // matching the legacy write-and-ignore behaviour.
+                        let _ = r;
+                    }
+                    r = &mut stdout_task, if stdout_result.is_none() => {
+                        let result = match r {
+                            Ok(result) => result,
+                            Err(_) => Err(DrainError::Io),
+                        };
+                        if matches!(result, Err(DrainError::Limited)) {
+                            return Err(RunFail::Limited);
+                        }
+                        stdout_result = Some(result);
+                    }
+                    r = &mut stderr_task, if stderr_result.is_none() => {
+                        let result = match r {
+                            Ok(result) => result,
+                            Err(_) => Err(DrainError::Io),
+                        };
+                        if matches!(result, Err(DrainError::Limited)) {
+                            return Err(RunFail::Limited);
+                        }
+                        stderr_result = Some(result);
+                    }
+                }
+            }
+            let stdout = stdout_result
+                .expect("loop exit requires stdout result")
+                .map_err(|_| RunFail::Failed)?;
+            let stderr = stderr_result
+                .expect("loop exit requires stderr result")
+                .map_err(|_| RunFail::Failed)?;
+            let status = child.wait().await.map_err(|_| RunFail::Failed)?;
+            Ok::<(Vec<u8>, Vec<u8>, std::process::ExitStatus), RunFail>((stdout, stderr, status))
+        };
+
+        let deadline = tokio::time::Instant::now() + self.deadline;
+        let outcome = tokio::time::timeout_at(deadline, collect).await;
+        // On every non-success path the tasks are stopped and the
+        // owned child is killed and reaped before returning. On the
+        // success path all tasks have completed and the child was
+        // waited on inside `collect`.
+        match outcome {
+            Ok(Ok((stdout, stderr, status))) => {
+                if !status.success() {
+                    return Err(ERR_BUZZ_FAILED.to_owned());
+                }
+                Ok(CliOutput {
+                    code: status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr).into_owned(),
+                })
+            }
+            Ok(Err(RunFail::Limited)) => {
+                write_task.abort();
+                stdout_task.abort();
+                stderr_task.abort();
+                kill_and_reap(&mut child).await;
+                Err(ERR_BUZZ_OUTPUT_LIMIT.to_owned())
+            }
+            Ok(Err(RunFail::Failed)) => {
+                write_task.abort();
+                stdout_task.abort();
+                stderr_task.abort();
+                kill_and_reap(&mut child).await;
+                Err(ERR_BUZZ_FAILED.to_owned())
+            }
+            Err(_) => {
+                write_task.abort();
+                stdout_task.abort();
+                stderr_task.abort();
+                kill_and_reap(&mut child).await;
+                Err(ERR_BUZZ_TIMEOUT.to_owned())
+            }
+        }
     }
 }
 
@@ -558,6 +805,220 @@ mod tests {
 
     fn json_str_value() -> Value {
         Value::String("nope".to_owned())
+    }
+
+    const FIXTURE_SCRIPT: &str = r#"#!/bin/sh
+mode="$1"
+case "$mode" in
+  env)
+    text=""
+    line=""
+    while IFS= read -r line || [ -n "$line" ]; do text="$text$line"; line=""; done
+    printf '{"accepted":true,"event_id":"evt-env","relay":"%s","key":"%s","tag":"%s","path":"%s","home":"%s","marker":"%s","stdin":"%s"}\n' "$BUZZ_RELAY_URL" "$BUZZ_PRIVATE_KEY" "$BUZZ_AUTH_TAG" "$PATH" "$HOME" "$SOME_PARENT_SECRET_MARKER" "$text"
+    ;;
+  big-stdout|big-stderr)
+    s="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    while [ "${#s}" -lt 2097152 ]; do s="$s$s"; done
+    if [ "$mode" = "big-stdout" ]; then printf %s "$s"; else printf %s "$s" >&2; fi
+    ;;
+  fail)
+    printf %s "fixture-stderr-secret" >&2
+    exit 3
+    ;;
+  sleep)
+    printf %s "$$" > "$2"
+    exec /bin/sleep 60
+    ;;
+esac
+"#;
+
+    fn write_buzz_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-buzz-fixture-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let script = dir.join("buzz-fixture");
+        std::fs::write(&script, FIXTURE_SCRIPT).expect("fixture script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture chmod");
+        (dir, script)
+    }
+
+    #[tokio::test]
+    async fn buzz_child_env_and_output_are_bounded() {
+        let (dir, script) = write_buzz_fixture();
+        let binary = script.to_string_lossy().into_owned();
+        let relay = "wss://relay.example.invalid".to_owned();
+        let key = "dummy-scoped-key".to_owned();
+        // SAFETY: this test owns the marker var; no other test reads it.
+        unsafe { std::env::set_var("SOME_PARENT_SECRET_MARKER", "marker-should-not-leak") };
+
+        // Selected env and stdin text arrive; unrelated parent env
+        // (marker, HOME) and PATH (absolute binary) do not.
+        let transport = CommandBuzzTransport::scoped(
+            binary.clone(),
+            relay.clone(),
+            key.clone(),
+            Some("dummy-tag".to_owned()),
+        );
+        assert!(transport.is_scoped());
+        let out = transport
+            .run(&["env".to_owned()], "hello buzz")
+            .await
+            .expect("env fixture runs");
+        assert_eq!(out.code, 0, "fixture stdout: {}", out.stdout);
+        assert!(
+            out.stdout
+                .contains(r#""relay":"wss://relay.example.invalid""#),
+            "got: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(r#""key":"dummy-scoped-key""#),
+            "got: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(r#""tag":"dummy-tag""#),
+            "got: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(r#""stdin":"hello buzz""#),
+            "got: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(r#""marker":"""#),
+            "marker leaked: {}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("marker-should-not-leak"));
+        assert!(
+            out.stdout.contains(r#""home":"""#),
+            "HOME leaked: {}",
+            out.stdout
+        );
+        // A shell fixture gains the interpreter's default PATH when
+        // none is passed, so assert the parent PATH itself is absent.
+        let parent_path = std::env::var("PATH").unwrap_or_default();
+        if !parent_path.is_empty() {
+            assert!(
+                !out.stdout.contains(&parent_path),
+                "parent PATH leaked: {}",
+                out.stdout
+            );
+        }
+        assert_eq!(parse_send_receipt(&out.stdout).expect("receipt"), "evt-env");
+
+        // Optional auth tag stays absent when not configured.
+        let no_tag = CommandBuzzTransport::scoped(binary.clone(), relay.clone(), key.clone(), None);
+        let out = no_tag
+            .run(&["env".to_owned()], "hello buzz")
+            .await
+            .expect("env fixture without tag runs");
+        assert!(out.stdout.contains(r#""tag":"""#), "got: {}", out.stdout);
+
+        // A PATH-based binary name gets the parent PATH forwarded.
+        let original_path = std::env::var_os("PATH");
+        let mut path_value = dir.as_os_str().to_owned();
+        if let Some(orig) = &original_path {
+            path_value.push(":");
+            path_value.push(orig);
+        }
+        // SAFETY: PATH is restored below before this test returns.
+        unsafe { std::env::set_var("PATH", &path_value) };
+        let path_transport = CommandBuzzTransport::scoped(
+            "buzz-fixture".to_owned(),
+            relay.clone(),
+            key.clone(),
+            None,
+        );
+        let path_out = path_transport.run(&["env".to_owned()], "hello buzz").await;
+        // SAFETY: same owned PATH restore as above.
+        unsafe {
+            match &original_path {
+                Some(orig) => std::env::set_var("PATH", orig),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        let path_out = path_out.expect("PATH-based fixture runs");
+        assert_eq!(path_out.code, 0, "fixture stdout: {}", path_out.stdout);
+        assert!(
+            path_out
+                .stdout
+                .contains(&dir.to_string_lossy().into_owned()),
+            "forwarded PATH missing fixture dir: {}",
+            path_out.stdout
+        );
+
+        // Over-1MiB output on either stream is a fixed redacted refusal.
+        for mode in ["big-stdout", "big-stderr"] {
+            let err = transport
+                .run(&[mode.to_owned()], "x")
+                .await
+                .expect_err("over-1MiB output must be refused");
+            assert_eq!(err, ERR_BUZZ_OUTPUT_LIMIT, "mode {mode}");
+            assert!(!err.contains(&key), "mode {mode} leaked key: {err}");
+            assert!(!err.contains('a'));
+        }
+
+        // Non-zero exit never surfaces stderr or the key.
+        let err = transport
+            .run(&["fail".to_owned()], "x")
+            .await
+            .expect_err("failing fixture must error");
+        assert_eq!(err, ERR_BUZZ_FAILED);
+        assert!(!err.contains("fixture-stderr-secret"));
+        assert!(!err.contains(&key));
+
+        // Spawn failure is a fixed redacted refusal.
+        let missing = CommandBuzzTransport::scoped(
+            "/nonexistent/buzz-fixture-missing".to_owned(),
+            relay.clone(),
+            key.clone(),
+            None,
+        );
+        let err = missing
+            .run(&["env".to_owned()], "x")
+            .await
+            .expect_err("missing binary must error");
+        assert_eq!(err, ERR_BUZZ_SPAWN);
+        assert!(!err.contains("/nonexistent"));
+
+        // Timed-out child is killed and reaped.
+        let pid_file = dir.join("sleep.pid");
+        let mut sleeper =
+            CommandBuzzTransport::scoped(binary.clone(), relay.clone(), key.clone(), None);
+        sleeper.deadline = Duration::from_millis(300);
+        let err = sleeper
+            .run(
+                &["sleep".to_owned(), pid_file.to_string_lossy().into_owned()],
+                "x",
+            )
+            .await
+            .expect_err("sleeping fixture must time out");
+        assert_eq!(err, ERR_BUZZ_TIMEOUT);
+        assert!(!err.contains(&key));
+        let pid_text = std::fs::read_to_string(&pid_file).expect("fixture wrote pid");
+        let pid: u32 = pid_text.trim().parse().expect("fixture pid");
+        let reaped = tokio::time::timeout(Duration::from_secs(3), async {
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(reaped.is_ok(), "timed-out child {pid} was not reaped");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        // SAFETY: same owned marker var as above.
+        unsafe { std::env::remove_var("SOME_PARENT_SECRET_MARKER") };
     }
 
     #[tokio::test]
