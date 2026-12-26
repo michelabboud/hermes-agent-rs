@@ -343,6 +343,12 @@ pub fn build_agent_card(opts: &AgentCardOptions<'_>) -> Value {
     card
 }
 
+/// Default agent display name advertised in A2A Agent Cards.
+pub const DEFAULT_AGENT_NAME: &str = "Hermes Agent";
+/// Default agent description advertised in A2A Agent Cards.
+pub const DEFAULT_AGENT_DESCRIPTION: &str =
+    "Hermes Agent — a general-purpose agent reachable over A2A.";
+
 /// A2A adapter configuration.
 #[derive(Debug, Clone, Default)]
 pub struct A2aConfig {
@@ -350,6 +356,8 @@ pub struct A2aConfig {
     pub agent_name: Option<String>,
     /// Public base URL for cards.
     pub base_url: Option<String>,
+    /// Human description for cards.
+    pub agent_description: Option<String>,
 }
 
 impl A2aConfig {
@@ -361,9 +369,14 @@ impl A2aConfig {
             agent_name: Some(crate::common::resolve_setting(
                 None,
                 "A2A_AGENT_NAME",
-                "Hermes Agent",
+                DEFAULT_AGENT_NAME,
             )),
             base_url: Some(crate::common::resolve_setting(None, "A2A_PUBLIC_URL", "")),
+            agent_description: Some(crate::common::resolve_setting(
+                None,
+                "A2A_AGENT_DESCRIPTION",
+                DEFAULT_AGENT_DESCRIPTION,
+            )),
         }
     }
 }
@@ -448,12 +461,37 @@ impl A2aAdapter {
             .agent_name
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Hermes Agent");
+            .unwrap_or(DEFAULT_AGENT_NAME);
         let url = self.config.base_url.as_deref().unwrap_or("");
+        let description = self.config.agent_description.as_deref().unwrap_or("");
         build_agent_card(&AgentCardOptions {
             name,
             url,
+            description,
+            streaming: false,
+            push_notifications: false,
             ..Default::default()
+        })
+    }
+
+    /// Authenticated unary Agent Card advertising bearer authentication,
+    /// empty default skills, and no streaming or push notifications.
+    pub fn authenticated_agent_card(&self, url: &str, description: &str) -> Value {
+        let name = self
+            .config
+            .agent_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_AGENT_NAME);
+        build_agent_card(&AgentCardOptions {
+            name,
+            url,
+            description,
+            skills: &[],
+            streaming: false,
+            push_notifications: false,
+            auth_required: true,
+            tenant: "",
         })
     }
 
@@ -863,6 +901,22 @@ mod tests {
         });
         assert!(open.get("securitySchemes").is_none());
         assert!(open["supportedInterfaces"][0].get("tenant").is_none());
+
+        let adapter = A2aAdapter::new(A2aConfig {
+            agent_name: Some("Hermes Peer".to_owned()),
+            base_url: Some("https://a.test/webhooks/a2a/default".to_owned()),
+            agent_description: Some("Unary peer".to_owned()),
+        });
+        let auth_card =
+            adapter.authenticated_agent_card("https://a.test/webhooks/a2a/default", "Unary peer");
+        assert_eq!(auth_card["name"], "Hermes Peer");
+        assert_eq!(auth_card["description"], "Unary peer");
+        assert_eq!(auth_card["url"], "https://a.test/webhooks/a2a/default");
+        assert_eq!(auth_card["capabilities"]["streaming"], false);
+        assert_eq!(auth_card["capabilities"]["pushNotifications"], false);
+        assert_eq!(auth_card["skills"], json!([]));
+        assert_eq!(auth_card["securitySchemes"]["bearer"]["scheme"], "bearer");
+        assert_eq!(auth_card["security"], json!([{ "bearer": [] }]));
     }
 
     #[tokio::test]

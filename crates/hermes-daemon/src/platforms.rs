@@ -56,6 +56,7 @@ pub use crate::chat_access::{DmRule, ReplyMode};
 use crate::cron_ticker::ProfileInfo;
 use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
+pub mod a2a;
 pub mod bluebubbles;
 pub mod buzz;
 pub mod discord;
@@ -115,6 +116,7 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 /// Every converted platform, keyed by its platform id. Adding a platform
 /// is one module and one tuple here; nothing else switches on platform.
 pub const FACTORIES: &[(&str, Factory)] = &[
+    ("a2a", a2a::build),
     ("bluebubbles", bluebubbles::build),
     ("buzz", buzz::build),
     ("discord", discord::build),
