@@ -1292,6 +1292,7 @@ mod tests {
     use serde_json::json;
     use tokio::sync::Notify;
 
+    #[cfg(unix)]
     use super::super::approvals::EXPIRED_BUTTON_TEXT;
     use super::*;
     use crate::chat_access::{DmRule, ReplyMode};
@@ -1315,6 +1316,7 @@ mod tests {
     /// What the model answers to one request.
     enum Step {
         Say(&'static str),
+        #[cfg_attr(not(unix), allow(dead_code))]
         Call(&'static str, Value),
         /// Announce the request and answer once released.
         Hold(&'static str),
@@ -1387,6 +1389,7 @@ mod tests {
     type Plan = Box<dyn Fn(usize, &mut Event) -> Result<(), AdapterError> + Send + Sync>;
 
     /// A prompt with controls, as the platform shows it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[derive(Clone)]
     struct Card {
         route: Route,
@@ -1880,6 +1883,7 @@ mod tests {
 
     // ---------------------------------------------------------- verdicts
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn foreign_choice_cannot_resolve() {
         let rig = rig(vec![]).await;
@@ -2288,6 +2292,7 @@ mod tests {
 
     // ---------------------------------------------------------- controls
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn intake_approval_while_the_turn_waits() {
         let rig = rig(vec![]).await;

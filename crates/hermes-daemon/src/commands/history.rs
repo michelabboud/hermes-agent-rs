@@ -1672,9 +1672,13 @@ mod tests {
         let (doc, image) = (rig.cached("1-document.pdf"), rig.cached("2-image.png"));
         let outside = rig.home.path().canonicalize().unwrap().join("secret.txt");
         std::fs::write(&outside, b"secret").unwrap();
-        let link = rig.cached("3-link.pdf");
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(unix)]
+        let link = {
+            let link = rig.cached("3-link.pdf");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            link
+        };
         let file = |path: &Path| {
             format!(
                 "[Attached document: {} (application/pdf, 4 bytes)]",
@@ -1689,7 +1693,11 @@ mod tests {
 
         // Outside the chat media cache, behind a link, or gone.
         let gone = doc.with_file_name("9-gone.pdf");
-        for lost in [&outside, &link, &gone] {
+        #[cfg(unix)]
+        let lost_paths = [&outside, &link, &gone];
+        #[cfg(not(unix))]
+        let lost_paths = [&outside, &gone];
+        for lost in lost_paths {
             let text = format!("Read\n{}\n{}", file(lost), file(&doc));
             rig.seed(&sid, "telegram", &[("user", &text), ("assistant", "ok")]);
             assert_eq!(

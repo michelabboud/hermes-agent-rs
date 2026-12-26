@@ -433,6 +433,7 @@ mod confined {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
 
@@ -516,8 +517,10 @@ mod tests {
         );
         let meta = fs::symlink_metadata(&log).expect("log metadata");
         assert!(meta.is_file());
+        #[cfg(unix)]
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(names(&alpha.dir), vec!["logs".to_owned()]);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(alpha.dir.join("logs"))
                 .expect("logs dir")
@@ -566,6 +569,7 @@ mod tests {
             !backup.contains("chunk-024"),
             "newest content not in backup"
         );
+        #[cfg(unix)]
         for name in [format!("{TASK}.log"), format!("{TASK}.log.1")] {
             assert_eq!(
                 fs::metadata(logs.join(name)).expect("meta").mode() & 0o777,
@@ -616,40 +620,45 @@ mod tests {
         // (5) A symlinked log file, a symlinked logs directory, a
         // symlinked backup at rotation and an unsafe task id are
         // refused and the targets stay untouched.
-        let sym = board_in(tmp.path(), "symlinks");
-        let victim = tmp.path().join("victim.txt");
-        fs::write(&victim, "precious").expect("victim");
-        fs::create_dir_all(sym.dir.join("logs")).expect("logs");
-        symlink(&victim, log_path(&sym, &format!("{TASK}.log"))).expect("symlink log");
-        let error = append_worker_log(&sym, TASK, 1, "pwned").expect_err("symlinked log refused");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
-        assert_eq!(fs::read_to_string(&victim).expect("victim"), "precious");
+        #[cfg(unix)]
+        {
+            let sym = board_in(tmp.path(), "symlinks");
+            let victim = tmp.path().join("victim.txt");
+            fs::write(&victim, "precious").expect("victim");
+            fs::create_dir_all(sym.dir.join("logs")).expect("logs");
+            symlink(&victim, log_path(&sym, &format!("{TASK}.log"))).expect("symlink log");
+            let error =
+                append_worker_log(&sym, TASK, 1, "pwned").expect_err("symlinked log refused");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(fs::read_to_string(&victim).expect("victim"), "precious");
 
-        let sym_dir = board_in(tmp.path(), "symdir");
-        let elsewhere = tmp.path().join("elsewhere");
-        fs::create_dir_all(&elsewhere).expect("elsewhere");
-        symlink(&elsewhere, sym_dir.dir.join("logs")).expect("symlink logs dir");
-        let error = append_worker_log(&sym_dir, TASK, 1, "pwned").expect_err("symlinked dir");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
-        assert!(
-            names(&elsewhere).is_empty(),
-            "nothing written through the link"
-        );
+            let sym_dir = board_in(tmp.path(), "symdir");
+            let elsewhere = tmp.path().join("elsewhere");
+            fs::create_dir_all(&elsewhere).expect("elsewhere");
+            symlink(&elsewhere, sym_dir.dir.join("logs")).expect("symlink logs dir");
+            let error = append_worker_log(&sym_dir, TASK, 1, "pwned").expect_err("symlinked dir");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+            assert!(
+                names(&elsewhere).is_empty(),
+                "nothing written through the link"
+            );
 
-        let sym_bak = board_in(tmp.path(), "symbak");
-        let logs = sym_bak.dir.join("logs");
-        fs::create_dir_all(&logs).expect("logs");
-        let full = "z".repeat(usize::try_from(WORKER_LOG_CAP_BYTES).expect("cap fits") - 10);
-        fs::write(logs.join(format!("{TASK}.log")), &full).expect("full log");
-        symlink(&victim, logs.join(format!("{TASK}.log.1"))).expect("symlink backup");
-        let error = append_worker_log(&sym_bak, TASK, 1, "rotate me please").expect_err("backup");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
-        assert_eq!(fs::read_to_string(&victim).expect("victim"), "precious");
-        assert_eq!(
-            fs::read_to_string(logs.join(format!("{TASK}.log"))).expect("log intact"),
-            full,
-            "the current log is not rotated away when the backup is refused"
-        );
+            let sym_bak = board_in(tmp.path(), "symbak");
+            let logs = sym_bak.dir.join("logs");
+            fs::create_dir_all(&logs).expect("logs");
+            let full = "z".repeat(usize::try_from(WORKER_LOG_CAP_BYTES).expect("cap fits") - 10);
+            fs::write(logs.join(format!("{TASK}.log")), &full).expect("full log");
+            symlink(&victim, logs.join(format!("{TASK}.log.1"))).expect("symlink backup");
+            let error =
+                append_worker_log(&sym_bak, TASK, 1, "rotate me please").expect_err("backup");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(fs::read_to_string(&victim).expect("victim"), "precious");
+            assert_eq!(
+                fs::read_to_string(logs.join(format!("{TASK}.log"))).expect("log intact"),
+                full,
+                "the current log is not rotated away when the backup is refused"
+            );
+        }
 
         let unsafe_ids = ["", "..", "../escape", "a/b", ".hidden", "t 1", "t\0x"];
         let safe_board = board_in(tmp.path(), "unsafe-ids");

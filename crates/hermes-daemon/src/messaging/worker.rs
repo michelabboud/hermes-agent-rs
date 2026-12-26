@@ -1545,6 +1545,7 @@ mod tests {
 
     use super::*;
     use crate::chat_access::ReplyMode;
+    #[cfg(unix)]
     use crate::commands::{Command, Effect};
     use crate::cron_ticker::ProfileInfo;
     use crate::delivery::{Outbox, Part};
@@ -2002,8 +2003,6 @@ mod tests {
         // Nothing else is.
         let secret = home.join("cache/secret.png");
         std::fs::write(&secret, PNG).unwrap();
-        let link = home.join("cache/generated/images/link.png");
-        std::os::unix::fs::symlink(&secret, &link).unwrap();
         let named = |path: &Path| json!({"success": true, "image": path}).to_string();
         let url = json!({"success": true, "image": "https://example.com/cat.png"});
         let failed = json!({"success": false, "image": image});
@@ -2017,7 +2016,6 @@ mod tests {
             ("image_generate", false, video.to_string()),
             ("video_generate", false, video.to_string()),
             ("image_generate", false, named(&secret)),
-            ("image_generate", false, named(&link)),
             ("image_generate", false, named(&home.join("gone.png"))),
             (
                 "image_generate",
@@ -2026,6 +2024,17 @@ mod tests {
             ),
         ] {
             assert_eq!(observe(tool, is_error, &result), [], "{tool}: {result}");
+        }
+        #[cfg(unix)]
+        {
+            let link = home.join("cache/generated/images/link.png");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let link_result = named(&link);
+            assert_eq!(
+                observe("image_generate", false, &link_result),
+                [],
+                "image_generate: {link_result}"
+            );
         }
     }
 
@@ -2456,6 +2465,7 @@ mod tests {
         assert_eq!(rig.states(), ["done", "done", "failed"]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worker_approval_reaches_the_turn_and_yolo_skips_it() {
         let config = "platforms:\n  telegram:\n    extra:\n      allow_admin_from: [71]\n";
