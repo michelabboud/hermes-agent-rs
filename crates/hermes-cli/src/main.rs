@@ -21612,6 +21612,80 @@ fn tui_gateway_set_session_title(
     Ok(Some(trimmed.to_owned()))
 }
 
+/// Optional display metadata from `<profile_home>/profile.yaml`
+/// (`description`, `display_name`, `previous_names`). Never follows
+/// symlinks and degrades missing/unreadable/malformed files to empty
+/// defaults.
+fn tui_gateway_profile_meta(profile_home: &Path) -> (String, String, Vec<String>) {
+    let meta_path = profile_home.join("profile.yaml");
+    match std::fs::symlink_metadata(&meta_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return (String::new(), String::new(), Vec::new()),
+    }
+    let Ok(text) = std::fs::read_to_string(&meta_path) else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let Ok(serde_json::Value::Object(map)) = hermes_yaml::parse_yaml_to_value(&text) else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let description = map
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let display_name = map
+        .get("display_name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let previous_names = map
+        .get("previous_names")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    (description, display_name, previous_names)
+}
+
+/// Verified profile descriptor served by `tui-gateway`'s
+/// `profiles.list`. Omits `install_id` because daemon `/api/status`
+/// does not publish one today.
+fn tui_gateway_served_profile(
+    paths: &EffectivePaths,
+    profile: &str,
+    model: &str,
+    skills_roots: &[PathBuf],
+) -> hermes_tui_gateway::state::ServedProfile {
+    let provider = hermes_agent::turn_factory::config_model_provider_at(&paths.profile_home)
+        .or_else(|| {
+            paths
+                .python_root
+                .as_deref()
+                .and_then(hermes_agent::turn_factory::config_model_provider_at)
+        });
+    let (description, display_name, previous_names) = tui_gateway_profile_meta(&paths.profile_home);
+    let skill_count = skills_discover(skills_roots)
+        .map(|entries| entries.len())
+        .unwrap_or(0);
+    hermes_tui_gateway::state::ServedProfile {
+        name: profile.to_owned(),
+        path: paths.profile_home.display().to_string(),
+        is_default: profile == "default",
+        model: (!model.is_empty()).then(|| model.to_owned()),
+        provider,
+        description,
+        display_name,
+        skill_count,
+        previous_names,
+        install_id: None,
+    }
+}
+
 /// JSONL export lines: one JSON object per message of every
 /// exported session (`needle` selects one session by id or
 /// unique prefix; `None` exports all, in id order).
@@ -24383,6 +24457,8 @@ async fn main() -> ExitCode {
                     format!("no usable model transport for profile {profile} (model {model}): {e}")
                 })?;
                 let skills_roots = skills_roots_for_paths(&paths);
+                let served_profile =
+                    tui_gateway_served_profile(&paths, &profile, &model, &skills_roots);
                 let tokens: Arc<
                     std::sync::Mutex<
                         std::collections::HashMap<String, hermes_agent::CancellationToken>,
@@ -24480,7 +24556,8 @@ async fn main() -> ExitCode {
                     tui_gateway_set_session_title(&title_db, session_id, title)
                 })
                 .with_desktop(move |io, session_id, prompt| desktop.run(io, session_id, prompt))
-                .with_session_end(move |session_id| ended_hosts.expire(session_id));
+                .with_session_end(move |session_id| ended_hosts.expire(session_id))
+                .with_served_profile(served_profile);
                 Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)).with_profile(profile))
             })();
             match startup {

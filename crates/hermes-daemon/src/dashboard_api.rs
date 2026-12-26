@@ -8522,4 +8522,85 @@ mod tests {
         assert_eq!(stats["messages"], 0);
         assert_eq!(stats["by_source"], json!({}));
     }
+
+    #[tokio::test]
+    async fn desktop_token_backend_reports_no_interactive_auth_providers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::http::dashboard_router(state))
+                .await
+                .expect("serve");
+        });
+        let client = reqwest::Client::new();
+
+        let providers_resp = client
+            .get(format!("http://{addr}/api/auth/providers"))
+            .send()
+            .await
+            .expect("providers response");
+        assert_eq!(providers_resp.status(), StatusCode::OK);
+        let providers: Value = providers_resp.json().await.expect("providers json");
+        assert_eq!(providers, json!({ "providers": [] }));
+
+        let status_resp = client
+            .get(format!("http://{addr}/api/status"))
+            .send()
+            .await
+            .expect("status response");
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status: Value = status_resp.json().await.expect("status json");
+        assert_eq!(status["auth_required"], json!(false));
+        assert_eq!(status["auth_providers"], json!([]));
+        server.abort();
+
+        // Provisioned session-token-only mode also exposes no interactive login providers.
+        let token_dir = tempfile::tempdir().expect("token tempdir");
+        let token_value = ["test", "session", "credential", "0123456789abcdef"].join("-");
+        let env = std::collections::HashMap::from([(
+            "HERMES_DASHBOARD_SESSION_TOKEN".to_owned(),
+            token_value,
+        )]);
+        let auth =
+            crate::dashboard_auth::load_with_env(token_dir.path(), &env).expect("token auth");
+        let token_state = Arc::new(
+            RuntimeState::new(4242, token_dir.path().to_path_buf()).with_dashboard_auth(auth),
+        );
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("token bind");
+        let token_addr = token_listener.local_addr().expect("token local addr");
+        let token_server = tokio::spawn(async move {
+            axum::serve(token_listener, crate::http::dashboard_router(token_state))
+                .await
+                .expect("token serve");
+        });
+
+        let token_providers_resp = client
+            .get(format!("http://{token_addr}/api/auth/providers"))
+            .send()
+            .await
+            .expect("token providers response");
+        assert_eq!(token_providers_resp.status(), StatusCode::OK);
+        let token_providers: Value = token_providers_resp
+            .json()
+            .await
+            .expect("token providers json");
+        assert_eq!(token_providers, json!({ "providers": [] }));
+
+        let token_status_resp = client
+            .get(format!("http://{token_addr}/api/status"))
+            .send()
+            .await
+            .expect("token status response");
+        assert_eq!(token_status_resp.status(), StatusCode::OK);
+        let token_status: Value = token_status_resp.json().await.expect("token status json");
+        assert_eq!(token_status["auth_required"], json!(true));
+        assert_eq!(token_status["auth_providers"], json!(["session-token"]));
+        token_server.abort();
+    }
 }

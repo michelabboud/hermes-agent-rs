@@ -142,6 +142,23 @@ pub struct StoredSessionRecord {
     pub messages: Vec<Value>,
 }
 
+/// Verified descriptor for the single profile served by this gateway,
+/// exposed by `profiles.list`. Worker/bot canonical metadata and
+/// Bot Mode claims stay absent where Rust owns no authority.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServedProfile {
+    pub name: String,
+    pub path: String,
+    pub is_default: bool,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub description: String,
+    pub display_name: String,
+    pub skill_count: usize,
+    pub previous_names: Vec<String>,
+    pub install_id: Option<String>,
+}
+
 /// Injected prompt responder so tests need no LLM. Implementations must
 /// not panic on any prompt text. `Err` refuses the turn honestly: the
 /// caller stamps an error completion and answers the submit with an
@@ -219,6 +236,11 @@ pub trait Responder: Send + Sync {
     /// Responders drop per-session desktop hosts and grants here.
     /// Default: nothing is kept per session.
     fn desktop_session_ended(&self, _session_id: &str) {}
+    /// Verified metadata for the single profile served by this
+    /// gateway, used by `profiles.list`. Default: none configured.
+    fn served_profile(&self) -> Option<ServedProfile> {
+        None
+    }
 }
 
 /// Test-only responder: echoes the prompt back. Production binaries
@@ -256,6 +278,7 @@ pub struct ClosureResponder {
     set_session_title: Option<Arc<SetTitleHook>>,
     desktop: Option<Arc<DesktopHook>>,
     session_end: Arc<SessionEndHook>,
+    served_profile: Option<ServedProfile>,
 }
 
 impl ClosureResponder {
@@ -270,6 +293,7 @@ impl ClosureResponder {
             set_session_title: None,
             desktop: None,
             session_end: Arc::new(|_| {}),
+            served_profile: None,
         }
     }
 
@@ -346,6 +370,13 @@ impl ClosureResponder {
         self.set_session_title = Some(Arc::new(set_session_title));
         self
     }
+
+    /// Verified descriptor for the single served profile reported by
+    /// `profiles.list`.
+    pub fn with_served_profile(mut self, served_profile: ServedProfile) -> Self {
+        self.served_profile = Some(served_profile);
+        self
+    }
 }
 
 impl Responder for ClosureResponder {
@@ -407,6 +438,9 @@ impl Responder for ClosureResponder {
     }
     fn desktop_session_ended(&self, session_id: &str) {
         (self.session_end)(session_id);
+    }
+    fn served_profile(&self) -> Option<ServedProfile> {
+        self.served_profile.clone()
     }
 }
 
@@ -814,6 +848,12 @@ impl AppState {
     /// Configured profile served by this gateway, if any.
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
+    }
+
+    /// Verified metadata for the served profile, if supplied by the
+    /// responder.
+    pub(crate) fn served_profile(&self) -> Option<ServedProfile> {
+        self.responder.served_profile()
     }
 
     /// Validate an optional RPC `profile` param against the served

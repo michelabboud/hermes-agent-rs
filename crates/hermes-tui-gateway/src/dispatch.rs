@@ -206,6 +206,7 @@ fn dispatch_method(
         "client.capabilities" => client_capabilities(method, params, state, caller),
         "client.hello" => client_hello(method, params, state),
         "runtime.describe" => runtime_describe(method, params, state),
+        "profiles.list" => profiles_list(method, params, state),
         "session.create" => session_create(method, params, state, caller),
         "session.list" => session_list(method, params, state),
         "session.resume" => session_resume(method, params, state, caller),
@@ -343,6 +344,83 @@ fn runtime_describe(
         info["profile"] = json!(profile);
     }
     Ok(info)
+}
+
+fn latest_session_summary(state: &AppState) -> RpcResult<Option<Value>> {
+    let summaries = state.list_session_summaries()?;
+    if summaries.is_empty() {
+        return Ok(None);
+    }
+    let live_times: std::collections::HashMap<String, f64> = state
+        .list_sessions()
+        .into_iter()
+        .map(|s| (s.session_id, s.last_active_at))
+        .collect();
+    let mut best: Option<(Option<f64>, Value)> = None;
+    for summary in summaries {
+        let recency = summary
+            .get("last_active_at")
+            .or_else(|| summary.get("started_at"))
+            .and_then(Value::as_f64)
+            .or_else(|| {
+                summary
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| live_times.get(id).copied())
+            });
+        let replace = match (&best, recency) {
+            (None, _) | (Some((None, _)), Some(_)) => true,
+            (Some((Some(best_ts), _)), Some(ts)) => ts > *best_ts,
+            _ => false,
+        };
+        if replace {
+            best = Some((recency, summary));
+        }
+    }
+    Ok(best.map(|(_, summary)| summary))
+}
+
+fn profiles_list(method: &str, params: &Map<String, Value>, state: &AppState) -> RpcResult<Value> {
+    reject_extra(method, params, &["include_sessions", "profile"])?;
+    state.check_profile(params.get("profile"))?;
+    let include_sessions = match params.get("include_sessions") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(RpcError::new(
+                -32602,
+                "invalid params: include_sessions must be a boolean",
+            ));
+        }
+    };
+    let Some(profile) = state.served_profile() else {
+        return Ok(json!({
+            "profiles": [],
+            "bot_mode_protocol": false,
+        }));
+    };
+    let mut row = json!({
+        "name": profile.name,
+        "path": profile.path,
+        "is_default": profile.is_default,
+        "model": profile.model,
+        "provider": profile.provider,
+        "description": profile.description,
+        "display_name": profile.display_name,
+        "skill_count": profile.skill_count,
+        "previous_names": profile.previous_names,
+    });
+    if include_sessions && let Some(latest) = latest_session_summary(state)? {
+        row["latest_session"] = latest;
+    }
+    let mut result = json!({
+        "profiles": [row],
+        "bot_mode_protocol": false,
+    });
+    if let Some(install_id) = profile.install_id.filter(|id| !id.is_empty()) {
+        result["install_id"] = json!(install_id);
+    }
+    Ok(result)
 }
 
 fn opt_str(params: &Map<String, Value>, key: &str) -> Option<String> {
@@ -987,6 +1065,197 @@ mod tests {
             assert!(
                 is_inventoried(target),
                 "alias {alias} target {target} inventoried"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_rpc_lists_only_served_profile() {
+        use crate::state::{ClosureResponder, ServedProfile, StoredSessionMeta};
+        use std::sync::Arc;
+
+        let profile = ServedProfile {
+            name: "alpha".to_owned(),
+            path: "/tmp/hermes-test/profiles/alpha".to_owned(),
+            is_default: false,
+            model: Some("gpt-4o-mini".to_owned()),
+            provider: Some("openai".to_owned()),
+            description: "Alpha helper".to_owned(),
+            display_name: "Alpha".to_owned(),
+            skill_count: 3,
+            previous_names: vec!["old-alpha".to_owned()],
+            install_id: None,
+        };
+        let responder = ClosureResponder::new(|_, _| Ok("ok".to_owned()))
+            .with_served_profile(profile.clone())
+            .with_list_sessions(|| {
+                Ok(Some(vec![
+                    StoredSessionMeta {
+                        stored_session_id: "older".to_owned(),
+                        title: Some("Older".to_owned()),
+                        last_active_at: Some(100.0),
+                        message_count: Some(2),
+                        ..StoredSessionMeta::default()
+                    },
+                    StoredSessionMeta {
+                        stored_session_id: "newer".to_owned(),
+                        title: Some("Newer".to_owned()),
+                        last_active_at: Some(200.0),
+                        message_count: Some(4),
+                        ..StoredSessionMeta::default()
+                    },
+                ]))
+            });
+        let state = AppState::new(Arc::new(responder)).with_profile("alpha");
+
+        // Default include_sessions=true returns only the served profile
+        // with latest_session and without Bot Mode or worker/bot claims.
+        let reply = dispatch_value(
+            &state,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "profiles.list", "params": {}}),
+        )
+        .expect("reply");
+        let result = &reply["result"];
+        assert_eq!(result["bot_mode_protocol"], json!(false));
+        assert!(result.get("install_id").is_none());
+        let profiles = result["profiles"].as_array().expect("profiles array");
+        assert_eq!(profiles.len(), 1);
+        let row = &profiles[0];
+        assert_eq!(row["name"], json!("alpha"));
+        assert_eq!(row["path"], json!("/tmp/hermes-test/profiles/alpha"));
+        assert_eq!(row["is_default"], json!(false));
+        assert_eq!(row["model"], json!("gpt-4o-mini"));
+        assert_eq!(row["provider"], json!("openai"));
+        assert_eq!(row["description"], json!("Alpha helper"));
+        assert_eq!(row["display_name"], json!("Alpha"));
+        assert_eq!(row["skill_count"], json!(3));
+        assert_eq!(row["previous_names"], json!(["old-alpha"]));
+        assert_eq!(row["latest_session"]["stored_session_id"], json!("newer"));
+        assert_eq!(row["latest_session"]["title"], json!("Newer"));
+        for absent in [
+            "worker_session",
+            "canonical_session",
+            "ui_meta",
+            "ui_meta_revisions",
+            "has_avatar",
+        ] {
+            assert!(
+                row.get(absent).is_none(),
+                "unexpected field {absent}: {row}"
+            );
+        }
+
+        // include_sessions=false omits latest_session.
+        let no_sessions = dispatch_value(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "profiles.list",
+                "params": {"include_sessions": false, "profile": "alpha"}
+            }),
+        )
+        .expect("reply");
+        assert!(
+            no_sessions["result"]["profiles"][0]
+                .get("latest_session")
+                .is_none()
+        );
+
+        // Non-boolean include_sessions and unserved profile fail with -32602.
+        let bad_flag = dispatch_value(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "profiles.list",
+                "params": {"include_sessions": "yes"}
+            }),
+        )
+        .expect("reply");
+        assert_eq!(bad_flag["error"]["code"], json!(-32602));
+        let wrong_profile = dispatch_value(
+            &state,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "profiles.list",
+                "params": {"profile": "beta"}
+            }),
+        )
+        .expect("reply");
+        assert_eq!(wrong_profile["error"]["code"], json!(-32602));
+
+        // When install_id is present, profiles.list surfaces it verbatim.
+        let with_id_responder = ClosureResponder::new(|_, _| Ok("ok".to_owned()))
+            .with_served_profile(ServedProfile {
+                install_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                ..profile
+            });
+        let with_id_state = AppState::new(Arc::new(with_id_responder)).with_profile("alpha");
+        let with_id = dispatch_value(
+            &with_id_state,
+            &json!({"jsonrpc": "2.0", "id": 5, "method": "profiles.list"}),
+        )
+        .expect("reply");
+        assert_eq!(
+            with_id["result"]["install_id"],
+            json!("0123456789abcdef0123456789abcdef")
+        );
+
+        // No served profile metadata yields an empty list rather than fabricated data.
+        let empty = dispatch_value(
+            &AppState::with_echo(),
+            &json!({"jsonrpc": "2.0", "id": 6, "method": "profiles.list"}),
+        )
+        .expect("reply");
+        assert_eq!(empty["result"]["profiles"], json!([]));
+        assert_eq!(empty["result"]["bot_mode_protocol"], json!(false));
+
+        // Truthful readiness flags stay disabled.
+        let gw_caps = dispatch_value(
+            &state,
+            &json!({"jsonrpc": "2.0", "id": 7, "method": "gateway.capabilities"}),
+        )
+        .expect("reply");
+        for flag in ["session_authority", "resumed_handshake", "change_events"] {
+            assert_eq!(gw_caps["result"][flag], json!(false), "{flag}");
+        }
+        let client_caps = dispatch_value(
+            &state,
+            &json!({"jsonrpc": "2.0", "id": 8, "method": "client.capabilities"}),
+        )
+        .expect("reply");
+        for flag in [
+            "session_authority",
+            "resumed_handshake",
+            "change_events",
+            "device_bridge",
+            "device_bridge_profiles",
+            "device_bridge_connections",
+            "project_sessions_paging",
+            "client_activity",
+            "client_activity_connection",
+        ] {
+            assert_eq!(client_caps["result"][flag], json!(false), "{flag}");
+        }
+        let described = dispatch_value(
+            &state,
+            &json!({"jsonrpc": "2.0", "id": 9, "method": "runtime.describe"}),
+        )
+        .expect("reply");
+        assert_eq!(described["result"]["profile"], json!("alpha"));
+        for flag in [
+            "session_authority",
+            "resumed_handshake",
+            "change_events",
+            "device_bridge",
+            "project_sessions_paging",
+            "client_activity",
+        ] {
+            assert!(
+                described["result"].get(flag).is_none(),
+                "unexpected {flag} in runtime.describe"
             );
         }
     }
