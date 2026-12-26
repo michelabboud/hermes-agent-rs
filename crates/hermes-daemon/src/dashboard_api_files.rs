@@ -2682,9 +2682,13 @@ pub async fn fs_default_cwd(State(state): State<DashboardState>, uri: Uri) -> Re
         Ok(r) => r,
         Err(e) => return e,
     };
-    let branch = match git_run(&root, &["branch", "--show-current"]) {
-        Ok(out) if out.code == 0 => out.stdout.trim().to_owned(),
-        _ => String::new(),
+    let branch = if find_git_root(&root, &root).is_some() {
+        match git_run(&root, &root, &["branch", "--show-current"]) {
+            Ok(out) if out.code == 0 => out.stdout.trim().to_owned(),
+            _ => String::new(),
+        }
+    } else {
+        String::new()
     };
     Json(json!({ "cwd": root.display().to_string(), "branch": branch })).into_response()
 }
@@ -3018,17 +3022,43 @@ struct GitOut {
     stderr: String,
 }
 
-/// Run `git -C <cwd> <args...>` with stdin nulled, prompts disabled and
-/// a hard timeout (killed on expiry). `Err` only when git cannot be
-/// spawned at all (missing binary) — callers map that to a structured
-/// 503. Environment `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` are
-/// removed so a polluted daemon environment cannot redirect the repo.
-fn git_run(cwd: &Path, args: &[&str]) -> Result<GitOut, std::io::Error> {
-    git_run_timeout(cwd, args, GIT_TIMEOUT_SECS)
+/// Confined git working directory paired with the profile root bounding
+/// repository discovery via `GIT_CEILING_DIRECTORIES`.
+struct GitCwd {
+    root: PathBuf,
+    cwd: PathBuf,
 }
 
-fn git_run_timeout(cwd: &Path, args: &[&str], timeout_secs: u64) -> Result<GitOut, std::io::Error> {
-    git_run_capped(cwd, args, &[], timeout_secs, None).map(|run| run.out)
+/// Bound git/gh upward repository discovery so `<root>/.git` remains
+/// discoverable while `<root>/..` is never entered.
+fn apply_git_ceiling(cmd: &mut Command, root: &Path) {
+    match root.parent() {
+        Some(parent) => {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        None => {
+            cmd.env_remove("GIT_CEILING_DIRECTORIES");
+        }
+    }
+}
+
+/// Run `git -C <cwd> <args...>` with stdin nulled, prompts disabled,
+/// `GIT_CEILING_DIRECTORIES` bounded to `root.parent()`, and a hard timeout
+/// (killed on expiry). `Err` only when git cannot be spawned at all
+/// (missing binary) — callers map that to a structured 503. Environment
+/// `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` are removed so a polluted
+/// daemon environment cannot redirect the repo.
+fn git_run(root: &Path, cwd: &Path, args: &[&str]) -> Result<GitOut, std::io::Error> {
+    git_run_timeout(root, cwd, args, GIT_TIMEOUT_SECS)
+}
+
+fn git_run_timeout(
+    root: &Path,
+    cwd: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<GitOut, std::io::Error> {
+    git_run_capped(root, cwd, args, &[], timeout_secs, None).map(|run| run.out)
 }
 
 /// A finished [`git_run_capped`].
@@ -3043,14 +3073,15 @@ struct CappedGit {
 /// at most `cap` bytes of output. Past the cap the pipe is closed, which
 /// ends git, so a huge output is neither stored nor waited for.
 fn git_run_capped(
+    root: &Path,
     cwd: &Path,
     args: &[&str],
     envs: &[(&str, &str)],
     timeout_secs: u64,
     cap: Option<usize>,
 ) -> Result<CappedGit, std::io::Error> {
-    let mut child = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(cwd)
         .args(args)
         .stdin(Stdio::null())
@@ -3060,8 +3091,9 @@ fn git_run_capped(
         .envs(envs.iter().copied())
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .spawn()?;
+        .env_remove("GIT_INDEX_FILE");
+    apply_git_ceiling(&mut cmd, root);
+    let mut child = cmd.spawn()?;
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
@@ -3142,8 +3174,8 @@ fn git_failed(out: &GitOut) -> Response {
     })
 }
 
-fn git_out(cwd: &Path, args: &[&str]) -> Result<String, Response> {
-    match git_run(cwd, args) {
+fn git_out(gcwd: &GitCwd, args: &[&str]) -> Result<String, Response> {
+    match git_run(&gcwd.root, &gcwd.cwd, args) {
         Ok(out) => Ok(if out.code == 0 {
             out.stdout
         } else {
@@ -3153,30 +3185,28 @@ fn git_out(cwd: &Path, args: &[&str]) -> Result<String, Response> {
     }
 }
 
-fn git_line(cwd: &Path, args: &[&str]) -> Result<String, Response> {
-    Ok(git_out(cwd, args)?.trim().to_owned())
+fn git_line(gcwd: &GitCwd, args: &[&str]) -> Result<String, Response> {
+    Ok(git_out(gcwd, args)?.trim().to_owned())
 }
 
 /// Resolve the `?path=` git cwd, confined to the profile home. Missing
 /// or non-directory paths resolve to the home itself so read endpoints
 /// degrade the Python way (empty/null) instead of erroring; escapes
 /// are 403.
-fn resolve_git_cwd(
-    state: &DashboardState,
-    params: &BTreeMap<String, String>,
-) -> ApiResult<PathBuf> {
+fn resolve_git_cwd(state: &DashboardState, params: &BTreeMap<String, String>) -> ApiResult<GitCwd> {
     let root = canonical_root(state, query_profile(params).as_deref())?;
-    match params.get("path").map(String::as_str) {
-        None => Ok(root),
+    let cwd = match params.get("path").map(String::as_str) {
+        None => root.clone(),
         Some(raw) => {
             let candidate = lexical_candidate(&root, Some(raw))?;
             match candidate.canonicalize() {
-                Ok(p) if p.starts_with(&root) => Ok(p),
-                Ok(_) => Err(forbidden("Path outside managed files root")),
-                Err(_) => Ok(root),
+                Ok(p) if p.starts_with(&root) => p,
+                Ok(_) => return Err(forbidden("Path outside managed files root")),
+                Err(_) => root.clone(),
             }
         }
-    }
+    };
+    Ok(GitCwd { root, cwd })
 }
 
 fn ref_is_safe(reference: &str) -> bool {
@@ -3253,11 +3283,11 @@ fn status_letter(tag: &str, xy: &str) -> String {
 }
 
 /// `git diff --numstat` → path → (added, removed); binary counts as 0.
-fn numstat(cwd: &Path, args: &[&str]) -> BTreeMap<String, (i64, i64)> {
+fn numstat(gcwd: &GitCwd, args: &[&str]) -> BTreeMap<String, (i64, i64)> {
     let mut argv: Vec<&str> = vec!["diff", "--numstat"];
     argv.extend_from_slice(args);
     let mut counts = BTreeMap::new();
-    if let Ok(text) = git_out(cwd, &argv) {
+    if let Ok(text) = git_out(gcwd, &argv) {
         for line in text.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             if parts.len() >= 3 {
@@ -3302,18 +3332,22 @@ fn untracked_insertions(cwd: &Path, rel: &str) -> i64 {
     }
 }
 
-fn origin_head_abbrev(cwd: &Path) -> String {
-    git_line(cwd, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_default()
+fn origin_head_abbrev(gcwd: &GitCwd) -> String {
+    git_line(gcwd, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_default()
 }
 
-fn ref_exists(cwd: &Path, reference: &str) -> bool {
-    git_run(cwd, &["rev-parse", "--verify", "--quiet", reference])
-        .map(|o| o.code == 0)
-        .unwrap_or(false)
+fn ref_exists(gcwd: &GitCwd, reference: &str) -> bool {
+    git_run(
+        &gcwd.root,
+        &gcwd.cwd,
+        &["rev-parse", "--verify", "--quiet", reference],
+    )
+    .map(|o| o.code == 0)
+    .unwrap_or(false)
 }
 
-fn default_branch_name(cwd: &Path) -> Option<String> {
-    let head = origin_head_abbrev(cwd);
+fn default_branch_name(gcwd: &GitCwd) -> Option<String> {
+    let head = origin_head_abbrev(gcwd);
     if !head.is_empty() && head != "origin/HEAD" {
         return Some(head.split('/').next_back().unwrap_or(&head).to_owned());
     }
@@ -3323,7 +3357,7 @@ fn default_branch_name(cwd: &Path) -> Option<String> {
         "refs/remotes/origin/main",
         "refs/remotes/origin/master",
     ] {
-        if ref_exists(cwd, reference) {
+        if ref_exists(gcwd, reference) {
             return Some(reference.rsplit('/').next().unwrap_or("").to_owned());
         }
     }
@@ -3334,14 +3368,18 @@ fn default_branch_name(cwd: &Path) -> Option<String> {
 /// JSON `null` off a repo, structured 503 when git is missing.
 pub async fn git_status(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(Value::Null).into_response();
     }
-    let out = match git_run(&cwd, &["status", "--porcelain=v2", "--branch", "-z"]) {
+    let out = match git_run(
+        &gcwd.root,
+        &gcwd.cwd,
+        &["status", "--porcelain=v2", "--branch", "-z"],
+    ) {
         Ok(o) => o,
         Err(_) => return git_unavailable(),
     };
@@ -3374,14 +3412,14 @@ pub async fn git_status(State(state): State<DashboardState>, uri: Uri) -> Respon
         .iter()
         .map(|(tag, xy, path)| classify_entry(tag, xy, path))
         .collect();
-    let counts = numstat(&cwd, &["HEAD"]);
+    let counts = numstat(&gcwd, &["HEAD"]);
     // `git diff HEAD --numstat` on a repo with no commits errors out and
     // yields no counts; untracked insertions still fold in (Python parity).
     let mut added: i64 = counts.values().map(|(a, _)| *a).sum();
     let removed: i64 = counts.values().map(|(_, r)| *r).sum();
     for (tag, _, path) in entries.iter().take(500) {
         if tag == "?" {
-            added += untracked_insertions(&cwd, path);
+            added += untracked_insertions(&gcwd.cwd, path);
         }
     }
     let count_flag = |key: &str| -> i64 {
@@ -3392,7 +3430,7 @@ pub async fn git_status(State(state): State<DashboardState>, uri: Uri) -> Respon
     };
     Json(json!({
         "branch": branch,
-        "defaultBranch": default_branch_name(&cwd),
+        "defaultBranch": default_branch_name(&gcwd),
         "detached": detached,
         "ahead": ahead,
         "behind": behind,
@@ -3408,14 +3446,14 @@ pub async fn git_status(State(state): State<DashboardState>, uri: Uri) -> Respon
     .into_response()
 }
 
-fn ref_names(cwd: &Path, patterns: &[&str]) -> Result<Vec<String>, Response> {
+fn ref_names(gcwd: &GitCwd, patterns: &[&str]) -> Result<Vec<String>, Response> {
     let mut argv: Vec<&str> = vec![
         "for-each-ref",
         "--format=%(refname:short)",
         "--sort=-committerdate",
     ];
     argv.extend_from_slice(patterns);
-    Ok(git_out(cwd, &argv)?
+    Ok(git_out(gcwd, &argv)?
         .split('\n')
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -3423,8 +3461,8 @@ fn ref_names(cwd: &Path, patterns: &[&str]) -> Result<Vec<String>, Response> {
         .collect())
 }
 
-fn worktree_list(cwd: &Path) -> Result<Vec<Value>, Response> {
-    let text = git_out(cwd, &["worktree", "list", "--porcelain"])?;
+fn worktree_list(gcwd: &GitCwd) -> Result<Vec<Value>, Response> {
+    let text = git_out(gcwd, &["worktree", "list", "--porcelain"])?;
     let mut trees: Vec<Value> = Vec::new();
     for line in text.split('\n') {
         if let Some(path) = line.strip_prefix("worktree ") {
@@ -3449,9 +3487,9 @@ fn worktree_list(cwd: &Path) -> Result<Vec<Value>, Response> {
     Ok(trees)
 }
 
-fn default_branch(cwd: &Path) -> String {
+fn default_branch(gcwd: &GitCwd) -> String {
     let origin = git_line(
-        cwd,
+        gcwd,
         &[
             "symbolic-ref",
             "--quiet",
@@ -3463,12 +3501,12 @@ fn default_branch(cwd: &Path) -> String {
     if !origin.is_empty() {
         return origin.strip_prefix("origin/").unwrap_or(&origin).to_owned();
     }
-    let configured = git_line(cwd, &["config", "--get", "init.defaultBranch"]).unwrap_or_default();
+    let configured = git_line(gcwd, &["config", "--get", "init.defaultBranch"]).unwrap_or_default();
     if !configured.is_empty() {
         return configured;
     }
     for trunk in ["main", "master"] {
-        if ref_exists(cwd, &format!("refs/heads/{trunk}")) {
+        if ref_exists(gcwd, &format!("refs/heads/{trunk}")) {
             return trunk.to_owned();
         }
     }
@@ -3478,21 +3516,21 @@ fn default_branch(cwd: &Path) -> String {
 /// `GET /api/git/branches?path=&profile=` — Python `branch_list`.
 pub async fn git_branches(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "branches": [] })).into_response();
     }
-    let locals = match ref_names(&cwd, &["refs/heads"]) {
+    let locals = match ref_names(&gcwd, &["refs/heads"]) {
         Ok(v) => v,
         Err(e) => return e,
     };
     if locals.is_empty() {
         return Json(json!({ "branches": [] })).into_response();
     }
-    let trees = match worktree_list(&cwd) {
+    let trees = match worktree_list(&gcwd) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -3502,7 +3540,7 @@ pub async fn git_branches(State(state): State<DashboardState>, uri: Uri) -> Resp
             path_by_branch.insert(branch.to_owned(), tree["path"].clone());
         }
     }
-    let trunk = default_branch(&cwd);
+    let trunk = default_branch(&gcwd);
     let mut rows: Vec<Value> = locals
         .iter()
         .map(|name| {
@@ -3515,7 +3553,7 @@ pub async fn git_branches(State(state): State<DashboardState>, uri: Uri) -> Resp
             })
         })
         .collect();
-    let remotes = match ref_names(&cwd, &["refs/remotes"]) {
+    let remotes = match ref_names(&gcwd, &["refs/remotes"]) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3541,14 +3579,14 @@ pub async fn git_branches(State(state): State<DashboardState>, uri: Uri) -> Resp
 /// `GET /api/git/base-branches?path=&profile=` — Python `base_branch_list`.
 pub async fn git_base_branches(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "branches": [] })).into_response();
     }
-    let names = match ref_names(&cwd, &["refs/heads", "refs/remotes"]) {
+    let names = match ref_names(&gcwd, &["refs/heads", "refs/remotes"]) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3556,7 +3594,7 @@ pub async fn git_base_branches(State(state): State<DashboardState>, uri: Uri) ->
         return Json(json!({ "branches": [] })).into_response();
     }
     let origin = git_line(
-        &cwd,
+        &gcwd,
         &[
             "symbolic-ref",
             "--quiet",
@@ -3568,7 +3606,7 @@ pub async fn git_base_branches(State(state): State<DashboardState>, uri: Uri) ->
     let default = if !origin.is_empty() {
         origin
     } else {
-        default_branch(&cwd)
+        default_branch(&gcwd)
     };
     let rows: Vec<Value> = names
         .iter()
@@ -3586,14 +3624,14 @@ pub async fn git_base_branches(State(state): State<DashboardState>, uri: Uri) ->
 /// `GET /api/git/worktrees?path=&profile=` — Python `worktree_list`.
 pub async fn git_worktrees(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "worktrees": [] })).into_response();
     }
-    match worktree_list(&cwd) {
+    match worktree_list(&gcwd) {
         Ok(trees) => Json(json!({ "worktrees": trees })).into_response(),
         Err(e) => e,
     }
@@ -3605,11 +3643,11 @@ pub async fn git_worktrees(State(state): State<DashboardState>, uri: Uri) -> Res
 /// list off a repo and a structured 503 when git is missing.
 pub async fn git_log(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "commits": [] })).into_response();
     }
     let limit: i64 = params
@@ -3618,7 +3656,11 @@ pub async fn git_log(State(state): State<DashboardState>, uri: Uri) -> Response 
         .unwrap_or(20)
         .clamp(1, 100);
     let format = "--pretty=format:%H%x1f%s%x1f%an%x1f%aI";
-    let out = match git_run(&cwd, &["log", &format!("-n{limit}"), format]) {
+    let out = match git_run(
+        &gcwd.root,
+        &gcwd.cwd,
+        &["log", &format!("-n{limit}"), format],
+    ) {
         Ok(o) => o,
         Err(_) => return git_unavailable(),
     };
@@ -3642,9 +3684,9 @@ pub async fn git_log(State(state): State<DashboardState>, uri: Uri) -> Response 
     Json(json!({ "commits": commits })).into_response()
 }
 
-fn branch_base(cwd: &Path) -> Option<String> {
+fn branch_base(gcwd: &GitCwd) -> Option<String> {
     let mut candidates: Vec<String> = Vec::new();
-    let head = origin_head_abbrev(cwd);
+    let head = origin_head_abbrev(gcwd);
     if !head.is_empty() {
         candidates.push(head);
     }
@@ -3652,7 +3694,7 @@ fn branch_base(cwd: &Path) -> Option<String> {
         candidates.push(c.to_owned());
     }
     for candidate in candidates {
-        let base = git_line(cwd, &["merge-base", "HEAD", &candidate]).unwrap_or_default();
+        let base = git_line(gcwd, &["merge-base", "HEAD", &candidate]).unwrap_or_default();
         if !base.is_empty() {
             return Some(base);
         }
@@ -3683,7 +3725,7 @@ fn review_result(cwd: &Path, mut files: Vec<Value>, base: Option<String>) -> Val
 /// `review_list` (scopes: uncommitted default, branch, lastTurn).
 pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -3692,12 +3734,12 @@ pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> R
         .cloned()
         .unwrap_or_else(|| "uncommitted".to_owned());
     let base_ref = params.get("base").cloned().filter(|b| !b.is_empty());
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "files": [], "base": Value::Null })).into_response();
     }
     if scope == "branch" || scope == "lastTurn" {
         let (base, range) = if scope == "branch" {
-            match branch_base(&cwd) {
+            match branch_base(&gcwd) {
                 Some(b) => {
                     let r = format!("{b}...HEAD");
                     (Some(b), r)
@@ -3717,7 +3759,7 @@ pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> R
                 }
             }
         };
-        let counts = numstat(&cwd, &[&range]);
+        let counts = numstat(&gcwd, &[&range]);
         let mut files: Vec<Value> = counts
             .iter()
             .map(|(path, (a, r))| {
@@ -3726,7 +3768,7 @@ pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> R
             .collect();
         if scope == "lastTurn" {
             let seen: std::collections::HashSet<String> = counts.keys().cloned().collect();
-            if let Ok(out) = git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+            if let Ok(out) = git_run(&gcwd.root, &gcwd.cwd, &["status", "--porcelain=v2", "-z"]) {
                 for (tag, _, path) in walk_status_entries(&out.stdout) {
                     if tag == "?" && !seen.contains(&path) {
                         files.push(json!({
@@ -3737,17 +3779,17 @@ pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> R
                 }
             }
         }
-        return Json(review_result(&cwd, files, base)).into_response();
+        return Json(review_result(&gcwd.cwd, files, base)).into_response();
     }
-    let out = match git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+    let out = match git_run(&gcwd.root, &gcwd.cwd, &["status", "--porcelain=v2", "-z"]) {
         Ok(o) => o,
         Err(_) => return git_unavailable(),
     };
     if out.code != 0 {
         return Json(json!({ "files": [], "base": Value::Null })).into_response();
     }
-    let staged_counts = numstat(&cwd, &["--cached"]);
-    let unstaged_counts = numstat(&cwd, &[]);
+    let staged_counts = numstat(&gcwd, &["--cached"]);
+    let unstaged_counts = numstat(&gcwd, &[]);
     let files: Vec<Value> = walk_status_entries(&out.stdout)
         .iter()
         .map(|(tag, xy, path)| {
@@ -3762,24 +3804,24 @@ pub async fn git_review_list(State(state): State<DashboardState>, uri: Uri) -> R
             })
         })
         .collect();
-    Json(review_result(&cwd, files, None)).into_response()
+    Json(review_result(&gcwd.cwd, files, None)).into_response()
 }
 
 /// Resolve a diff's `file=` param to a repo-relative literal pathspec.
 /// Refuses sensitive names and anything landing outside the repo root
 /// (Python `_diff_target`, confined). Returns (repo_root, relative).
-fn diff_target(cwd: &Path, file: &str) -> ApiResult<(PathBuf, String)> {
-    let root_text = git_line(cwd, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+fn diff_target(gcwd: &GitCwd, file: &str) -> ApiResult<(PathBuf, String)> {
+    let root_text = git_line(gcwd, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
     let repo_root = if root_text.is_empty() {
-        cwd.to_path_buf()
+        gcwd.cwd.clone()
     } else {
         PathBuf::from(&root_text)
     };
     let repo_root = repo_root
         .canonicalize()
         .unwrap_or_else(|_| repo_root.clone());
-    let rel =
-        repo_relative(&repo_root, cwd, file).map_err(|(status, detail)| err(status, detail))?;
+    let rel = repo_relative(&repo_root, &gcwd.cwd, file)
+        .map_err(|(status, detail)| err(status, detail))?;
     Ok((repo_root, rel))
 }
 
@@ -3829,28 +3871,32 @@ fn repo_relative(
     Ok(rel.to_string_lossy().into_owned())
 }
 
-fn single_file_diff(cwd: &Path, range_args: &[&str], rel_path: &str) -> String {
+fn single_file_diff(gcwd: &GitCwd, range_args: &[&str], rel_path: &str) -> String {
     let literal = format!(":(literal){rel_path}");
     let mut argv: Vec<&str> = vec!["diff"];
     argv.extend_from_slice(range_args);
     argv.extend(["--no-renames", "--", &literal]);
-    git_out(cwd, &argv).unwrap_or_default()
+    git_out(gcwd, &argv).unwrap_or_default()
 }
 
-fn all_add_diff(root: &Path, rel_path: &str) -> String {
+fn all_add_diff(ceiling: &Path, root: &Path, rel_path: &str) -> String {
     if !root.join(rel_path).is_file() {
         return String::new();
     }
-    git_run(root, &["diff", "--no-index", "--", "/dev/null", rel_path])
-        .map(|o| o.stdout)
-        .unwrap_or_default()
+    git_run(
+        ceiling,
+        root,
+        &["diff", "--no-index", "--", "/dev/null", rel_path],
+    )
+    .map(|o| o.stdout)
+    .unwrap_or_default()
 }
 
 /// `GET /api/git/review/diff?path=&file=&scope=&base=&staged=` — Python
 /// `review_diff`.
 pub async fn git_review_diff(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -3866,32 +3912,32 @@ pub async fn git_review_diff(State(state): State<DashboardState>, uri: Uri) -> R
         .get("staged")
         .map(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
         .unwrap_or(false);
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "diff": "" })).into_response();
     }
-    let (repo_root, rel) = match diff_target(&cwd, &file) {
+    let (repo_root, rel) = match diff_target(&gcwd, &file) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let diff = if scope == "branch" {
-        match branch_base(&cwd) {
+        match branch_base(&gcwd) {
             Some(base) => {
                 let range = format!("{base}...HEAD");
-                single_file_diff(&cwd, &[&range], &rel)
+                single_file_diff(&gcwd, &[&range], &rel)
             }
             None => String::new(),
         }
     } else if scope == "lastTurn" {
         match base_ref.filter(|b| ref_is_safe(b)) {
-            Some(base) => single_file_diff(&cwd, &[&base], &rel),
+            Some(base) => single_file_diff(&gcwd, &[&base], &rel),
             None => String::new(),
         }
     } else if staged {
-        single_file_diff(&cwd, &["--cached"], &rel)
+        single_file_diff(&gcwd, &["--cached"], &rel)
     } else {
-        let worktree = single_file_diff(&cwd, &[], &rel);
+        let worktree = single_file_diff(&gcwd, &[], &rel);
         if worktree.trim().is_empty() {
-            all_add_diff(&repo_root, &rel)
+            all_add_diff(&gcwd.root, &repo_root, &rel)
         } else {
             worktree
         }
@@ -3902,28 +3948,28 @@ pub async fn git_review_diff(State(state): State<DashboardState>, uri: Uri) -> R
 /// `GET /api/git/file-diff?path=&file=` — Python `file_diff_vs_head`.
 pub async fn git_file_diff(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
     let Some(file) = params.get("file").cloned() else {
         return bad("missing file");
     };
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "diff": "" })).into_response();
     }
-    let (repo_root, rel) = match diff_target(&cwd, &file) {
+    let (repo_root, rel) = match diff_target(&gcwd, &file) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let head = single_file_diff(&cwd, &["HEAD"], &rel);
+    let head = single_file_diff(&gcwd, &["HEAD"], &rel);
     if !head.trim().is_empty() {
         return Json(json!({ "diff": head })).into_response();
     }
     let literal = format!(":(literal){rel}");
-    let status = git_out(&cwd, &["status", "--porcelain", "--", &literal]).unwrap_or_default();
+    let status = git_out(&gcwd, &["status", "--porcelain", "--", &literal]).unwrap_or_default();
     let diff = if status.trim().starts_with("??") {
-        all_add_diff(&repo_root, &rel)
+        all_add_diff(&gcwd.root, &repo_root, &rel)
     } else {
         String::new()
     };
@@ -4096,15 +4142,22 @@ impl<'a> GuardedGit<'a> {
         argv.extend(args);
         // A partial clone would fetch what is missing, by any transport.
         let envs = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", "none")];
-        let run = git_run_capped(self.root, &argv, &envs, left.as_secs().max(1), Some(cap))
-            .map_err(|error| {
-                eprintln!("hermes-daemon workspace diff: git could not be run: {error}");
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    WorkspaceDiffError::Unavailable
-                } else {
-                    WorkspaceDiffError::Failed
-                }
-            })?;
+        let run = git_run_capped(
+            self.root,
+            self.root,
+            &argv,
+            &envs,
+            left.as_secs().max(1),
+            Some(cap),
+        )
+        .map_err(|error| {
+            eprintln!("hermes-daemon workspace diff: git could not be run: {error}");
+            if error.kind() == std::io::ErrorKind::NotFound {
+                WorkspaceDiffError::Unavailable
+            } else {
+                WorkspaceDiffError::Failed
+            }
+        })?;
         if run.timed_out {
             return Err(WorkspaceDiffError::TimedOut);
         }
@@ -4323,7 +4376,7 @@ fn untracked_patch(
 /// `GET /api/git/review/rev-parse?path=&ref=` — Python `review_rev_parse`.
 pub async fn git_rev_parse(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -4335,10 +4388,10 @@ pub async fn git_rev_parse(State(state): State<DashboardState>, uri: Uri) -> Res
     if !ref_is_safe(&reference) {
         return bad("invalid ref");
     }
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "sha": Value::Null })).into_response();
     }
-    match git_line(&cwd, &["rev-parse", &reference]) {
+    match git_line(&gcwd, &["rev-parse", &reference]) {
         Ok(sha) => Json(json!({
             "sha": if sha.is_empty() { Value::Null } else { json!(sha) },
         }))
@@ -4352,14 +4405,14 @@ pub async fn git_rev_parse(State(state): State<DashboardState>, uri: Uri) -> Res
 /// server's paths are already confined to the profile home).
 pub async fn git_commit_context(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return Json(json!({ "diff": "", "recent": "" })).into_response();
     }
-    let out = match git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+    let out = match git_run(&gcwd.root, &gcwd.cwd, &["status", "--porcelain=v2", "-z"]) {
         Ok(o) => o,
         Err(_) => return git_unavailable(),
     };
@@ -4371,7 +4424,7 @@ pub async fn git_commit_context(State(state): State<DashboardState>, uri: Uri) -
     let diff_args: &[&str] = if has_staged { &["--cached"] } else { &["HEAD"] };
     let mut argv: Vec<&str> = vec!["diff"];
     argv.extend_from_slice(diff_args);
-    let mut diff = git_out(&cwd, &argv).unwrap_or_default();
+    let mut diff = git_out(&gcwd, &argv).unwrap_or_default();
     const MAX_CHARS: usize = 120_000;
     if diff.len() > MAX_CHARS {
         let omitted = diff.len() - MAX_CHARS;
@@ -4402,21 +4455,21 @@ pub async fn git_commit_context(State(state): State<DashboardState>, uri: Uri) -
             ));
         }
     }
-    let recent = git_line(&cwd, &["log", "-n", "10", "--pretty=format:%s"]).unwrap_or_default();
+    let recent = git_line(&gcwd, &["log", "-n", "10", "--pretty=format:%s"]).unwrap_or_default();
     Json(json!({ "diff": diff, "recent": recent })).into_response()
 }
 
 // ---- git mutations, ship-info, gh-auth ------------------------------------------
 
-fn git_ok(cwd: &Path, args: &[&str]) -> Result<(), Response> {
-    match git_run(cwd, args) {
+fn git_ok(gcwd: &GitCwd, args: &[&str]) -> Result<(), Response> {
+    match git_run(&gcwd.root, &gcwd.cwd, args) {
         Ok(out) if out.code == 0 => Ok(()),
         Ok(out) => Err(git_failed(&out)),
         Err(_) => Err(git_unavailable()),
     }
 }
 
-fn body_git_cwd(state: &DashboardState, body: &Value, uri: &Uri) -> ApiResult<PathBuf> {
+fn body_git_cwd(state: &DashboardState, body: &Value, uri: &Uri) -> ApiResult<GitCwd> {
     let params = query_map(uri);
     let mut merged = params;
     if let Some(p) = body.get("path").and_then(Value::as_str) {
@@ -4441,13 +4494,13 @@ pub async fn git_stage(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let cwd = match body_git_cwd(&state, &body, &uri) {
+    let gcwd = match body_git_cwd(&state, &body, &uri) {
         Ok(c) => c,
         Err(e) => return e,
     };
     let result = match body_file(&body) {
-        Some(file) => git_ok(&cwd, &["add", "--", &file]),
-        None => git_ok(&cwd, &["add", "-A"]),
+        Some(file) => git_ok(&gcwd, &["add", "--", &file]),
+        None => git_ok(&gcwd, &["add", "-A"]),
     };
     match result {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -4461,13 +4514,13 @@ pub async fn git_unstage(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let cwd = match body_git_cwd(&state, &body, &uri) {
+    let gcwd = match body_git_cwd(&state, &body, &uri) {
         Ok(c) => c,
         Err(e) => return e,
     };
     let result = match body_file(&body) {
-        Some(file) => git_ok(&cwd, &["reset", "-q", "HEAD", "--", &file]),
-        None => git_ok(&cwd, &["reset", "-q", "HEAD"]),
+        Some(file) => git_ok(&gcwd, &["reset", "-q", "HEAD", "--", &file]),
+        None => git_ok(&gcwd, &["reset", "-q", "HEAD"]),
     };
     match result {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
@@ -4482,32 +4535,32 @@ pub async fn git_revert(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let cwd = match body_git_cwd(&state, &body, &uri) {
+    let gcwd = match body_git_cwd(&state, &body, &uri) {
         Ok(c) => c,
         Err(e) => return e,
     };
     let file = body_file(&body).unwrap_or_else(|| ".".to_owned());
-    if let Err(e) = git_ok(&cwd, &["checkout", "HEAD", "--", &file]) {
+    if let Err(e) = git_ok(&gcwd, &["checkout", "HEAD", "--", &file]) {
         return e;
     }
-    if let Err(e) = git_ok(&cwd, &["clean", "-fd", "--", &file]) {
+    if let Err(e) = git_ok(&gcwd, &["clean", "-fd", "--", &file]) {
         return e;
     }
     Json(json!({ "ok": true })).into_response()
 }
 
-fn review_push_inner(cwd: &Path) -> Result<(), Response> {
+fn review_push_inner(gcwd: &GitCwd) -> Result<(), Response> {
     let upstream = git_line(
-        cwd,
+        gcwd,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
     )
     .unwrap_or_default();
     if !upstream.is_empty() {
-        return git_ok(cwd, &["push"]);
+        return git_ok(gcwd, &["push"]);
     }
-    let branch = git_line(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    let branch = git_line(gcwd, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
     if !branch.is_empty() && branch != "HEAD" {
-        return git_ok(cwd, &["push", "-u", "origin", &branch]);
+        return git_ok(gcwd, &["push", "-u", "origin", &branch]);
     }
     Ok(())
 }
@@ -4521,7 +4574,7 @@ pub async fn git_commit(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let cwd = match body_git_cwd(&state, &body, &uri) {
+    let gcwd = match body_git_cwd(&state, &body, &uri) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -4529,19 +4582,19 @@ pub async fn git_commit(
         return bad("missing message");
     };
     let push = body["push"].as_bool().unwrap_or(false);
-    let staged_any = match git_run(&cwd, &["status", "--porcelain=v2", "-z"]) {
+    let staged_any = match git_run(&gcwd.root, &gcwd.cwd, &["status", "--porcelain=v2", "-z"]) {
         Ok(out) => walk_status_entries(&out.stdout)
             .iter()
             .any(|(tag, xy, _)| entry_staged(tag, xy)),
         Err(_) => return git_unavailable(),
     };
-    if !staged_any && let Err(e) = git_ok(&cwd, &["add", "-A"]) {
+    if !staged_any && let Err(e) = git_ok(&gcwd, &["add", "-A"]) {
         return e;
     }
-    if let Err(e) = git_ok(&cwd, &["commit", "-m", message]) {
+    if let Err(e) = git_ok(&gcwd, &["commit", "-m", message]) {
         return e;
     }
-    if push && let Err(e) = review_push_inner(&cwd) {
+    if push && let Err(e) = review_push_inner(&gcwd) {
         return e;
     }
     Json(json!({ "ok": true })).into_response()
@@ -4553,11 +4606,11 @@ pub async fn git_push(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let cwd = match body_git_cwd(&state, &body, &uri) {
+    let gcwd = match body_git_cwd(&state, &body, &uri) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    match review_push_inner(&cwd) {
+    match review_push_inner(&gcwd) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => e,
     }
@@ -4593,7 +4646,7 @@ pub async fn git_branch_switch(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> Response {
-    let cwd = match body_git_cwd(&state, &body, &uri) {
+    let gcwd = match body_git_cwd(&state, &body, &uri) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -4602,7 +4655,7 @@ pub async fn git_branch_switch(
     if branch.is_empty() {
         return bad("Branch name is required.");
     }
-    match git_ok(&cwd, &["switch", &branch]) {
+    match git_ok(&gcwd, &["switch", &branch]) {
         Ok(()) => Json(json!({ "branch": branch })).into_response(),
         Err(e) => e,
     }
@@ -4612,16 +4665,16 @@ pub async fn git_branch_switch(
 /// (Python bounds its gh probes at 10s; 15s here covers slow auth
 /// lookups while still failing closed). `None` when gh is missing,
 /// spawn fails, or the deadline kills the child.
-fn gh_run(cwd: &Path, args: &[&str]) -> Option<GitOut> {
-    let mut child = Command::new("gh")
-        .args(args)
+fn gh_run(root: &Path, cwd: &Path, args: &[&str]) -> Option<GitOut> {
+    let mut cmd = Command::new("gh");
+    cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("GH_PROMPT_DISABLED", "1")
-        .spawn()
-        .ok()?;
+        .env("GH_PROMPT_DISABLED", "1");
+    apply_git_ceiling(&mut cmd, root);
+    let mut child = cmd.spawn().ok()?;
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_thread = std::thread::spawn(move || {
@@ -4667,36 +4720,40 @@ fn gh_run(cwd: &Path, args: &[&str]) -> Option<GitOut> {
 /// No caching (Python caches PR previews; ship-info itself is direct).
 pub async fn git_ship_info(State(state): State<DashboardState>, uri: Uri) -> Response {
     let params = query_map(&uri);
-    let cwd = match resolve_git_cwd(&state, &params) {
+    let gcwd = match resolve_git_cwd(&state, &params) {
         Ok(c) => c,
         Err(e) => return e,
     };
     let not_ready = || Json(json!({ "ghReady": false, "pr": Value::Null })).into_response();
-    if !cwd.is_dir() {
+    if !gcwd.cwd.is_dir() {
         return not_ready();
     }
-    if git_run(&cwd, &["--version"]).is_err() {
+    if git_run(&gcwd.root, &gcwd.cwd, &["--version"]).is_err() {
         return not_ready();
     }
-    let Some(auth) = gh_run(&cwd, &["auth", "status"]) else {
+    let Some(auth) = gh_run(&gcwd.root, &gcwd.cwd, &["auth", "status"]) else {
         return not_ready();
     };
     if auth.code != 0 {
         return not_ready();
     }
-    let pr = gh_run(&cwd, &["pr", "view", "--json", "url,state,number"])
-        .and_then(|o| {
-            if o.code == 0 {
-                serde_json::from_str::<Value>(&o.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .filter(|v| {
-            v.get("url")
-                .and_then(Value::as_str)
-                .is_some_and(|u| !u.is_empty())
-        });
+    let pr = gh_run(
+        &gcwd.root,
+        &gcwd.cwd,
+        &["pr", "view", "--json", "url,state,number"],
+    )
+    .and_then(|o| {
+        if o.code == 0 {
+            serde_json::from_str::<Value>(&o.stdout).ok()
+        } else {
+            None
+        }
+    })
+    .filter(|v| {
+        v.get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| !u.is_empty())
+    });
     let pr_json = pr.map(|v| {
         json!({
             "url": v.get("url").cloned().unwrap_or(Value::Null),
@@ -4719,7 +4776,7 @@ pub async fn git_gh_auth(State(state): State<DashboardState>, uri: Uri) -> Respo
         Ok(r) => r,
         Err(e) => return e,
     };
-    match gh_run(&cwd, &["auth", "status"]) {
+    match gh_run(&cwd, &cwd, &["auth", "status"]) {
         None => Json(json!({ "available": false, "authenticated": false })).into_response(),
         Some(out) => Json(json!({
             "available": true,
@@ -6001,6 +6058,165 @@ mod tests {
         let plain =
             body_json(git_status(State(state.clone()), uri("/api/git/status?path=.")).await).await;
         assert_eq!(plain, Value::Null);
+    }
+
+    #[tokio::test]
+    async fn git_discovery_stops_at_profile_root() {
+        if !git_cli_available() {
+            eprintln!("skip: git CLI not available");
+            return;
+        }
+        let parent = tempfile::tempdir().expect("parent tempdir");
+        run_git(parent.path(), &["init", "-b", "parent-main"]);
+        std::fs::write(parent.path().join("parent.txt"), b"parent\n").expect("write parent");
+        run_git(parent.path(), &["add", "parent.txt"]);
+        run_git(parent.path(), &["commit", "-m", "parent initial"]);
+
+        let profile_root = parent.path().join("profile");
+        let plain = profile_root.join("plain");
+        std::fs::create_dir_all(&plain).expect("mkdir plain");
+        std::fs::write(plain.join("note.txt"), b"note\n").expect("write note");
+
+        let state = test_state(&profile_root);
+
+        // fs_default_cwd must not pick up parent's branch.
+        let default_cwd =
+            body_json(fs_default_cwd(State(state.clone()), uri("/api/fs/default-cwd")).await).await;
+        assert_eq!(
+            default_cwd["branch"], "",
+            "fs_default_cwd leaked parent repo branch: {default_cwd}"
+        );
+
+        // Read routes must treat profile_root and its non-repo child as non-repos.
+        for path in [enc(&profile_root), enc(&plain)] {
+            let status = body_json(
+                git_status(
+                    State(state.clone()),
+                    uri(&format!("/api/git/status?path={path}")),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, Value::Null, "status leaked parent repo: {status}");
+
+            let branches = body_json(
+                git_branches(
+                    State(state.clone()),
+                    uri(&format!("/api/git/branches?path={path}")),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(
+                branches["branches"].as_array().expect("branches").len(),
+                0,
+                "branches leaked parent repo: {branches}"
+            );
+
+            let log = body_json(
+                git_log(
+                    State(state.clone()),
+                    uri(&format!("/api/git/log?path={path}&limit=5")),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(
+                log["commits"].as_array().expect("commits").len(),
+                0,
+                "log leaked parent repo: {log}"
+            );
+        }
+
+        // Write/branch routes must not operate on the parent repo.
+        let stage_resp = git_stage(
+            State(state.clone()),
+            uri("/api/git/review/stage"),
+            Json(json!({ "path": enc(&plain), "file": "note.txt" })),
+        )
+        .await;
+        assert_eq!(
+            stage_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "stage must not touch parent repo"
+        );
+        let switch_resp = git_branch_switch(
+            State(state.clone()),
+            uri("/api/git/branch/switch"),
+            Json(json!({ "path": enc(&profile_root), "branch": "parent-main" })),
+        )
+        .await;
+        assert_eq!(
+            switch_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "branch switch must not touch parent repo"
+        );
+
+        // A git repo *inside* profile_root must still work normally.
+        let inner = profile_root.join("inner");
+        std::fs::create_dir_all(&inner).expect("mkdir inner");
+        run_git(&inner, &["init", "-b", "inner-main"]);
+        std::fs::write(inner.join("inner.txt"), b"inner\n").expect("write inner");
+        run_git(&inner, &["add", "inner.txt"]);
+        run_git(&inner, &["commit", "-m", "inner initial"]);
+
+        let inner_status = body_json(
+            git_status(
+                State(state.clone()),
+                uri(&format!("/api/git/status?path={}", enc(&inner))),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            inner_status["branch"], "inner-main",
+            "inner repo status failed: {inner_status}"
+        );
+
+        // A git repo *at* profile_root itself (even beneath a parent repo) must still work.
+        let nested_root = parent.path().join("nested_profile");
+        std::fs::create_dir_all(&nested_root).expect("mkdir nested_root");
+        run_git(&nested_root, &["init", "-b", "root-main"]);
+        std::fs::write(nested_root.join("r.txt"), b"r\n").expect("write r");
+        run_git(&nested_root, &["add", "r.txt"]);
+        run_git(&nested_root, &["commit", "-m", "root initial"]);
+        let nested_state = test_state(&nested_root);
+        let nested_default = body_json(
+            fs_default_cwd(State(nested_state.clone()), uri("/api/fs/default-cwd")).await,
+        )
+        .await;
+        assert_eq!(
+            nested_default["branch"], "root-main",
+            "profile root repo should still work: {nested_default}"
+        );
+        let nested_status =
+            body_json(git_status(State(nested_state), uri("/api/git/status?path=.")).await).await;
+        assert_eq!(
+            nested_status["branch"], "root-main",
+            "profile root status should still work: {nested_status}"
+        );
+    }
+
+    #[test]
+    fn apply_git_ceiling_sets_parent_and_clears_at_fs_root() {
+        use std::ffi::OsStr;
+
+        let mut cmd = Command::new("true");
+        apply_git_ceiling(&mut cmd, StdPath::new("/tmp/parent/profile"));
+        let env_val = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("GIT_CEILING_DIRECTORIES"))
+            .and_then(|(_, v)| v);
+        assert_eq!(env_val, Some(OsStr::new("/tmp/parent")));
+
+        let mut root_cmd = Command::new("true");
+        root_cmd.env("GIT_CEILING_DIRECTORIES", "/should/be/removed");
+        apply_git_ceiling(&mut root_cmd, StdPath::new("/"));
+        let removed_val = root_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("GIT_CEILING_DIRECTORIES"))
+            .map(|(_, v)| v);
+        assert_eq!(removed_val, Some(None));
     }
 
     #[tokio::test]
