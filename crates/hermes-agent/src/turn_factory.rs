@@ -343,6 +343,24 @@ pub fn config_base_url_at(home: &Path) -> Option<String> {
     (!base.is_empty()).then(|| base.to_owned())
 }
 
+/// `model.base_url` from a parsed profile config, only when
+/// `model.provider` resolves via [`native_provider_wire`] to
+/// [`JudgeWire::Anthropic`]. Prevents another provider's relay
+/// endpoint (e.g. OpenAI/OpenRouter) from leaking onto Anthropic
+/// requests and receiving Anthropic credentials.
+fn configured_anthropic_base_url(config: Option<&serde_json::Value>) -> Option<&str> {
+    let model = config?.get("model")?;
+    let provider = model.get("provider")?.as_str()?;
+    if native_provider_wire(provider) != Some(JudgeWire::Anthropic) {
+        return None;
+    }
+    model
+        .get("base_url")?
+        .as_str()
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+}
+
 /// `model.provider` from one home's `config.yaml` (map form only,
 /// trimmed, non-empty). This is the configured chat-routing key:
 /// an explicit model prefix beats it in [`chat_wire_for`], and it
@@ -4399,6 +4417,7 @@ fn chat_route_at(
         .as_str()
         .map(str::trim)
         .filter(|base| !base.is_empty());
+    let configured_anthropic_base = configured_anthropic_base_url(Some(&config));
     let openai_base = secrets
         .get("HERMES_LLM_BASE_URL")
         .map(str::trim)
@@ -4411,7 +4430,7 @@ fn chat_route_at(
     let pinned_base = secrets.base_url_pin.as_deref();
     let configured_base_for = |wire| match wire {
         JudgeWire::OpenAi => openai_base,
-        JudgeWire::Anthropic => configured_base.unwrap_or(JUDGE_ANTHROPIC_BASE_URL),
+        JudgeWire::Anthropic => configured_anthropic_base.unwrap_or(JUDGE_ANTHROPIC_BASE_URL),
         // A saved base URL can belong to the provider used before Codex. It is a
         // Codex relay only when the profile also gives it a key of its own.
         JudgeWire::Codex if configured_wire == Some(JudgeWire::Codex) && has_relay_key => {
@@ -5192,6 +5211,24 @@ struct AuxMcpSampler {
     config: Option<serde_json::Value>,
 }
 
+fn resolve_aux_base_url(
+    wire: JudgeWire,
+    slot_base_url: Option<&str>,
+    config: Option<&serde_json::Value>,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) -> String {
+    let aux_base = slot_base_url
+        .map(str::to_owned)
+        .unwrap_or_else(|| match wire {
+            JudgeWire::Anthropic => configured_anthropic_base_url(config)
+                .unwrap_or_default()
+                .to_owned(),
+            _ => String::new(),
+        });
+    resolve_judge_base(wire, &aux_base, profile_home, secrets)
+}
+
 impl mcp_requests::McpSampler for AuxMcpSampler {
     fn transport_for(&self, model: Option<&str>) -> Result<(Arc<dyn Transport>, String), String> {
         let slot = aux_mcp_slot(self.config.as_ref());
@@ -5210,11 +5247,13 @@ impl mcp_requests::McpSampler for AuxMcpSampler {
             let wire = vision_wire_for(slot.provider.as_deref(), &effective).map_err(|error| {
                 format!("auxiliary MCP sampling route unavailable (model {effective}): {error}")
             })?;
-            let aux_base = slot.base_url.clone().unwrap_or_else(|| match wire {
-                JudgeWire::Anthropic => config_base_url_at(&self.profile_home).unwrap_or_default(),
-                _ => String::new(),
-            });
-            let base_url = resolve_judge_base(wire, &aux_base, &self.profile_home, &self.secrets);
+            let base_url = resolve_aux_base_url(
+                wire,
+                slot.base_url.as_deref(),
+                self.config.as_ref(),
+                &self.profile_home,
+                &self.secrets,
+            );
             let transport = make_aux_judge_transport(
                 wire,
                 base_url,
@@ -5359,14 +5398,16 @@ fn vision_config_at_with_fallback_model(
                 )
             })?;
             // Slot `base_url` wins on every wire; without one
-            // the Anthropic wire keeps the chat path's
-            // `model.base_url` honoring and the rest fall to
-            // their existing resolution defaults.
-            let aux_base = slot.base_url.clone().unwrap_or_else(|| match wire {
-                JudgeWire::Anthropic => config_base_url_at(profile_home).unwrap_or_default(),
-                _ => String::new(),
-            });
-            let base_url = resolve_judge_base(wire, &aux_base, profile_home, secrets);
+            // the Anthropic wire honors `model.base_url` only
+            // when `model.provider` resolves to Anthropic, and
+            // the rest fall to their existing resolution defaults.
+            let base_url = resolve_aux_base_url(
+                wire,
+                slot.base_url.as_deref(),
+                config_value.as_ref(),
+                profile_home,
+                secrets,
+            );
             let codex_relay = wire == JudgeWire::Codex && !is_official_codex_base_url(&base_url);
             let transport = make_aux_judge_transport(
                 wire,
@@ -15119,8 +15160,158 @@ fallback_providers:
         assert!(error.contains("requires its own key"), "{error}");
 
         let blank = ProfileSecrets::default().with_base_url_pin(Some("  "));
-        let route = chat_route_at("fixture", home, &blank, Some("anthropic")).unwrap();
+        let route = chat_route_at("fixture", home, &blank, Some("openai")).unwrap();
         assert_eq!(route.base_url, "https://profile.example.invalid/v1");
+        let anthropic_route = chat_route_at("fixture", home, &blank, Some("anthropic")).unwrap();
+        assert_eq!(anthropic_route.base_url, JUDGE_ANTHROPIC_BASE_URL);
+    }
+
+    #[test]
+    fn chat_route_at_ignores_foreign_model_base_url_for_anthropic() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let relay = "http://127.0.0.1:9999/v1";
+        let secrets = ProfileSecrets::default();
+        for provider in ["openai", "openrouter", "openai-codex"] {
+            std::fs::write(
+                home.join("config.yaml"),
+                format!("model:\n  provider: {provider}\n  base_url: {relay}\n"),
+            )
+            .unwrap();
+            let by_override = chat_route_at("claude-sonnet-4", home, &secrets, Some("anthropic"))
+                .unwrap();
+            assert_eq!(by_override.wire, JudgeWire::Anthropic, "{provider}");
+            assert_eq!(
+                by_override.base_url, JUDGE_ANTHROPIC_BASE_URL,
+                "{provider} override"
+            );
+            let by_prefix =
+                chat_route_at("anthropic/claude-sonnet-4", home, &secrets, None).unwrap();
+            assert_eq!(by_prefix.wire, JudgeWire::Anthropic, "{provider}");
+            assert_eq!(
+                by_prefix.base_url, JUDGE_ANTHROPIC_BASE_URL,
+                "{provider} prefix"
+            );
+        }
+        // Unset provider also does not lend model.base_url to Anthropic.
+        std::fs::write(
+            home.join("config.yaml"),
+            format!("model:\n  base_url: {relay}\n"),
+        )
+        .unwrap();
+        let unset = chat_route_at("claude-sonnet-4", home, &secrets, None).unwrap();
+        assert_eq!(unset.wire, JudgeWire::Anthropic);
+        assert_eq!(unset.base_url, JUDGE_ANTHROPIC_BASE_URL);
+
+        // When model.provider IS Anthropic, custom model.base_url is preserved.
+        let custom = "https://custom.anthropic.example.invalid/v1";
+        for provider in ["anthropic", "claude"] {
+            std::fs::write(
+                home.join("config.yaml"),
+                format!("model:\n  provider: {provider}\n  base_url: {custom}\n"),
+            )
+            .unwrap();
+            let route = chat_route_at("claude-sonnet-4", home, &secrets, None).unwrap();
+            assert_eq!(route.wire, JudgeWire::Anthropic, "{provider}");
+            assert_eq!(route.base_url, custom, "{provider}");
+        }
+    }
+
+    #[tokio::test]
+    async fn aux_mcp_and_vision_ignore_foreign_model_base_url_for_anthropic() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let secrets = ProfileSecrets::default();
+        let relay = "http://127.0.0.1:9999/v1";
+
+        // Foreign model.provider + relay model.base_url must NOT leak onto Anthropic.
+        for provider in ["openai", "openrouter", "openai-codex"] {
+            let config = serde_json::json!({
+                "model": { "provider": provider, "base_url": relay }
+            });
+            assert_eq!(
+                configured_anthropic_base_url(Some(&config)),
+                None,
+                "{provider}"
+            );
+            assert_eq!(
+                resolve_aux_base_url(JudgeWire::Anthropic, None, Some(&config), home, &secrets),
+                JUDGE_ANTHROPIC_BASE_URL,
+                "{provider}"
+            );
+            // Explicit Anthropic slot.base_url still wins.
+            let slot_url = "https://slot.anthropic.example.invalid/v1";
+            assert_eq!(
+                resolve_aux_base_url(
+                    JudgeWire::Anthropic,
+                    Some(slot_url),
+                    Some(&config),
+                    home,
+                    &secrets,
+                ),
+                slot_url,
+                "{provider} explicit slot"
+            );
+        }
+        // Unset model.provider also does not leak model.base_url to Anthropic.
+        let unset = serde_json::json!({ "model": { "base_url": relay } });
+        assert_eq!(
+            resolve_aux_base_url(JudgeWire::Anthropic, None, Some(&unset), home, &secrets),
+            JUDGE_ANTHROPIC_BASE_URL
+        );
+
+        // When model.provider IS Anthropic, both AuxMcpSampler and vision keep model.base_url.
+        let (anthropic_base, anthropic_cap) = fake_error_server();
+        let fixture_key = ["sk", "ant", "fixture-aux"].join("-");
+        let anthropic_config = serde_json::json!({
+            "model": { "provider": "anthropic", "base_url": anthropic_base }
+        });
+        assert_eq!(
+            resolve_aux_base_url(
+                JudgeWire::Anthropic,
+                None,
+                Some(&anthropic_config),
+                home,
+                &secrets,
+            ),
+            anthropic_base
+        );
+        std::fs::write(
+            home.join("config.yaml"),
+            format!(
+                "model:\n  provider: anthropic\n  base_url: {anthropic_base}\n\
+                 auxiliary:\n  mcp:\n    provider: anthropic\n    model: claude-test\n    api_key: {fixture_key}\n  vision:\n    provider: anthropic\n    model: claude-test\n    api_key: {fixture_key}\n"
+            ),
+        )
+        .unwrap();
+        let (mcp_transport, _) = aux_mcp_sampler(home, &secrets, None)
+            .transport_for(None)
+            .expect("aux mcp transport resolves");
+        let _ = mcp_transport
+            .complete(&NormalizedRequest::new("claude-test", vec![]))
+            .await;
+        assert_eq!(
+            anthropic_cap.lock().unwrap().len(),
+            1,
+            "AuxMcpSampler must still honor Anthropic model.base_url"
+        );
+        let vision = vision_config_at_with_fallback_model(
+            home,
+            &secrets,
+            vec![home.to_path_buf()],
+            Arc::new(hermes_media::ReqwestTransport::new()),
+            None,
+        )
+        .expect("aux vision transport resolves");
+        let _ = vision
+            .transport
+            .complete(&NormalizedRequest::new("claude-test", vec![]))
+            .await;
+        assert_eq!(
+            anthropic_cap.lock().unwrap().len(),
+            2,
+            "vision_config_at_with_fallback_model must still honor Anthropic model.base_url"
+        );
     }
 
     #[test]
