@@ -6,19 +6,24 @@
 //! form-encoded (`From`, `To`, `Body`, `MessageSid`); webhook
 //! signatures are HMAC-SHA1 over `url + sorted(k+v)` base64-encoded.
 
+use crate::common::intake::{IntakeError, WebhookIntake};
 use crate::common::{
     Inbox, basic_auth_header, chunk_text, constant_time_eq, form_encode, form_value, malformed,
     now_unix_secs, parse_form_urlencoded, platform_error, resolve_setting, trim_base_url,
 };
 use crate::transport::{HttpRequest, HttpTransport, transport_error};
 use base64::Engine as _;
-use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+use hermes_gateway::messaging::Event;
+use hermes_gateway::{
+    AdapterError, InboundMessage, Kind, OutboundMessage, PlatformAdapter, ReceiptId,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha1::Sha1;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -30,6 +35,159 @@ pub const DEFAULT_API_BASE: &str = "https://api.twilio.com/2010-04-01/Accounts";
 
 /// Per-segment-ish cap mirroring Python `MAX_SMS_LENGTH` (1600 chars).
 pub const MAX_SMS_LENGTH: usize = 1600;
+
+/// Maximum accepted inbound Twilio webhook POST body size, in bytes.
+pub const WEBHOOK_MAX_BODY_BYTES: usize = 65_536;
+
+/// Bounded acknowledged intake capacity for inbound SMS webhook events.
+pub const WEBHOOK_INTAKE_CAPACITY: usize = 64;
+
+/// Replay-deduplication TTL for accepted `MessageSid` values (24 hours).
+pub const SID_DEDUP_TTL: Duration = Duration::from_secs(86_400);
+
+/// Maximum number of `MessageSid` entries retained in the replay map.
+pub const SID_DEDUP_MAX_ENTRIES: usize = 10_000;
+
+/// Empty TwiML response returned on 200, 400, 403, and 413.
+pub const EMPTY_TWIML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response></Response>";
+
+/// Validate an explicit external Twilio webhook URL: HTTPS, non-empty
+/// host, no username/password, and no fragment.
+pub fn is_valid_webhook_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+/// Strictly decode an `application/x-www-form-urlencoded` body.
+///
+/// Requires valid UTF-8 input, valid `%XX` hex escapes, valid UTF-8
+/// decoded keys and values, and rejects duplicate keys (checked after
+/// percent-decoding).
+pub fn parse_strict_form(raw: &[u8]) -> Result<Vec<(String, String)>, &'static str> {
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid utf-8 in form body")?;
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for pair in text.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = strict_percent_decode(raw_key)?;
+        let val = strict_percent_decode(raw_val)?;
+        if !seen_keys.insert(key.clone()) {
+            return Err("duplicate form key");
+        }
+        out.push((key, val));
+    }
+    Ok(out)
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn strict_percent_decode(input: &str) -> Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err("truncated percent escape");
+                }
+                let hi = hex_digit(bytes[i + 1]).ok_or("invalid percent escape")?;
+                let lo = hex_digit(bytes[i + 2]).ok_or("invalid percent escape")?;
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8 in form field")
+}
+
+/// Error returned by [`SmsAdapter::submit_webhook_form`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmsWebhookError {
+    /// Invalid UTF-8, bad percent-encoding, duplicate key, or missing `From`/`MessageSid`.
+    BadRequest,
+    /// Missing/invalid configured webhook URL, auth token, or `X-Twilio-Signature`.
+    Forbidden,
+    /// Acknowledged intake refused or timed out.
+    Unavailable(IntakeError),
+}
+
+struct SidDedup {
+    entries: HashMap<String, Instant>,
+    order: VecDeque<(String, Instant)>,
+}
+
+impl SidDedup {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while self.order.front().is_some_and(|(_, inserted_at)| {
+            now.saturating_duration_since(*inserted_at) >= SID_DEDUP_TTL
+        }) {
+            let Some((sid, ts)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&sid) == Some(&ts) {
+                self.entries.remove(&sid);
+            }
+        }
+    }
+
+    fn contains_unexpired(&self, sid: &str, now: Instant) -> bool {
+        self.entries
+            .get(sid)
+            .is_some_and(|inserted_at| now.saturating_duration_since(*inserted_at) < SID_DEDUP_TTL)
+    }
+
+    fn record(&mut self, sid: &str, now: Instant) {
+        self.prune(now);
+        if self.contains_unexpired(sid, now) {
+            return;
+        }
+        self.entries.insert(sid.to_owned(), now);
+        self.order.push_back((sid.to_owned(), now));
+        while self.entries.len() > SID_DEDUP_MAX_ENTRIES {
+            let Some((oldest_sid, oldest_ts)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&oldest_sid) == Some(&oldest_ts) {
+                self.entries.remove(&oldest_sid);
+            }
+        }
+    }
+}
 
 /// Build the Twilio Messages endpoint URL and Basic-auth header value.
 pub fn messages_endpoint(api_base: &str, account_sid: &str, auth_token: &str) -> (String, String) {
@@ -215,7 +373,9 @@ pub struct SmsAdapter {
     transport: Arc<dyn HttpTransport>,
     config: SmsConfig,
     inbox: Arc<Inbox>,
+    intake: WebhookIntake,
     seen_sids: Mutex<HashSet<String>>,
+    sid_dedup: Mutex<SidDedup>,
     closed: AtomicBool,
 }
 
@@ -226,7 +386,9 @@ impl SmsAdapter {
             transport,
             config,
             inbox: Arc::new(Inbox::default()),
+            intake: WebhookIntake::new(WEBHOOK_INTAKE_CAPACITY),
             seen_sids: Mutex::new(HashSet::new()),
+            sid_dedup: Mutex::new(SidDedup::new()),
             closed: AtomicBool::new(false),
         }
     }
@@ -260,6 +422,90 @@ impl SmsAdapter {
         };
         let fields = parse_form_urlencoded(form_body);
         validate_twilio_signature(url, &fields, &self.config.auth_token(), signature)
+    }
+
+    /// Verify, parse, deduplicate, and durably submit one Twilio webhook
+    /// POST form body through [`WebhookIntake`].
+    ///
+    /// Returns `Ok(true)` when a new DM event was durably admitted, and
+    /// `Ok(false)` when the request was valid and intentionally ignored
+    /// (wrong `To`, empty `Body`, own-number echo, or unexpired replay).
+    /// `MessageSid` is recorded in the TTL replay map only after
+    /// `intake.submit` succeeds.
+    pub async fn submit_webhook_form(
+        &self,
+        raw_body: &[u8],
+        signature: &str,
+    ) -> Result<bool, SmsWebhookError> {
+        let fields = parse_strict_form(raw_body).map_err(|_| SmsWebhookError::BadRequest)?;
+        let Some(url) = self
+            .config
+            .webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| is_valid_webhook_url(u))
+        else {
+            return Err(SmsWebhookError::Forbidden);
+        };
+        let auth_token = self
+            .config
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if !validate_twilio_signature(url, &fields, auth_token, signature) {
+            return Err(SmsWebhookError::Forbidden);
+        }
+        let own = self
+            .config
+            .from_number
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let to = form_value(&fields, "To").unwrap_or("").trim();
+        if own.is_empty() || to != own {
+            return Ok(false);
+        }
+        let from = form_value(&fields, "From").unwrap_or("").trim();
+        let body = form_value(&fields, "Body").unwrap_or("").trim();
+        if body.is_empty() || from == own {
+            return Ok(false);
+        }
+        if from.is_empty() {
+            return Err(SmsWebhookError::BadRequest);
+        }
+        let message_sid = form_value(&fields, "MessageSid").unwrap_or("").trim();
+        if message_sid.is_empty() {
+            return Err(SmsWebhookError::BadRequest);
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(SmsWebhookError::Unavailable(IntakeError::Closed));
+        }
+        let now = Instant::now();
+        {
+            let dedup = self.sid_dedup.lock().expect("sid dedup lock");
+            if dedup.contains_unexpired(message_sid, now) {
+                return Ok(false);
+            }
+        }
+        let msg = InboundMessage {
+            platform: PLATFORM.to_owned(),
+            chat_id: from.to_owned(),
+            user_id: from.to_owned(),
+            text: body.to_owned(),
+            message_id: Some(message_sid.to_owned()),
+            timestamp: now_unix_secs(),
+        };
+        let mut event = Event::legacy(msg);
+        event.route.kind = Kind::Dm;
+        event.event_id = message_sid.to_owned();
+        self.intake
+            .submit(vec![event])
+            .await
+            .map_err(SmsWebhookError::Unavailable)?;
+        let mut dedup = self.sid_dedup.lock().expect("sid dedup lock");
+        dedup.record(message_sid, Instant::now());
+        Ok(true)
     }
 }
 
@@ -327,8 +573,23 @@ impl PlatformAdapter for SmsAdapter {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        self.intake.next().await
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.intake.settled(event_id, accepted);
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
         self.inbox.close();
         self.inbox.clear();
     }
@@ -549,5 +810,121 @@ mod tests {
         assert_eq!(adapter.next_inbound().await.expect("inbound").text, "ping");
         let dup = adapter.ingest_webhook(body).expect("ok");
         assert!(dup.is_none(), "replayed SID must not re-queue");
+    }
+
+    #[test]
+    fn strict_form_rejects_bad_encoding_and_duplicates() {
+        let fields = parse_strict_form(b"From=%2B15550101&Body=hello+world&MessageSid=SM1")
+            .expect("valid form");
+        assert_eq!(form_value(&fields, "From"), Some("+15550101"));
+        assert_eq!(form_value(&fields, "Body"), Some("hello world"));
+        assert_eq!(form_value(&fields, "MessageSid"), Some("SM1"));
+
+        assert!(parse_strict_form(b"\xff\xfe").is_err(), "invalid utf-8");
+        assert!(parse_strict_form(b"Body=%").is_err(), "truncated %");
+        assert!(parse_strict_form(b"Body=%2").is_err(), "short % escape");
+        assert!(parse_strict_form(b"Body=%ZZ").is_err(), "non-hex % escape");
+        assert!(
+            parse_strict_form(b"Body=%FF").is_err(),
+            "decoded invalid utf-8"
+        );
+        assert!(
+            parse_strict_form(b"Body=a&Body=b").is_err(),
+            "duplicate key must fail"
+        );
+        assert!(
+            parse_strict_form(b"%42ody=a&Body=b").is_err(),
+            "encoded duplicate key must fail"
+        );
+    }
+
+    #[test]
+    fn webhook_url_validation_requires_clean_https() {
+        assert!(is_valid_webhook_url(
+            "https://hooks.example.test/webhooks/sms/default"
+        ));
+        assert!(is_valid_webhook_url(
+            "https://hooks.example.test/webhooks/sms/default?tenant=1"
+        ));
+        assert!(!is_valid_webhook_url("http://hooks.example.test/hook"));
+        assert!(!is_valid_webhook_url(
+            "https://user:pass@hooks.example.test/hook"
+        ));
+        assert!(!is_valid_webhook_url(
+            "https://user@hooks.example.test/hook"
+        ));
+        assert!(!is_valid_webhook_url(
+            "https://hooks.example.test/hook#frag"
+        ));
+        assert!(!is_valid_webhook_url("https://hooks.example.test/hook#"));
+        assert!(!is_valid_webhook_url("not a url"));
+    }
+
+    #[tokio::test]
+    async fn submit_webhook_form_dedups_only_after_settlement() {
+        let fake = Arc::new(FakeTransport::with_handler(|_| {
+            HttpResponse::text(200, "{}")
+        }));
+        let adapter = Arc::new(SmsAdapter::new(fake, cfg()));
+        let url = "https://example.test/webhooks/twilio";
+        let raw = b"From=%2B15559998888&To=%2B15550001111&Body=hi&MessageSid=SM77";
+        let fields = parse_strict_form(raw).expect("valid");
+        let sig = twilio_signature(url, &fields, "secret-token");
+
+        // Rejected settlement must NOT record MessageSid in the replay map.
+        let submitter = Arc::clone(&adapter);
+        let rejected = tokio::spawn(async move { submitter.submit_webhook_form(raw, &sig).await });
+        let first = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("first event")
+            .expect("event present");
+        assert_eq!(first.event_id, "SM77");
+        assert_eq!(first.route.kind, Kind::Dm);
+        adapter.settled("SM77", false).await;
+        assert_eq!(
+            rejected.await.expect("join"),
+            Err(SmsWebhookError::Unavailable(IntakeError::Retry))
+        );
+
+        // Retry after refused settlement must be accepted and queued again.
+        let retry_sig = twilio_signature(url, &fields, "secret-token");
+        let submitter2 = Arc::clone(&adapter);
+        let accepted =
+            tokio::spawn(async move { submitter2.submit_webhook_form(raw, &retry_sig).await });
+        let second = tokio::time::timeout(Duration::from_secs(5), adapter.next_event())
+            .await
+            .expect("retry event")
+            .expect("event present");
+        assert_eq!(second.event_id, "SM77");
+        adapter.settled("SM77", true).await;
+        assert_eq!(accepted.await.expect("join"), Ok(true));
+
+        // Subsequent delivery with the same SID is deduplicated.
+        let dup_sig = twilio_signature(url, &fields, "secret-token");
+        assert_eq!(adapter.submit_webhook_form(raw, &dup_sig).await, Ok(false));
+
+        // Missing MessageSid is rejected with BadRequest.
+        let no_sid = b"From=%2B15559998888&To=%2B15550001111&Body=hi";
+        let no_sid_fields = parse_strict_form(no_sid).expect("valid");
+        let no_sid_sig = twilio_signature(url, &no_sid_fields, "secret-token");
+        assert_eq!(
+            adapter.submit_webhook_form(no_sid, &no_sid_sig).await,
+            Err(SmsWebhookError::BadRequest)
+        );
+
+        // Wrong To / empty Body / own-number echo return Ok(false).
+        for ignored in [
+            b"From=%2B15559998888&To=%2B15550009999&Body=hi&MessageSid=SM78".as_slice(),
+            b"From=%2B15559998888&To=%2B15550001111&Body=&MessageSid=SM79".as_slice(),
+            b"From=%2B15550001111&To=%2B15550001111&Body=echo&MessageSid=SM80".as_slice(),
+        ] {
+            let f = parse_strict_form(ignored).expect("valid");
+            let s = twilio_signature(url, &f, "secret-token");
+            assert_eq!(adapter.submit_webhook_form(ignored, &s).await, Ok(false));
+        }
+
+        // Quiesce closes intake.
+        adapter.quiesce().await.expect("quiesce");
+        assert!(adapter.next_event().await.is_none());
     }
 }
