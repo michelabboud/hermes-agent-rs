@@ -17,15 +17,24 @@ use crate::common::{
     Inbox, malformed, next_counter, now_unix_secs, platform_error, resolve_setting,
 };
 use async_trait::async_trait;
+use hermes_gateway::messaging::{Event, Kind, Route};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use lettre::message::Mailbox;
 use lettre::{Address, Message};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 
 /// Platform id for this adapter.
 pub const PLATFORM: &str = "email";
+
+const EVENT_QUEUE_CAPACITY: usize = 64;
+const SETTLE_CHANNEL_CAPACITY: usize = 64;
+const MAX_REPLY_CONTEXTS: usize = 5000;
+const MIN_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// SMTP submission seam. Implementations hand one fully-built lettre
 /// message to the MTA; the adapter never opens sockets itself.
@@ -42,11 +51,24 @@ pub struct LettreSmtpTransport {
 
 impl LettreSmtpTransport {
     /// Connect to `host` on `port` with credentials and TLS required
-    /// (the lettre `relay` defaults, matching Python's implicit TLS /
-    /// STARTTLS submission flow).
+    /// (the lettre `relay` defaults, implicit TLS with certificate and
+    /// hostname verification).
     pub fn new(host: &str, port: u16, username: &str, password: &str) -> Result<Self, String> {
         use lettre::transport::smtp::authentication::Credentials;
         let transport = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::relay(host)
+            .map_err(|e| e.to_string())?
+            .port(port)
+            .credentials(Credentials::new(username.to_owned(), password.to_owned()))
+            .build();
+        Ok(Self { transport })
+    }
+
+    /// Connect to `host` on `port` with credentials and mandatory
+    /// verified `STARTTLS` upgrade (certificate and hostname
+    /// verification enabled).
+    pub fn starttls(host: &str, port: u16, username: &str, password: &str) -> Result<Self, String> {
+        use lettre::transport::smtp::authentication::Credentials;
+        let transport = lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(host)
             .map_err(|e| e.to_string())?
             .port(port)
             .credentials(Credentials::new(username.to_owned(), password.to_owned()))
@@ -368,14 +390,264 @@ pub fn normalize_inbound(parsed: &ParsedEmail) -> InboundMessage {
     }
 }
 
+/// Injectable IMAP mailbox operations for [`EmailAdapter::run_mail_loop`].
+#[async_trait]
+pub trait ImapMailClient: Send + Sync {
+    /// Select `INBOX` and return its nonzero `UIDVALIDITY`.
+    async fn select_inbox(&mut self) -> Result<u32, AdapterError>;
+    /// Search for unseen message UIDs in `INBOX`.
+    async fn search_unseen(&mut self) -> Result<Vec<u32>, AdapterError>;
+    /// Fetch pinned headers for `uid` without marking `\Seen`.
+    async fn fetch_headers(&mut self, uid: u32) -> Result<Vec<u8>, AdapterError>;
+    /// Fetch full message bytes for `uid` without marking `\Seen`.
+    async fn fetch_body(&mut self, uid: u32) -> Result<Vec<u8>, AdapterError>;
+    /// Mark `uid` as `\Seen`.
+    async fn mark_seen(&mut self, uid: u32) -> Result<(), AdapterError>;
+}
+
+/// Injectable IMAP session factory for [`EmailAdapter::run_mail_loop`].
+#[async_trait]
+pub trait ImapConnector: Send + Sync {
+    /// Establish a verified-TLS authenticated IMAP session.
+    async fn connect(&self) -> Result<Box<dyn ImapMailClient>, AdapterError>;
+}
+
+struct ProductionImapClient(AsyncMutex<imap::ImapSession>);
+
+#[async_trait]
+impl ImapMailClient for ProductionImapClient {
+    async fn select_inbox(&mut self) -> Result<u32, AdapterError> {
+        self.0.get_mut().select_inbox().await
+    }
+
+    async fn search_unseen(&mut self) -> Result<Vec<u32>, AdapterError> {
+        self.0.get_mut().search_unseen().await
+    }
+
+    async fn fetch_headers(&mut self, uid: u32) -> Result<Vec<u8>, AdapterError> {
+        self.0.get_mut().fetch_headers(uid).await
+    }
+
+    async fn fetch_body(&mut self, uid: u32) -> Result<Vec<u8>, AdapterError> {
+        self.0.get_mut().fetch_body(uid).await
+    }
+
+    async fn mark_seen(&mut self, uid: u32) -> Result<(), AdapterError> {
+        self.0.get_mut().mark_seen(uid).await
+    }
+}
+
+/// Production IMAP connector wrapping [`imap::ImapSession::connect`].
+pub struct ProductionImapConnector {
+    config: imap::ImapConfig,
+}
+
+impl ProductionImapConnector {
+    /// Build a connector for the given verified-TLS IMAP config.
+    pub fn new(config: imap::ImapConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[async_trait]
+impl ImapConnector for ProductionImapConnector {
+    async fn connect(&self) -> Result<Box<dyn ImapMailClient>, AdapterError> {
+        let session = imap::ImapSession::connect(&self.config).await?;
+        Ok(Box::new(ProductionImapClient(AsyncMutex::new(session))))
+    }
+}
+
+/// Configuration for bounded, authenticated IMAP polling.
+#[derive(Debug, Clone)]
+pub struct MailPollOptions {
+    /// Pinned receiver `authserv-id` required in the first `Authentication-Results` header.
+    pub authserv_id: String,
+    /// Interval between poll cycles (clamped to at least 1 second; default 15 seconds).
+    pub poll_interval: Duration,
+    /// Exact ASCII-lowercased sender addresses admitted before fetching body bytes.
+    pub allowed_users: HashSet<String>,
+    /// Allow any receiver-authenticated sender to trigger body fetch.
+    pub allow_all_users: bool,
+}
+
+impl MailPollOptions {
+    /// Construct default poll options with an empty allowlist and 15-second interval.
+    pub fn new(authserv_id: impl Into<String>) -> Self {
+        Self {
+            authserv_id: authserv_id.into(),
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            allowed_users: HashSet::new(),
+            allow_all_users: false,
+        }
+    }
+}
+
+struct MailPollState {
+    connector: Arc<dyn ImapConnector>,
+    options: MailPollOptions,
+    settle_tx: mpsc::Sender<(u32, u32)>,
+    settle_rx: AsyncMutex<mpsc::Receiver<(u32, u32)>>,
+}
+
+#[derive(Clone)]
+struct ReplyContextEntry {
+    sender: String,
+    context: ThreadContext,
+}
+
+#[derive(Default)]
+struct ReplyContexts {
+    entries: HashMap<String, ReplyContextEntry>,
+    order: VecDeque<String>,
+}
+
+impl ReplyContexts {
+    fn insert(&mut self, event_id: &str, sender: &str, context: ThreadContext) {
+        let entry = ReplyContextEntry {
+            sender: sender.to_ascii_lowercase(),
+            context,
+        };
+        if self.entries.contains_key(event_id) {
+            self.entries.insert(event_id.to_owned(), entry);
+            return;
+        }
+        self.order.push_back(event_id.to_owned());
+        self.entries.insert(event_id.to_owned(), entry);
+        while self.order.len() > MAX_REPLY_CONTEXTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, event_id: &str) -> Option<ReplyContextEntry> {
+        self.entries.get(event_id).cloned()
+    }
+
+    fn remove(&mut self, event_id: &str) {
+        if self.entries.remove(event_id).is_some()
+            && let Some(pos) = self.order.iter().position(|id| id == event_id)
+        {
+            self.order.remove(pos);
+        }
+    }
+}
+
+struct EventQueueState {
+    queue: VecDeque<Event>,
+    closed: bool,
+}
+
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+    capacity: usize,
+    changed: Notify,
+}
+
+impl EventQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(EventQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            capacity: capacity.max(1),
+            changed: Notify::new(),
+        }
+    }
+
+    fn free_slots(&self) -> usize {
+        let state = self.state.lock().expect("event queue lock");
+        if state.closed {
+            0
+        } else {
+            self.capacity.saturating_sub(state.queue.len())
+        }
+    }
+
+    fn try_push(&self, event: Event) -> bool {
+        {
+            let mut state = self.state.lock().expect("event queue lock");
+            if state.closed || state.queue.len() >= self.capacity {
+                return false;
+            }
+            state.queue.push_back(event);
+        }
+        self.changed.notify_one();
+        true
+    }
+
+    async fn next(&self) -> Option<Event> {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("event queue lock");
+                if let Some(event) = state.queue.pop_front() {
+                    return Some(event);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut state = self.state.lock().expect("event queue lock");
+            state.closed = true;
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn clear(&self) {
+        self.state.lock().expect("event queue lock").queue.clear();
+    }
+}
+
+fn log_once(last_error: &mut Option<String>, message: &str) {
+    if last_error.as_deref() != Some(message) {
+        eprintln!("hermes-agent gateway: email imap poll error: {message}");
+        *last_error = Some(message.to_owned());
+    }
+}
+
+async fn mark_seen_or_retry(
+    client: &mut dyn ImapMailClient,
+    uidvalidity: u32,
+    uid: u32,
+    pending_acks: &mut Vec<(u32, u32)>,
+    last_error: &mut Option<String>,
+) {
+    match client.mark_seen(uid).await {
+        Ok(()) => *last_error = None,
+        Err(err) => {
+            log_once(last_error, &err.to_string());
+            if !pending_acks.contains(&(uidvalidity, uid)) {
+                pending_acks.push((uidvalidity, uid));
+            }
+        }
+    }
+}
+
 /// Email adapter implementing the frozen F3a contract. `chat_id` is the
-/// recipient address; `reply_to` carries the original Message-ID when
-/// the caller knows it (otherwise the remembered thread context wins).
+/// recipient address; `reply_to` carries either a polled event id
+/// (`"<UIDVALIDITY>:<UID>"`, resolved via per-message reply context) or
+/// an explicit original Message-ID when the caller knows it (otherwise
+/// the remembered thread context wins).
 pub struct EmailAdapter {
     smtp: Arc<dyn SmtpTransport>,
     config: EmailConfig,
     threads: Mutex<HashMap<String, ThreadContext>>,
+    reply_contexts: Mutex<ReplyContexts>,
+    pending_uids: Mutex<HashMap<String, (u32, u32)>>,
+    events: EventQueue,
     inbox: Arc<Inbox>,
+    mail_poll: Option<MailPollState>,
+    stop_notify: Notify,
     closed: AtomicBool,
 }
 
@@ -386,9 +658,37 @@ impl EmailAdapter {
             smtp,
             config,
             threads: Mutex::new(HashMap::new()),
+            reply_contexts: Mutex::new(ReplyContexts::default()),
+            pending_uids: Mutex::new(HashMap::new()),
+            events: EventQueue::new(EVENT_QUEUE_CAPACITY),
             inbox: Arc::new(Inbox::default()),
+            mail_poll: None,
+            stop_notify: Notify::new(),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Attach bounded, receiver-authenticated IMAP polling to this adapter.
+    pub fn with_mail_poll(
+        mut self,
+        connector: Arc<dyn ImapConnector>,
+        mut options: MailPollOptions,
+    ) -> Self {
+        options.poll_interval = options.poll_interval.max(MIN_POLL_INTERVAL);
+        options.allowed_users = options
+            .allowed_users
+            .into_iter()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let (settle_tx, settle_rx) = mpsc::channel(SETTLE_CHANNEL_CAPACITY);
+        self.mail_poll = Some(MailPollState {
+            connector,
+            options,
+            settle_tx,
+            settle_rx: AsyncMutex::new(settle_rx),
+        });
+        self
     }
 
     /// Shared inbox handle.
@@ -408,6 +708,28 @@ impl EmailAdapter {
         );
     }
 
+    fn record_reply_context(&self, event_id: &str, sender: &str, context: ThreadContext) {
+        self.reply_contexts
+            .lock()
+            .expect("reply_contexts lock")
+            .insert(event_id, sender, context);
+    }
+
+    fn remove_reply_context(&self, event_id: &str) {
+        self.reply_contexts
+            .lock()
+            .expect("reply_contexts lock")
+            .remove(event_id);
+    }
+
+    fn is_pending_uid(&self, uidvalidity: u32, uid: u32) -> bool {
+        self.pending_uids
+            .lock()
+            .expect("pending_uids lock")
+            .values()
+            .any(|&pair| pair == (uidvalidity, uid))
+    }
+
     /// Normalise one inbound email, remember its thread, and queue it.
     pub fn ingest_message(&self, parsed: &ParsedEmail) -> InboundMessage {
         self.record_thread(
@@ -424,6 +746,255 @@ impl EmailAdapter {
         msg
     }
 
+    /// Poll IMAP until quiesce/shutdown, verifying receiver authentication
+    /// and sender admission before any full-body fetch and marking accepted
+    /// UIDs `\Seen` only after `settled(event_id, true)` with matching
+    /// `UIDVALIDITY`.
+    pub async fn run_mail_loop(self: &Arc<Self>) {
+        let Some(poll) = self.mail_poll.as_ref() else {
+            return;
+        };
+        let mut client: Option<Box<dyn ImapMailClient>> = None;
+        let mut pending_acks: Vec<(u32, u32)> = Vec::new();
+        let mut last_error: Option<String> = None;
+        let mut next_poll_at = tokio::time::Instant::now();
+
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            {
+                let mut rx = poll.settle_rx.lock().await;
+                while let Ok(item) = rx.try_recv() {
+                    if !pending_acks.contains(&item) {
+                        pending_acks.push(item);
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            let free_slots = self.events.free_slots();
+            let need_poll = now >= next_poll_at;
+            if need_poll && free_slots == 0 && pending_acks.is_empty() {
+                next_poll_at = now + poll.options.poll_interval.min(MIN_POLL_INTERVAL);
+            } else if !pending_acks.is_empty() || need_poll {
+                if client.is_none() {
+                    match poll.connector.connect().await {
+                        Ok(c) => {
+                            client = Some(c);
+                            last_error = None;
+                        }
+                        Err(err) => {
+                            log_once(&mut last_error, &err.to_string());
+                            next_poll_at = tokio::time::Instant::now() + poll.options.poll_interval;
+                        }
+                    }
+                }
+
+                if let Some(c) = client.as_mut() {
+                    match c.select_inbox().await {
+                        Ok(uv) => {
+                            let mut remaining = Vec::new();
+                            for (ack_uv, ack_uid) in std::mem::take(&mut pending_acks) {
+                                if ack_uv != uv {
+                                    continue;
+                                }
+                                if let Err(err) = c.mark_seen(ack_uid).await {
+                                    log_once(&mut last_error, &err.to_string());
+                                    remaining.push((ack_uv, ack_uid));
+                                } else {
+                                    last_error = None;
+                                }
+                            }
+                            pending_acks = remaining;
+
+                            if need_poll && !self.closed.load(Ordering::Acquire) {
+                                let free_slots = self.events.free_slots();
+                                if free_slots == 0 {
+                                    next_poll_at = tokio::time::Instant::now()
+                                        + poll.options.poll_interval.min(MIN_POLL_INTERVAL);
+                                } else {
+                                    match c.search_unseen().await {
+                                        Ok(uids) => {
+                                            last_error = None;
+                                            let candidates: Vec<u32> = uids
+                                                .into_iter()
+                                                .filter(|&uid| {
+                                                    !self.is_pending_uid(uv, uid)
+                                                        && !pending_acks.contains(&(uv, uid))
+                                                })
+                                                .take(free_slots)
+                                                .collect();
+                                            for uid in candidates {
+                                                if self.closed.load(Ordering::Acquire) {
+                                                    break;
+                                                }
+                                                self.process_uid(
+                                                    c.as_mut(),
+                                                    uv,
+                                                    uid,
+                                                    &poll.options,
+                                                    &mut pending_acks,
+                                                    &mut last_error,
+                                                )
+                                                .await;
+                                            }
+                                            next_poll_at = tokio::time::Instant::now()
+                                                + poll.options.poll_interval;
+                                        }
+                                        Err(err) => {
+                                            log_once(&mut last_error, &err.to_string());
+                                            client = None;
+                                            next_poll_at = tokio::time::Instant::now()
+                                                + poll.options.poll_interval;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log_once(&mut last_error, &err.to_string());
+                            client = None;
+                            next_poll_at = tokio::time::Instant::now() + poll.options.poll_interval;
+                        }
+                    }
+                }
+            }
+
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+
+            let stopped = self.stop_notify.notified();
+            tokio::pin!(stopped);
+            let _ = stopped.as_mut().enable();
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            let sleep = tokio::time::sleep_until(next_poll_at);
+            if client.is_some() {
+                let mut rx = poll.settle_rx.lock().await;
+                tokio::select! {
+                    _ = sleep => {}
+                    maybe_ack = rx.recv() => {
+                        if let Some(item) = maybe_ack && !pending_acks.contains(&item) {
+                            pending_acks.push(item);
+                        }
+                    }
+                    _ = stopped => break,
+                }
+            } else {
+                tokio::select! {
+                    _ = sleep => {}
+                    _ = stopped => break,
+                }
+            }
+        }
+    }
+
+    async fn process_uid(
+        &self,
+        client: &mut dyn ImapMailClient,
+        uidvalidity: u32,
+        uid: u32,
+        options: &MailPollOptions,
+        pending_acks: &mut Vec<(u32, u32)>,
+        last_error: &mut Option<String>,
+    ) {
+        let headers = match client.fetch_headers(uid).await {
+            Ok(bytes) => bytes,
+            Err(AdapterError::Malformed { .. }) => {
+                mark_seen_or_retry(client, uidvalidity, uid, pending_acks, last_error).await;
+                return;
+            }
+            Err(err) => {
+                log_once(last_error, &err.to_string());
+                return;
+            }
+        };
+        let sender_addr = match incoming::authenticated_sender(&headers, &options.authserv_id) {
+            Ok(addr) => addr,
+            Err(AdapterError::Malformed { .. }) => {
+                mark_seen_or_retry(client, uidvalidity, uid, pending_acks, last_error).await;
+                return;
+            }
+            Err(err) => {
+                log_once(last_error, &err.to_string());
+                return;
+            }
+        };
+        if !options.allow_all_users && !options.allowed_users.contains(&sender_addr) {
+            mark_seen_or_retry(client, uidvalidity, uid, pending_acks, last_error).await;
+            return;
+        }
+        let raw = match client.fetch_body(uid).await {
+            Ok(bytes) => bytes,
+            Err(AdapterError::Malformed { .. }) => {
+                mark_seen_or_retry(client, uidvalidity, uid, pending_acks, last_error).await;
+                return;
+            }
+            Err(err) => {
+                log_once(last_error, &err.to_string());
+                return;
+            }
+        };
+        let parsed = match incoming::parse_message(&raw, &sender_addr) {
+            Ok(msg) => msg,
+            Err(AdapterError::Malformed { .. }) => {
+                mark_seen_or_retry(client, uidvalidity, uid, pending_acks, last_error).await;
+                return;
+            }
+            Err(err) => {
+                log_once(last_error, &err.to_string());
+                return;
+            }
+        };
+
+        let event_id = format!("{uidvalidity}:{uid}");
+        let msg_id = (!parsed.message_id.is_empty()).then(|| parsed.message_id.clone());
+        let msg = InboundMessage {
+            platform: PLATFORM.to_owned(),
+            chat_id: sender_addr.clone(),
+            user_id: sender_addr.clone(),
+            text: parsed.body,
+            message_id: msg_id.clone(),
+            timestamp: now_unix_secs(),
+        };
+        let event = Event {
+            route: Route {
+                chat: sender_addr.clone(),
+                kind: Kind::Dm,
+                thread: None,
+                scope: None,
+            },
+            msg,
+            event_id: event_id.clone(),
+            files: Vec::new(),
+            addressed: true,
+            callback: None,
+            bot: false,
+        };
+        self.record_reply_context(
+            &event_id,
+            &sender_addr,
+            ThreadContext {
+                subject: parsed.subject,
+                message_id: msg_id,
+            },
+        );
+        self.pending_uids
+            .lock()
+            .expect("pending_uids lock")
+            .insert(event_id.clone(), (uidvalidity, uid));
+        if !self.events.try_push(event) {
+            self.pending_uids
+                .lock()
+                .expect("pending_uids lock")
+                .remove(&event_id);
+            self.remove_reply_context(&event_id);
+        }
+    }
+
     /// Build the threaded reply message (Python `_new_reply` shape) and
     /// return it with its Message-ID. Exposed for contract tests.
     pub fn build_reply(
@@ -437,16 +1008,37 @@ impl EmailAdapter {
             .address()
             .parse()
             .map_err(|e| platform_error(PLATFORM, format!("invalid EMAIL_ADDRESS: {e}")))?;
-        let to_addr_parsed: Address = to_addr
-            .trim()
+        let to_addr_trimmed = to_addr.trim();
+        let to_addr_parsed: Address = to_addr_trimmed
             .parse()
             .map_err(|e| malformed(PLATFORM, format!("invalid recipient address: {e}")))?;
-        let ctx = self.threads.lock().expect("lock").get(to_addr).cloned();
-        let original_subject = ctx.as_ref().map(|c| c.subject.as_str()).unwrap_or("");
-        let subject = reply_subject(original_subject, &self.config.default_subject());
-        let original_id = reply_to_msg_id
-            .map(ToOwned::to_owned)
-            .or_else(|| ctx.and_then(|c| c.message_id));
+        let reply_entry = reply_to_msg_id.and_then(|key| {
+            self.reply_contexts
+                .lock()
+                .expect("reply_contexts lock")
+                .get(key)
+        });
+        let (original_subject, original_id) = match reply_entry {
+            Some(entry) if entry.sender.eq_ignore_ascii_case(to_addr_trimmed) => {
+                (entry.context.subject, entry.context.message_id)
+            }
+            Some(_) => {
+                let ctx = self.threads.lock().expect("lock").get(to_addr).cloned();
+                (
+                    ctx.as_ref().map(|c| c.subject.clone()).unwrap_or_default(),
+                    ctx.and_then(|c| c.message_id),
+                )
+            }
+            None => {
+                let ctx = self.threads.lock().expect("lock").get(to_addr).cloned();
+                let subj = ctx.as_ref().map(|c| c.subject.clone()).unwrap_or_default();
+                let orig_id = reply_to_msg_id
+                    .map(ToOwned::to_owned)
+                    .or_else(|| ctx.and_then(|c| c.message_id));
+                (subj, orig_id)
+            }
+        };
+        let subject = reply_subject(&original_subject, &self.config.default_subject());
         let domain = self.config.message_id_domain();
         let message_id_value = generate_message_id(&domain);
         let mut builder = Message::builder()
@@ -476,7 +1068,7 @@ impl PlatformAdapter for EmailAdapter {
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.closed.load(Ordering::Acquire) {
             return Err(AdapterError::Unavailable(
                 "email adapter shut down".to_owned(),
             ));
@@ -503,10 +1095,60 @@ impl PlatformAdapter for EmailAdapter {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        if self.mail_poll.is_some() {
+            return self.events.next().await;
+        }
+        while let Some(msg) = self.inbox.next().await {
+            if msg.timestamp.is_finite() {
+                return Some(Event::legacy(msg));
+            }
+        }
+        None
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        let Some(pair) = self
+            .pending_uids
+            .lock()
+            .expect("pending_uids lock")
+            .remove(event_id)
+        else {
+            return;
+        };
+        if !accepted {
+            return;
+        }
+        let Some(poll) = self.mail_poll.as_ref() else {
+            return;
+        };
+        let stopped = self.stop_notify.notified();
+        tokio::pin!(stopped);
+        let _ = stopped.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        tokio::select! {
+            _ = poll.settle_tx.send(pair) => {}
+            _ = stopped => {}
+        }
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Release);
+        self.inbox.close();
+        self.events.close();
+        self.stop_notify.notify_waiters();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
         self.inbox.close();
         self.inbox.clear();
+        self.events.close();
+        self.events.clear();
+        self.stop_notify.notify_waiters();
     }
 }
 
