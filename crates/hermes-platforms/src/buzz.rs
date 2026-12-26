@@ -11,8 +11,11 @@
 
 use crate::common::{Inbox, json_str_nonempty, malformed, now_unix_secs, resolve_setting};
 use async_trait::async_trait;
+use hermes_gateway::messaging::{Event, Kind, Route};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +28,482 @@ pub const CHAT_KIND: i64 = 9;
 
 /// Event kinds dispatched to the agent (Python `_DISPATCH_KINDS`).
 pub const DISPATCH_KINDS: &[i64] = &[9, 45001, 45003];
+
+/// Default batch size passed to `buzz messages get --limit`.
+pub const POLL_BATCH_LIMIT: usize = 50;
+
+/// Maximum number of seen event ids retained per channel cursor.
+pub const MAX_SEEN_IDS: usize = 500;
+
+/// Capacity of the async event queue fed by the poll worker.
+const EVENT_QUEUE_CAPACITY: usize = 1000;
+
+/// Callback invoked whenever a settled contiguous cursor prefix must be persisted.
+pub type CursorPersistFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Returns `true` iff `s` is exactly 64 ASCII hexadecimal characters.
+pub fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Persisted cursor entry for one Buzz channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChannelCursor {
+    /// Inclusive timestamp passed to `buzz messages get --since`.
+    pub last_ts: i64,
+    /// Recently processed lowercase event ids (capped at [`MAX_SEEN_IDS`]).
+    #[serde(default)]
+    pub seen: Vec<String>,
+}
+
+/// Per-channel cursor store (`{"<channel>":{"last_ts":101,"seen":["<id>"]}}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BuzzCursorStore {
+    channels: BTreeMap<String, ChannelCursor>,
+}
+
+impl BuzzCursorStore {
+    /// Deserialize from the persisted JSON map format.
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut channels = serde_json::from_str::<BTreeMap<String, ChannelCursor>>(trimmed)
+            .map_err(|_| "invalid buzz cursor JSON".to_owned())?;
+        for cursor in channels.values_mut() {
+            let mut normalized = Vec::with_capacity(cursor.seen.len().min(MAX_SEEN_IDS));
+            for id in cursor.seen.drain(..) {
+                let id_lower = id.trim().to_ascii_lowercase();
+                if id_lower.is_empty() || normalized.iter().any(|existing| existing == &id_lower) {
+                    continue;
+                }
+                normalized.push(id_lower);
+            }
+            if normalized.len() > MAX_SEEN_IDS {
+                let excess = normalized.len() - MAX_SEEN_IDS;
+                normalized.drain(0..excess);
+            }
+            cursor.seen = normalized;
+        }
+        Ok(Self { channels })
+    }
+
+    /// Serialize to the persisted JSON map format.
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string(&self.channels)
+            .map_err(|_| "failed to serialize buzz cursors".to_owned())
+    }
+
+    /// Cursor for `channel_id`, if this channel has been seeded.
+    pub fn get(&self, channel_id: &str) -> Option<&ChannelCursor> {
+        self.channels.get(channel_id)
+    }
+
+    /// Whether `channel_id` has already been seeded.
+    pub fn has_channel(&self, channel_id: &str) -> bool {
+        self.channels.contains_key(channel_id)
+    }
+
+    /// Mark `channel_id` as seeded without advancing past any message.
+    pub fn ensure_channel(&mut self, channel_id: &str) {
+        self.channels.entry(channel_id.to_owned()).or_default();
+    }
+
+    /// Whether `(created_at, event_id)` is already covered by the channel cursor.
+    pub fn is_seen(&self, channel_id: &str, created_at: i64, event_id: &str) -> bool {
+        let Some(cursor) = self.channels.get(channel_id) else {
+            return false;
+        };
+        if created_at < cursor.last_ts {
+            return true;
+        }
+        let id_lower = event_id.to_ascii_lowercase();
+        cursor.seen.iter().any(|seen| seen == &id_lower)
+    }
+
+    /// Record `(created_at, event_id)` as durably processed for `channel_id`.
+    pub fn record(&mut self, channel_id: &str, created_at: i64, event_id: &str) {
+        let entry = self.channels.entry(channel_id.to_owned()).or_default();
+        if created_at > entry.last_ts {
+            entry.last_ts = created_at;
+        }
+        let id_lower = event_id.to_ascii_lowercase();
+        if !id_lower.is_empty() && !entry.seen.iter().any(|seen| seen == &id_lower) {
+            entry.seen.push(id_lower);
+            if entry.seen.len() > MAX_SEEN_IDS {
+                let excess = entry.seen.len() - MAX_SEEN_IDS;
+                entry.seen.drain(0..excess);
+            }
+        }
+    }
+}
+
+/// Polling, addressing, and cursor options for [`BuzzAdapter`].
+#[derive(Clone)]
+pub struct BuzzPollOptions {
+    /// Channel ids to poll; empty polls all joined channels from `channels list`.
+    pub channels: Vec<String>,
+    /// Delay between poll cycles (clamped to at least 1 second).
+    pub poll_interval: Duration,
+    /// Require mention or native `p`-tag addressing in non-DM channels.
+    pub require_mention: bool,
+    /// Optional case-insensitive mention strings checked on message content.
+    pub mention_patterns: Vec<String>,
+    /// Optional nonsecret self pubkey (64-hex); mismatches against `users get` are rejected.
+    pub self_pubkey: Option<String>,
+    /// Restored cursor state loaded from disk before polling begins.
+    pub initial_cursors: BuzzCursorStore,
+    /// Persistence callback invoked whenever a contiguous cursor prefix settles.
+    pub persist_cursors: Option<CursorPersistFn>,
+}
+
+impl Default for BuzzPollOptions {
+    fn default() -> Self {
+        Self {
+            channels: Vec::new(),
+            poll_interval: Duration::from_secs(4),
+            require_mention: true,
+            mention_patterns: Vec::new(),
+            self_pubkey: None,
+            initial_cursors: BuzzCursorStore::default(),
+            persist_cursors: None,
+        }
+    }
+}
+
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+    capacity: usize,
+    changed: tokio::sync::Notify,
+}
+
+struct EventQueueState {
+    queue: VecDeque<Event>,
+    closed: bool,
+}
+
+impl EventQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(EventQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            capacity: capacity.max(1),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn push(&self, event: Event) -> bool {
+        {
+            let mut state = self.state.lock().expect("event queue lock");
+            if state.closed {
+                return false;
+            }
+            while state.queue.len() >= self.capacity {
+                state.queue.pop_front();
+            }
+            state.queue.push_back(event);
+        }
+        self.changed.notify_one();
+        true
+    }
+
+    async fn next(&self) -> Option<Event> {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("event queue lock");
+                if let Some(event) = state.queue.pop_front() {
+                    return Some(event);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut state = self.state.lock().expect("event queue lock");
+            state.closed = true;
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn clear(&self) {
+        self.state.lock().expect("event queue lock").queue.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOutcome {
+    Awaiting,
+    Ignored,
+    Accepted,
+    Rejected,
+}
+
+struct PendingEntry {
+    event_id: String,
+    created_at: i64,
+    outcome: PendingOutcome,
+}
+
+struct CursorState {
+    store: BuzzCursorStore,
+    pending: HashMap<String, VecDeque<PendingEntry>>,
+    version: u64,
+    persisted_version: u64,
+}
+
+impl CursorState {
+    fn new(store: BuzzCursorStore) -> Self {
+        Self {
+            store,
+            pending: HashMap::new(),
+            version: 0,
+            persisted_version: 0,
+        }
+    }
+
+    fn is_tracked(&self, channel_id: &str, created_at: i64, event_id: &str) -> bool {
+        if self.store.is_seen(channel_id, created_at, event_id) {
+            return true;
+        }
+        let id_lower = event_id.to_ascii_lowercase();
+        self.pending
+            .get(channel_id)
+            .is_some_and(|queue| queue.iter().any(|entry| entry.event_id == id_lower))
+    }
+
+    fn push_pending(
+        &mut self,
+        channel_id: &str,
+        created_at: i64,
+        event_id: &str,
+        outcome: PendingOutcome,
+    ) {
+        self.pending
+            .entry(channel_id.to_owned())
+            .or_default()
+            .push_back(PendingEntry {
+                event_id: event_id.to_ascii_lowercase(),
+                created_at,
+                outcome,
+            });
+    }
+
+    fn mark_settled(&mut self, event_id: &str, accepted: bool) {
+        let id_lower = event_id.to_ascii_lowercase();
+        let next_outcome = if accepted {
+            PendingOutcome::Accepted
+        } else {
+            PendingOutcome::Rejected
+        };
+        for queue in self.pending.values_mut() {
+            if let Some(entry) = queue.iter_mut().find(|entry| entry.event_id == id_lower) {
+                entry.outcome = next_outcome;
+                break;
+            }
+        }
+    }
+
+    fn flush_prefixes(&mut self) -> Option<(u64, String)> {
+        for (channel_id, queue) in &mut self.pending {
+            while let Some(front) = queue.front()
+                && matches!(
+                    front.outcome,
+                    PendingOutcome::Ignored | PendingOutcome::Accepted
+                )
+            {
+                if let Some(entry) = queue.pop_front() {
+                    self.store
+                        .record(channel_id, entry.created_at, &entry.event_id);
+                    self.version += 1;
+                }
+            }
+        }
+        self.pending.retain(|_, queue| !queue.is_empty());
+        if self.version == self.persisted_version {
+            return None;
+        }
+        self.store.to_json().ok().map(|json| (self.version, json))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscoveredChannel {
+    id: String,
+    is_dm: bool,
+}
+
+fn parse_self_pubkey(stdout: &str) -> Result<String, &'static str> {
+    let data =
+        serde_json::from_str::<Value>(stdout.trim()).map_err(|_| "invalid users get JSON")?;
+    let candidate = data
+        .get("pubkey")
+        .or_else(|| data.get("public_key"))
+        .or_else(|| data.get("user").and_then(|u| u.get("pubkey")))
+        .or_else(|| data.get("data").and_then(|d| d.get("pubkey")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .ok_or("missing pubkey in users get response")?;
+    if !is_hex64(candidate) {
+        return Err("invalid 64-hex pubkey in users get response");
+    }
+    Ok(candidate.to_ascii_lowercase())
+}
+
+fn parse_channels_list(stdout: &str) -> Result<Vec<DiscoveredChannel>, &'static str> {
+    let data =
+        serde_json::from_str::<Value>(stdout.trim()).map_err(|_| "invalid channels list JSON")?;
+    let items = if let Some(arr) = data.as_array() {
+        arr
+    } else if let Some(arr) = data
+        .get("channels")
+        .or_else(|| data.get("items"))
+        .or_else(|| data.get("data"))
+        .and_then(Value::as_array)
+    {
+        arr
+    } else {
+        return Err("invalid channels list shape");
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("id")
+            .or_else(|| obj.get("channel_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let is_dm = obj.get("is_dm").and_then(Value::as_bool) == Some(true)
+            || obj.get("dm").and_then(Value::as_bool) == Some(true)
+            || obj
+                .get("type")
+                .or_else(|| obj.get("kind"))
+                .or_else(|| obj.get("channel_type"))
+                .and_then(Value::as_str)
+                .is_some_and(|t| {
+                    matches!(
+                        t.trim().to_ascii_lowercase().as_str(),
+                        "dm" | "direct" | "direct_message"
+                    )
+                });
+        if !out.iter().any(|ch: &DiscoveredChannel| ch.id == id) {
+            out.push(DiscoveredChannel {
+                id: id.to_owned(),
+                is_dm,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn parse_messages_list(stdout: &str) -> Result<Vec<Value>, &'static str> {
+    let data =
+        serde_json::from_str::<Value>(stdout.trim()).map_err(|_| "invalid messages get JSON")?;
+    if let Some(arr) = data.as_array() {
+        return Ok(arr.clone());
+    }
+    if let Some(arr) = data
+        .get("messages")
+        .or_else(|| data.get("events"))
+        .or_else(|| data.get("data"))
+        .and_then(Value::as_array)
+    {
+        return Ok(arr.clone());
+    }
+    Err("invalid messages get shape")
+}
+
+fn is_reaction_only(event: &Value) -> bool {
+    event.get("is_reaction").and_then(Value::as_bool) == Some(true)
+        || event.get("reaction_only").and_then(Value::as_bool) == Some(true)
+        || event
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("reaction_only"))
+}
+
+fn is_addressed(event: &Value, bot_pubkey: &str, mention_patterns: &[String]) -> bool {
+    if let Some(tags) = event.get("tags").and_then(Value::as_array) {
+        for tag in tags {
+            if let Some(parts) = tag.as_array()
+                && parts.first().and_then(Value::as_str) == Some("p")
+                && parts
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .is_some_and(|pk| pk.trim().eq_ignore_ascii_case(bot_pubkey))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(content) = event.get("content").and_then(Value::as_str) {
+        let lower = content.to_ascii_lowercase();
+        if lower.contains(&bot_pubkey.to_ascii_lowercase()) {
+            return true;
+        }
+        for pattern in mention_patterns {
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() && lower.contains(&trimmed.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct StrictCliEvent {
+    id: String,
+    pubkey: String,
+    kind: i64,
+    created_at: i64,
+    content: String,
+    raw: Value,
+}
+
+fn parse_strict_cli_event(raw: Value) -> Option<StrictCliEvent> {
+    if !raw.is_object() {
+        return None;
+    }
+    let id = raw.get("id").and_then(Value::as_str).map(str::trim)?;
+    let pubkey = raw.get("pubkey").and_then(Value::as_str).map(str::trim)?;
+    if !is_hex64(id) || !is_hex64(pubkey) {
+        return None;
+    }
+    let created_at = raw.get("created_at").and_then(Value::as_i64).unwrap_or(0);
+    if created_at < 0 {
+        return None;
+    }
+    let kind = raw.get("kind").and_then(Value::as_i64).unwrap_or(0);
+    let content = raw
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(StrictCliEvent {
+        id: id.to_ascii_lowercase(),
+        pubkey: pubkey.to_ascii_lowercase(),
+        kind,
+        created_at,
+        content,
+        raw,
+    })
+}
 
 /// Output of one CLI invocation.
 #[derive(Debug, Clone, PartialEq)]
@@ -537,7 +1016,12 @@ pub fn parse_event(
 pub struct BuzzAdapter {
     cli: Arc<dyn BuzzCliTransport>,
     config: BuzzConfig,
+    poll_options: BuzzPollOptions,
     inbox: Arc<Inbox>,
+    events: Arc<EventQueue>,
+    cursors: Mutex<CursorState>,
+    dm_channels: Mutex<HashMap<String, bool>>,
+    stop: tokio::sync::Notify,
     closed: AtomicBool,
 }
 
@@ -547,14 +1031,36 @@ impl BuzzAdapter {
         Self {
             cli,
             config,
+            poll_options: BuzzPollOptions::default(),
             inbox: Arc::new(Inbox::default()),
+            events: Arc::new(EventQueue::new(EVENT_QUEUE_CAPACITY)),
+            cursors: Mutex::new(CursorState::new(BuzzCursorStore::default())),
+            dm_channels: Mutex::new(HashMap::new()),
+            stop: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Install polling, mention-gating, self-pubkey verification, and cursor
+    /// persistence options while keeping [`BuzzConfig`] struct-literal callers intact.
+    pub fn with_poll_options(mut self, mut options: BuzzPollOptions) -> Self {
+        if options.poll_interval < Duration::from_secs(1) {
+            options.poll_interval = Duration::from_secs(1);
+        }
+        let initial = options.initial_cursors.clone();
+        self.cursors = Mutex::new(CursorState::new(initial));
+        self.poll_options = options;
+        self
     }
 
     /// Shared inbox handle.
     pub fn inbox(&self) -> Arc<Inbox> {
         self.inbox.clone()
+    }
+
+    /// Snapshot of the current in-memory cursor store.
+    pub fn cursor_snapshot(&self) -> BuzzCursorStore {
+        self.cursors.lock().expect("cursor lock").store.clone()
     }
 
     /// Normalise one event for `channel_id` and queue it when dispatchable.
@@ -563,11 +1069,296 @@ impl BuzzAdapter {
         channel_id: &str,
         event: &Value,
     ) -> Result<Option<InboundMessage>, AdapterError> {
-        let parsed = parse_event(channel_id, event, self.config.self_pubkey.as_deref())?;
+        let self_pk = self
+            .poll_options
+            .self_pubkey
+            .as_deref()
+            .or(self.config.self_pubkey.as_deref());
+        let parsed = parse_event(channel_id, event, self_pk)?;
         if let Some(msg) = &parsed {
             self.inbox.push(msg.clone());
+            let is_dm = self
+                .dm_channels
+                .lock()
+                .expect("dm_channels lock")
+                .get(channel_id)
+                .copied()
+                .unwrap_or(false);
+            let mut ev = Event::legacy(msg.clone());
+            ev.route.kind = if is_dm { Kind::Dm } else { Kind::Group };
+            self.events.push(ev);
         }
         Ok(parsed)
+    }
+
+    fn close_queues(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.stop.notify_waiters();
+        self.events.close();
+        self.inbox.close();
+    }
+
+    fn persist_snapshot(&self, snapshot: Option<(u64, String)>) {
+        let Some((version, json)) = snapshot else {
+            return;
+        };
+        if let Some(persist) = &self.poll_options.persist_cursors {
+            match persist(&json) {
+                Ok(()) => {
+                    let mut state = self.cursors.lock().expect("cursor lock");
+                    if version > state.persisted_version {
+                        state.persisted_version = version;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("hermes-agent gateway: buzz: cursor persist failed: {err}");
+                }
+            }
+        } else {
+            let mut state = self.cursors.lock().expect("cursor lock");
+            if version > state.persisted_version {
+                state.persisted_version = version;
+            }
+        }
+    }
+
+    /// Long-running CLI poll worker: verifies bot pubkey via `users get`,
+    /// discovers channels via `channels list`, seeds unseen channels without
+    /// delivery, polls incremental batches ordered by `(created_at, id)`, and
+    /// persists cursors only for the contiguous settled/ignored prefix.
+    pub async fn run_poll_loop(self: &Arc<Self>) {
+        let bot_pubkey = match self.fetch_and_verify_self_pubkey().await {
+            Ok(pk) => pk,
+            Err(err) => {
+                eprintln!("hermes-agent gateway: buzz: {err}");
+                self.close_queues();
+                return;
+            }
+        };
+        let channels = match self.discover_channels().await {
+            Ok(channels) => channels,
+            Err(err) => {
+                eprintln!("hermes-agent gateway: buzz: {err}");
+                self.close_queues();
+                return;
+            }
+        };
+        {
+            let mut dm_map = self.dm_channels.lock().expect("dm_channels lock");
+            dm_map.clear();
+            for ch in &channels {
+                dm_map.insert(ch.id.clone(), ch.is_dm);
+            }
+        }
+        let interval = self.poll_options.poll_interval.max(Duration::from_secs(1));
+        while !self.closed.load(Ordering::Relaxed) {
+            for ch in &channels {
+                if self.closed.load(Ordering::Relaxed) {
+                    return;
+                }
+                let is_seeded = self
+                    .cursors
+                    .lock()
+                    .expect("cursor lock")
+                    .store
+                    .has_channel(&ch.id);
+                if let Err(err) = self
+                    .poll_channel(&ch.id, ch.is_dm, &bot_pubkey, !is_seeded)
+                    .await
+                {
+                    eprintln!("hermes-agent gateway: buzz: channel poll error: {err}");
+                }
+            }
+            let notified = self.stop.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = notified => {
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn fetch_and_verify_self_pubkey(&self) -> Result<String, &'static str> {
+        let args = vec!["users".to_owned(), "get".to_owned()];
+        let output = self
+            .cli
+            .run(&args, "")
+            .await
+            .map_err(|_| "users get invocation failed")?;
+        if output.code != 0 {
+            return Err("users get exited non-zero");
+        }
+        let discovered = parse_self_pubkey(&output.stdout)?;
+        let configured = self
+            .poll_options
+            .self_pubkey
+            .as_deref()
+            .or(self.config.self_pubkey.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(expected) = configured {
+            if !is_hex64(expected) {
+                return Err("configured self_pubkey is not valid 64-hex");
+            }
+            if discovered != expected.to_ascii_lowercase() {
+                return Err("users get pubkey does not match configured self_pubkey");
+            }
+        }
+        Ok(discovered)
+    }
+
+    async fn discover_channels(&self) -> Result<Vec<DiscoveredChannel>, &'static str> {
+        let args = vec!["channels".to_owned(), "list".to_owned()];
+        let output = self
+            .cli
+            .run(&args, "")
+            .await
+            .map_err(|_| "channels list invocation failed")?;
+        if output.code != 0 {
+            return Err("channels list exited non-zero");
+        }
+        let discovered = parse_channels_list(&output.stdout)?;
+        if self.poll_options.channels.is_empty() {
+            return Ok(discovered);
+        }
+        Ok(discovered
+            .into_iter()
+            .filter(|ch| self.poll_options.channels.iter().any(|f| f == &ch.id))
+            .collect())
+    }
+
+    async fn poll_channel(
+        &self,
+        channel_id: &str,
+        is_dm: bool,
+        bot_pubkey: &str,
+        seed_mode: bool,
+    ) -> Result<(), &'static str> {
+        let mut args = vec![
+            "messages".to_owned(),
+            "get".to_owned(),
+            "--channel".to_owned(),
+            channel_id.to_owned(),
+            "--limit".to_owned(),
+            POLL_BATCH_LIMIT.to_string(),
+        ];
+        if !seed_mode {
+            let since_ts = self
+                .cursors
+                .lock()
+                .expect("cursor lock")
+                .store
+                .get(channel_id)
+                .map(|c| c.last_ts)
+                .unwrap_or(0);
+            args.push("--since".to_owned());
+            args.push(since_ts.to_string());
+        }
+        let output = self
+            .cli
+            .run(&args, "")
+            .await
+            .map_err(|_| "messages get invocation failed")?;
+        if output.code != 0 {
+            return Err("messages get exited non-zero");
+        }
+        let raw_events = parse_messages_list(&output.stdout)?;
+        let saturated = raw_events.len() >= POLL_BATCH_LIMIT;
+        if saturated && !seed_mode {
+            eprintln!(
+                "hermes-agent gateway: buzz: channel {channel_id} returned full batch ({} >= {POLL_BATCH_LIMIT}); preserving cursor",
+                raw_events.len()
+            );
+            return Ok(());
+        }
+
+        let mut events: Vec<StrictCliEvent> = raw_events
+            .into_iter()
+            .filter_map(parse_strict_cli_event)
+            .collect();
+        events.sort_by(|a, b| (a.created_at, a.id.as_str()).cmp(&(b.created_at, b.id.as_str())));
+
+        if seed_mode {
+            if saturated {
+                eprintln!(
+                    "hermes-agent gateway: buzz: channel {channel_id} seed reached full batch ({POLL_BATCH_LIMIT})"
+                );
+            }
+            let snapshot = {
+                let mut state = self.cursors.lock().expect("cursor lock");
+                state.store.ensure_channel(channel_id);
+                for ev in &events {
+                    state.store.record(channel_id, ev.created_at, &ev.id);
+                }
+                state.version += 1;
+                state.store.to_json().ok().map(|json| (state.version, json))
+            };
+            self.persist_snapshot(snapshot);
+            return Ok(());
+        }
+
+        let mut to_enqueue: Vec<Event> = Vec::new();
+        let json = {
+            let mut state = self.cursors.lock().expect("cursor lock");
+            for ev in events {
+                if state.is_tracked(channel_id, ev.created_at, &ev.id) {
+                    continue;
+                }
+                let ignore = !DISPATCH_KINDS.contains(&ev.kind)
+                    || ev.pubkey == bot_pubkey
+                    || ev.content.trim().is_empty()
+                    || is_reaction_only(&ev.raw)
+                    || (!is_dm
+                        && self.poll_options.require_mention
+                        && !is_addressed(&ev.raw, bot_pubkey, &self.poll_options.mention_patterns));
+                if ignore {
+                    state.push_pending(channel_id, ev.created_at, &ev.id, PendingOutcome::Ignored);
+                    continue;
+                }
+                let timestamp = if ev.created_at > 0 {
+                    ev.created_at as f64
+                } else {
+                    now_unix_secs()
+                };
+                let msg = InboundMessage {
+                    platform: PLATFORM.to_owned(),
+                    chat_id: channel_id.to_owned(),
+                    user_id: ev.pubkey,
+                    text: ev.content,
+                    message_id: Some(ev.id.clone()),
+                    timestamp,
+                };
+                let route = Route {
+                    chat: channel_id.to_owned(),
+                    kind: if is_dm { Kind::Dm } else { Kind::Group },
+                    thread: None,
+                    scope: None,
+                };
+                state.push_pending(channel_id, ev.created_at, &ev.id, PendingOutcome::Awaiting);
+                to_enqueue.push(Event {
+                    msg,
+                    route,
+                    event_id: ev.id,
+                    files: Vec::new(),
+                    addressed: true,
+                    callback: None,
+                    bot: false,
+                });
+            }
+            state.flush_prefixes()
+        };
+
+        for event in to_enqueue {
+            self.events.push(event);
+        }
+        self.persist_snapshot(json);
+        Ok(())
     }
 }
 
@@ -611,9 +1402,33 @@ impl PlatformAdapter for BuzzAdapter {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        while let Some(event) = self.events.next().await {
+            if !event.msg.timestamp.is_finite() {
+                continue;
+            }
+            return Some(event);
+        }
+        None
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        let json = {
+            let mut state = self.cursors.lock().expect("cursor lock");
+            state.mark_settled(event_id, accepted);
+            state.flush_prefixes()
+        };
+        self.persist_snapshot(json);
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.close_queues();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        self.inbox.close();
+        self.close_queues();
+        self.events.clear();
         self.inbox.clear();
     }
 }
@@ -1044,5 +1859,72 @@ esac
             adapter.send(&outbound("late")).await,
             Err(AdapterError::Unavailable(_))
         ));
+    }
+
+    #[test]
+    fn is_hex64_and_cursor_store_cap_and_roundtrip() {
+        let valid = "0123456789abcdef".repeat(4);
+        let valid_upper = valid.to_ascii_uppercase();
+        assert!(is_hex64(&valid));
+        assert!(is_hex64(&valid_upper));
+        assert!(!is_hex64("short"));
+        assert!(!is_hex64(&"g".repeat(64)));
+        assert!(!is_hex64(&"a".repeat(63)));
+        assert!(!is_hex64(&"a".repeat(65)));
+
+        let mut store = BuzzCursorStore::default();
+        for i in 0..(MAX_SEEN_IDS + 20) {
+            let id = format!("{i:064x}");
+            store.record("chan-1", 101, &id);
+        }
+        let cursor = store.get("chan-1").expect("cursor");
+        assert_eq!(cursor.last_ts, 101);
+        assert_eq!(cursor.seen.len(), MAX_SEEN_IDS);
+        assert!(!cursor.seen.contains(&format!("{:064x}", 0)));
+        assert!(cursor.seen.contains(&format!("{:064x}", MAX_SEEN_IDS + 19)));
+
+        let json = store.to_json().expect("serialize");
+        let parsed_val = serde_json::from_str::<Value>(&json).expect("valid json");
+        assert_eq!(parsed_val["chan-1"]["last_ts"], 101);
+        assert_eq!(
+            parsed_val["chan-1"]["seen"]
+                .as_array()
+                .expect("seen array")
+                .len(),
+            MAX_SEEN_IDS
+        );
+        let restored = BuzzCursorStore::from_json(&json).expect("roundtrip");
+        assert_eq!(restored, store);
+        assert!(restored.is_seen("chan-1", 100, "other"));
+        assert!(restored.is_seen("chan-1", 101, &format!("{:064x}", MAX_SEEN_IDS + 19)));
+        assert!(!restored.is_seen("chan-1", 101, &format!("{:064x}", 9999)));
+    }
+
+    #[test]
+    fn contiguous_prefix_settlement_waits_for_head() {
+        let mut state = CursorState::new(BuzzCursorStore::default());
+        let id1 = "1".repeat(64);
+        let id2 = "2".repeat(64);
+        let id3 = "3".repeat(64);
+        state.push_pending("chan-1", 101, &id1, PendingOutcome::Awaiting);
+        state.push_pending("chan-1", 101, &id2, PendingOutcome::Ignored);
+        state.push_pending("chan-1", 101, &id3, PendingOutcome::Awaiting);
+
+        // Ignored entry behind awaiting head cannot advance cursor.
+        assert!(state.flush_prefixes().is_none());
+        assert!(state.store.get("chan-1").is_none());
+
+        // Out-of-order settle of id3 still waits for id1.
+        state.mark_settled(&id3, true);
+        assert!(state.flush_prefixes().is_none());
+        assert!(state.store.get("chan-1").is_none());
+
+        // Settling id1 advances contiguous prefix through id1, id2, and id3.
+        state.mark_settled(&id1, true);
+        let (_ver, json) = state.flush_prefixes().expect("prefix flushed");
+        let parsed = BuzzCursorStore::from_json(&json).expect("valid json");
+        let cursor = parsed.get("chan-1").expect("cursor");
+        assert_eq!(cursor.last_ts, 101);
+        assert_eq!(cursor.seen, vec![id1, id2, id3]);
     }
 }
