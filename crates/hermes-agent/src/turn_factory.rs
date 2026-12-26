@@ -6913,6 +6913,42 @@ fn build_core_tool_registry_with_grant(
     )
 }
 
+/// [`build_core_tool_registry_with_kanban_identity_and_model_and_base_dir_with_host`]
+/// plus an optional masked [`hermes_tools::VaultPrompt`] surface for
+/// interactive turns (Plan 08 G2g). Passing `None` keeps
+/// [`hermes_tools::NoVaultPrompt`] (headless/unattended).
+pub fn build_core_tool_registry_with_host_and_vault_prompt(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_identity: Option<KanbanWorkerIdentityResolver>,
+    turn_model: Option<&str>,
+    base_dir: Option<&Path>,
+    vault_prompt: Option<Arc<dyn hermes_tools::VaultPrompt>>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
+    let grant = match kanban_identity {
+        Some(identity) => KanbanToolGrant::Worker(identity),
+        None => KanbanToolGrant::Orchestrator,
+    };
+    build_core_tool_registry_with_grant_and_surfaces(
+        skills_roots,
+        profile_home,
+        secrets,
+        grant,
+        turn_model,
+        base_dir,
+        None,
+        None,
+        vault_prompt,
+    )
+}
+
 /// [`build_core_tool_registry_with_grant`] plus the turn's trusted
 /// chat speech destination (plan 07 S14a): `Some` only from
 /// `run_chat_turn` carrying a worker-built [`speech::ChatSpeech`],
@@ -6931,6 +6967,37 @@ fn build_core_tool_registry_with_grant_and_speech(
     base_dir: Option<&Path>,
     speech: Option<&speech::ChatSpeech>,
     process_registry: Option<Arc<hermes_tools::ProcessRegistry>>,
+) -> Result<
+    (
+        Arc<HermesToolRegistry>,
+        Option<Arc<mcp_requests::TurnMcpHost>>,
+    ),
+    String,
+> {
+    build_core_tool_registry_with_grant_and_surfaces(
+        skills_roots,
+        profile_home,
+        secrets,
+        kanban_grant,
+        turn_model,
+        base_dir,
+        speech,
+        process_registry,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_core_tool_registry_with_grant_and_surfaces(
+    skills_roots: &[PathBuf],
+    profile_home: &Path,
+    secrets: Option<&ProfileSecrets>,
+    kanban_grant: KanbanToolGrant<'_>,
+    turn_model: Option<&str>,
+    base_dir: Option<&Path>,
+    speech: Option<&speech::ChatSpeech>,
+    process_registry: Option<Arc<hermes_tools::ProcessRegistry>>,
+    vault_prompt: Option<Arc<dyn hermes_tools::VaultPrompt>>,
 ) -> Result<
     (
         Arc<HermesToolRegistry>,
@@ -7163,19 +7230,23 @@ fn build_core_tool_registry_with_grant_and_speech(
     registry
         .register_browser_dialog(browser_config.clone())
         .map_err(|e| e.to_string())?;
-    // Vault prompt/fill/preview seams stay unbound here (the
-    // headless defaults answer by name); G2g binds interactive
-    // surfaces and plan 10 the desktop preview callback.
+    // Interactive turns inject a masked `VaultPrompt` here (Plan 08
+    // G2g); unattended/default callers keep `NoVaultPrompt`. Fill and
+    // desktop preview callbacks remain unbound unless explicitly set.
+    let mut vault_browser_config = append_manager_vault_backends(
+        browser_config.vault_profile(
+            profile_home.to_path_buf(),
+            vault_key_storage_at(stage2_config.as_ref()),
+        ),
+        stage2_config.as_ref(),
+        secrets,
+        profile_home,
+    );
+    if let Some(prompt) = vault_prompt {
+        vault_browser_config = vault_browser_config.vault_prompt(prompt);
+    }
     registry
-        .register_browser_vault(append_manager_vault_backends(
-            browser_config.vault_profile(
-                profile_home.to_path_buf(),
-                vault_key_storage_at(stage2_config.as_ref()),
-            ),
-            stage2_config.as_ref(),
-            secrets,
-            profile_home,
-        ))
+        .register_browser_vault(vault_browser_config)
         .map_err(|e| e.to_string())?;
     let mcp_servers = mcp_server_configs(stage2_config.as_ref());
     // D7c: one delegating request host for every registered
@@ -9334,6 +9405,23 @@ fn turn_agent_config(
 /// database is touched, and interrupted, partial, or failed
 /// turns are never marked complete.
 pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
+    run_chat_turn_inner(turn, None).await
+}
+
+/// [`run_chat_turn`] with an injected masked [`hermes_tools::VaultPrompt`]
+/// surface for interactive chat turns (Plan 08 G2g). Keeps [`ChatTurn`]
+/// unchanged for headless/messaging callers, which remain on `NoVaultPrompt`.
+pub async fn run_chat_turn_with_vault_prompt(
+    turn: ChatTurn<'_>,
+    vault_prompt: Arc<dyn hermes_tools::VaultPrompt>,
+) -> Result<UnattendedTurnOutcome, String> {
+    run_chat_turn_inner(turn, Some(vault_prompt)).await
+}
+
+async fn run_chat_turn_inner(
+    turn: ChatTurn<'_>,
+    vault_prompt: Option<Arc<dyn hermes_tools::VaultPrompt>>,
+) -> Result<UnattendedTurnOutcome, String> {
     if turn.home.as_os_str().is_empty() {
         return Err("chat turn home must not be empty".to_owned());
     }
@@ -9384,6 +9472,7 @@ pub async fn run_chat_turn(turn: ChatTurn<'_>) -> Result<UnattendedTurnOutcome, 
         desktop: None,
         discord_origin: turn.discord_origin,
         speech: turn.speech,
+        vault_prompt,
     })
     .await
 }
@@ -9686,6 +9775,7 @@ pub async fn run_unattended_turn_bound_to_kanban(
         desktop: None,
         discord_origin: None,
         speech: None,
+        vault_prompt: None,
     })
     .await
 }
@@ -9833,6 +9923,7 @@ async fn run_unattended_turn_inner(
         desktop: None,
         discord_origin: None,
         speech: None,
+        vault_prompt: None,
     })
     .await
 }
@@ -9862,6 +9953,12 @@ pub trait DesktopTurnSetup: Send + Sync {
     /// the long-lived gateway runtime. Default `None` keeps a fresh
     /// per-turn registry.
     fn process_registry(&self) -> Option<Arc<hermes_tools::ProcessRegistry>> {
+        None
+    }
+    /// Optional masked vault prompt surface for this desktop turn
+    /// (Plan 08 G2g). Default `None` keeps `NoVaultPrompt` so
+    /// unattended turns and legacy desktop hooks stay fail-closed.
+    fn vault_prompt(&self) -> Option<Arc<dyn hermes_tools::VaultPrompt>> {
         None
     }
 }
@@ -9924,6 +10021,7 @@ pub async fn run_desktop_turn(turn: DesktopTurn<'_>) -> Result<UnattendedTurnOut
         desktop: Some(turn.setup),
         discord_origin: None,
         speech: None,
+        vault_prompt: None,
     })
     .await
 }
@@ -10000,6 +10098,9 @@ struct CommonTurn<'a> {
     /// Trusted chat speech destination (plan 07 S14a); `Some`
     /// only on chat turns carrying one.
     speech: Option<speech::ChatSpeech>,
+    /// Optional masked vault prompt surface (Plan 08 G2g); `None`
+    /// keeps `NoVaultPrompt` (headless/unattended).
+    vault_prompt: Option<Arc<dyn hermes_tools::VaultPrompt>>,
 }
 
 async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, String> {
@@ -10026,6 +10127,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         desktop,
         discord_origin,
         speech,
+        vault_prompt,
     } = req;
     // Emergency stop first, before transport or any database is
     // touched (shared sentinel semantics with the CLI): an
@@ -10085,7 +10187,9 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
     // with; thread it into the registry so the vision tool's
     // main-model fallback cannot diverge from it.
     let process_registry = desktop.as_ref().and_then(|setup| setup.process_registry());
-    let (core, mcp_host) = build_core_tool_registry_with_grant_and_speech(
+    let vault_prompt =
+        vault_prompt.or_else(|| desktop.as_ref().and_then(|setup| setup.vault_prompt()));
+    let (core, mcp_host) = build_core_tool_registry_with_grant_and_surfaces(
         skills_roots,
         profile_home,
         Some(secrets),
@@ -10094,6 +10198,7 @@ async fn run_common_turn(req: CommonTurn<'_>) -> Result<UnattendedTurnOutcome, S
         base_dir,
         speech.as_ref(),
         process_registry,
+        vault_prompt,
     )?;
     // Desktop tools enter only through the server's hook, on this
     // turn's own registry, before the gate wraps it.
@@ -17344,6 +17449,23 @@ fallback_providers:
         .expect_err("a refusing hook refuses the turn");
         assert!(refused.contains("seat not verified"), "{refused}");
         assert_eq!(captured.lock().unwrap().len(), sent, "no model call");
+    }
+
+    #[test]
+    fn desktop_turn_setup_default_vault_prompt_is_none() {
+        struct DefaultDesktopSetup;
+        impl DesktopTurnSetup for DefaultDesktopSetup {
+            fn install(&self, _registry: &HermesToolRegistry) -> Result<(), String> {
+                Ok(())
+            }
+            fn observer(&self) -> Arc<dyn crate::TurnObserver> {
+                Arc::new(RecordingTurnObserver {
+                    texts: Arc::new(StdMutex::new(Vec::new())),
+                    tool_names: Arc::new(StdMutex::new(Vec::new())),
+                })
+            }
+        }
+        assert!(DefaultDesktopSetup.vault_prompt().is_none());
     }
 
     #[test]

@@ -333,6 +333,7 @@ impl TextSelection {
 /// selection because its domain context changed with the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputOwner {
+    Vault,
     Approval,
     Clarify,
     Setup,
@@ -1648,6 +1649,8 @@ pub struct App {
     pending_approval: Option<PendingApproval>,
     /// Open clarify card while a turn waits on the user's answer.
     pending_clarify: Option<PendingClarify>,
+    /// Open private masked vault prompt card while a turn waits on the user.
+    pending_vault: Option<PendingVault>,
     /// YOLO mirror for the status bar (effective state, including
     /// the frozen `HERMES_YOLO_MODE` startup bit).
     yolo: bool,
@@ -1948,6 +1951,159 @@ impl PendingClarify {
     /// Index of the "Other" free-text row (last row).
     fn other_row(&self) -> usize {
         self.row_count().saturating_sub(1)
+    }
+}
+
+/// Which input field currently owns keystrokes inside [`PendingVault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VaultInputField {
+    Identifier,
+    Password,
+    SingleSecret,
+    ConfirmPayment,
+}
+
+/// Append a character to a sensitive buffer, zeroizing the old
+/// allocation if the string must reallocate.
+fn push_zeroized_char(buf: &mut String, ch: char) {
+    let needed = buf.len() + ch.len_utf8();
+    if needed > buf.capacity() {
+        let cap = (buf.capacity() * 2).max(256).max(needed);
+        let mut next = String::with_capacity(cap);
+        next.push_str(buf);
+        next.push(ch);
+        super::approval::zeroize_string(buf);
+        *buf = next;
+    } else {
+        buf.push(ch);
+    }
+}
+
+/// Remove the last character from a sensitive buffer and zeroize the
+/// previous allocation so deleted characters do not linger in tail bytes.
+fn pop_zeroized_char(buf: &mut String) {
+    if buf.pop().is_some() {
+        let mut next = String::with_capacity(buf.capacity().max(256));
+        next.push_str(buf);
+        super::approval::zeroize_string(buf);
+        *buf = next;
+    }
+}
+
+/// One open masked vault prompt card. Only metadata (`kind`, `binding`)
+/// is shown; secret characters are always masked, never enter
+/// transcript/history/events, and buffers are zeroized on submit,
+/// cancel, replace, and `Drop`.
+pub(crate) struct PendingVault {
+    binding: super::approval::VaultPromptBinding,
+    kind: super::approval::VaultPromptKind,
+    reply: Option<oneshot::Sender<super::approval::VaultPromptResponse>>,
+    field: VaultInputField,
+    identifier: String,
+    secret: String,
+}
+
+impl fmt::Debug for PendingVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingVault")
+            .field("binding", &self.binding)
+            .field("kind", &self.kind)
+            .field("field", &self.field)
+            .field("has_reply", &self.reply.is_some())
+            .field("identifier_len", &self.identifier.len())
+            .field("secret_len", &self.secret.len())
+            .finish()
+    }
+}
+
+impl Drop for PendingVault {
+    fn drop(&mut self) {
+        self.clear_buffers();
+    }
+}
+
+impl PendingVault {
+    pub(crate) fn new(request: super::approval::PendingVaultRequest) -> Self {
+        let field = match &request.kind {
+            super::approval::VaultPromptKind::SaveLogin { .. } => VaultInputField::Identifier,
+            super::approval::VaultPromptKind::ConfirmPayment { .. } => {
+                VaultInputField::ConfirmPayment
+            }
+            super::approval::VaultPromptKind::Unlock { .. }
+            | super::approval::VaultPromptKind::Code { .. } => VaultInputField::SingleSecret,
+        };
+        Self {
+            binding: request.binding,
+            kind: request.kind,
+            reply: Some(request.reply),
+            field,
+            identifier: String::with_capacity(128),
+            secret: String::with_capacity(256),
+        }
+    }
+
+    fn clear_buffers(&mut self) {
+        super::approval::zeroize_string(&mut self.identifier);
+        super::approval::zeroize_string(&mut self.secret);
+    }
+}
+
+/// Vault-card body lines (shared by renderer and tests). Secret
+/// input is always rendered as bullets; raw password/code characters
+/// are never returned.
+fn vault_card_lines_for(pending: &PendingVault) -> Vec<String> {
+    let masked = "•".repeat(pending.secret.chars().count());
+    match &pending.kind {
+        super::approval::VaultPromptKind::Unlock {
+            backend,
+            display_name,
+        } => vec![
+            format!("Vault unlock: {display_name} ({backend})"),
+            format!("Master password: {masked}_"),
+            "[Enter] unlock  [Esc] decline".to_owned(),
+        ],
+        super::approval::VaultPromptKind::SaveLogin { origin, site } => {
+            let (id_prefix, pw_prefix, hint) = if pending.field == VaultInputField::Identifier {
+                ("> ", "  ", "[Enter] password  [Tab] switch  [Esc] decline")
+            } else {
+                ("  ", "> ", "[Enter] save  [Tab] username  [Esc] decline")
+            };
+            let id_cursor = if pending.field == VaultInputField::Identifier {
+                "_"
+            } else {
+                ""
+            };
+            let pw_cursor = if pending.field == VaultInputField::Password {
+                "_"
+            } else {
+                ""
+            };
+            vec![
+                format!("Save login for {site}"),
+                format!("Origin: {origin}"),
+                format!(
+                    "{id_prefix}Username/Email: {}{id_cursor}",
+                    pending.identifier
+                ),
+                format!("{pw_prefix}Password: {masked}{pw_cursor}"),
+                hint.to_owned(),
+            ]
+        }
+        super::approval::VaultPromptKind::Code { site, hint } => {
+            let mut lines = vec![format!("Verification code for {site}")];
+            if !hint.trim().is_empty() {
+                lines.push(format!("Hint: {hint}"));
+            }
+            lines.push(format!("Code: {masked}_"));
+            lines.push("[Enter] submit  [Esc] decline".to_owned());
+            lines
+        }
+        super::approval::VaultPromptKind::ConfirmPayment { label, origin } => vec![
+            "Confirm payment card fill".to_owned(),
+            format!("Card: {label}"),
+            format!("Origin: {origin}"),
+            "[y] confirm  [n/Esc] decline".to_owned(),
+        ],
     }
 }
 
@@ -2338,6 +2494,7 @@ impl App {
             compact: false,
             pending_approval: None,
             pending_clarify: None,
+            pending_vault: None,
             yolo: false,
             pending_cron_run: None,
             cron_starting: None,
@@ -2648,7 +2805,8 @@ impl App {
     /// and editor owners (cards, setup, picker overlay, queue
     /// edit) outrank it, so it only preempts composer keys.
     fn completion_active(&self) -> bool {
-        self.pending_approval.is_none()
+        self.pending_vault.is_none()
+            && self.pending_approval.is_none()
             && self.pending_clarify.is_none()
             && self.setup.is_none()
             && self.overlay.is_none()
@@ -2791,6 +2949,9 @@ impl App {
         // answered `cancelled` by the channel prompt, never left
         // hanging.
         self.pending_clarify = None;
+        // Drop any open vault prompt card so secret buffers zeroize
+        // and the waiting channel prompt settles as `Unavailable`.
+        self.pending_vault = None;
         self.last_turn_elapsed = self.busy_since.map(|started| started.elapsed());
         self.last_finished_at = Some(Instant::now());
         self.busy = false;
@@ -3897,7 +4058,9 @@ impl App {
     /// Current input owner (approval/clarify card, setup
     /// wizard, picker overlay, queue edit, or the composer).
     fn input_owner(&self) -> InputOwner {
-        if self.pending_approval.is_some() {
+        if self.pending_vault.is_some() {
+            InputOwner::Vault
+        } else if self.pending_approval.is_some() {
             InputOwner::Approval
         } else if self.pending_clarify.is_some() {
             InputOwner::Clarify
@@ -4316,6 +4479,174 @@ impl App {
         self.pending_clarify = Some(pending);
     }
 
+    /// Show a masked vault prompt card handed over on the private channel.
+    pub(crate) fn show_vault(&mut self, pending: PendingVault) {
+        self.pending_vault = Some(pending);
+    }
+
+    /// Decline or otherwise settle the open vault prompt card, clearing
+    /// its buffers before dropping or sending the response.
+    fn answer_vault(
+        &mut self,
+        outcome: hermes_tools::VaultPromptReply<super::approval::VaultSecretPayload>,
+    ) -> Action {
+        if let Some(mut pending) = self.pending_vault.take() {
+            let binding = pending.binding.clone();
+            pending.clear_buffers();
+            if let Some(reply_tx) = pending.reply.take() {
+                let _ = reply_tx.send(super::approval::VaultPromptResponse { binding, outcome });
+            }
+        }
+        Action::None
+    }
+
+    /// Submit the open vault card over its private oneshot reply,
+    /// zeroizing all staging buffers before returning. Empty secret
+    /// submissions resolve as `Declined` (matching `browser_vault`).
+    fn submit_vault(&mut self) -> Action {
+        let Some(mut pending) = self.pending_vault.take() else {
+            return Action::None;
+        };
+        let binding = pending.binding.clone();
+        let outcome = match &pending.kind {
+            super::approval::VaultPromptKind::Unlock { .. } => {
+                let mut raw = std::mem::take(&mut pending.secret);
+                pending.clear_buffers();
+                if raw.is_empty() {
+                    super::approval::zeroize_string(&mut raw);
+                    hermes_tools::VaultPromptReply::Declined
+                } else {
+                    hermes_tools::VaultPromptReply::Answered(
+                        super::approval::VaultSecretPayload::Unlock(secrecy::SecretString::new(
+                            raw.into_boxed_str(),
+                        )),
+                    )
+                }
+            }
+            super::approval::VaultPromptKind::Code { .. } => {
+                let mut raw = std::mem::take(&mut pending.secret);
+                pending.clear_buffers();
+                if raw.is_empty() {
+                    super::approval::zeroize_string(&mut raw);
+                    hermes_tools::VaultPromptReply::Declined
+                } else {
+                    hermes_tools::VaultPromptReply::Answered(
+                        super::approval::VaultSecretPayload::Code(secrecy::SecretString::new(
+                            raw.into_boxed_str(),
+                        )),
+                    )
+                }
+            }
+            super::approval::VaultPromptKind::SaveLogin { .. } => {
+                let mut identifier = std::mem::take(&mut pending.identifier);
+                let mut raw_password = std::mem::take(&mut pending.secret);
+                pending.clear_buffers();
+                if identifier.trim().is_empty() || raw_password.is_empty() {
+                    super::approval::zeroize_string(&mut identifier);
+                    super::approval::zeroize_string(&mut raw_password);
+                    hermes_tools::VaultPromptReply::Declined
+                } else {
+                    hermes_tools::VaultPromptReply::Answered(
+                        super::approval::VaultSecretPayload::SaveLogin {
+                            identifier,
+                            password: secrecy::SecretString::new(raw_password.into_boxed_str()),
+                        },
+                    )
+                }
+            }
+            super::approval::VaultPromptKind::ConfirmPayment { .. } => {
+                pending.clear_buffers();
+                hermes_tools::VaultPromptReply::Declined
+            }
+        };
+        if let Some(reply_tx) = pending.reply.take() {
+            let _ = reply_tx.send(super::approval::VaultPromptResponse { binding, outcome });
+        }
+        Action::None
+    }
+
+    /// Vault-card keys: every key is consumed locally and never leaks
+    /// to composer, transcript, or history. Payment confirmation
+    /// requires explicit `y`; bare Enter declines.
+    fn handle_vault_key(&mut self, key: KeyEvent) -> Action {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let Some(field) = self.pending_vault.as_ref().map(|p| p.field) else {
+            return Action::None;
+        };
+        if field == VaultInputField::ConfirmPayment {
+            return match key.code {
+                KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
+                    self.answer_vault(hermes_tools::VaultPromptReply::Answered(
+                        super::approval::VaultSecretPayload::PaymentConfirmed,
+                    ))
+                }
+                KeyCode::Char('n' | 'N') if !ctrl && !alt => {
+                    self.answer_vault(hermes_tools::VaultPromptReply::Declined)
+                }
+                KeyCode::Esc | KeyCode::Enter => {
+                    self.answer_vault(hermes_tools::VaultPromptReply::Declined)
+                }
+                KeyCode::Char('c' | 'C') if ctrl => {
+                    self.answer_vault(hermes_tools::VaultPromptReply::Declined)
+                }
+                _ => Action::None,
+            };
+        }
+        match key.code {
+            KeyCode::Esc => self.answer_vault(hermes_tools::VaultPromptReply::Declined),
+            KeyCode::Char('c' | 'C') if ctrl => {
+                self.answer_vault(hermes_tools::VaultPromptReply::Declined)
+            }
+            KeyCode::Tab => {
+                if let Some(pending) = &mut self.pending_vault
+                    && matches!(
+                        pending.kind,
+                        super::approval::VaultPromptKind::SaveLogin { .. }
+                    )
+                {
+                    pending.field = match pending.field {
+                        VaultInputField::Identifier => VaultInputField::Password,
+                        VaultInputField::Password => VaultInputField::Identifier,
+                        other => other,
+                    };
+                }
+                Action::None
+            }
+            KeyCode::Enter => {
+                if field == VaultInputField::Identifier {
+                    if let Some(pending) = &mut self.pending_vault {
+                        pending.field = VaultInputField::Password;
+                    }
+                    Action::None
+                } else {
+                    self.submit_vault()
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(pending) = &mut self.pending_vault {
+                    if pending.field == VaultInputField::Identifier {
+                        pop_zeroized_char(&mut pending.identifier);
+                    } else {
+                        pop_zeroized_char(&mut pending.secret);
+                    }
+                }
+                Action::None
+            }
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                if let Some(pending) = &mut self.pending_vault {
+                    if pending.field == VaultInputField::Identifier {
+                        push_zeroized_char(&mut pending.identifier, ch);
+                    } else {
+                        push_zeroized_char(&mut pending.secret, ch);
+                    }
+                }
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
     /// Settle the open clarify card with `reply` and clear it.
     fn answer_clarify(&mut self, reply: hermes_tools::ClarifyReply) -> Action {
         if let Some(pending) = self.pending_clarify.take()
@@ -4668,7 +4999,10 @@ impl App {
     /// Ctrl/Alt chords are never consumed here (Alt+Up/Down
     /// remain the detail-focus path elsewhere).
     fn scroll_prompt_context(&mut self, key: KeyEvent) -> bool {
-        if self.pending_approval.is_none() && self.pending_clarify.is_none() {
+        if self.pending_vault.is_none()
+            && self.pending_approval.is_none()
+            && self.pending_clarify.is_none()
+        {
             return false;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4751,7 +5085,8 @@ impl App {
         // cards, setup, overlay, queue edit, idle detail focus)
         // instead of reaching the general Esc arm.
         let esc_owned_early = plain_esc
-            && (self.pending_approval.is_some()
+            && (self.pending_vault.is_some()
+                || self.pending_approval.is_some()
                 || self.pending_clarify.is_some()
                 || self.setup.is_some()
                 || self.overlay.is_some()
@@ -4766,6 +5101,11 @@ impl App {
         // with the card handlers below.
         if self.scroll_prompt_context(key) {
             return Action::None;
+        }
+        // The masked vault prompt outranks every other owner so
+        // secret keystrokes can never leak elsewhere.
+        if self.pending_vault.is_some() {
+            return self.handle_vault_key(key);
         }
         // The approval card outranks setup/overlay/composer: its
         // keys answer the waiting turn and never leak into editing.
@@ -8953,6 +9293,46 @@ fn render(app: &App, frame: &mut ratatui::Frame) {
     if let Some(pending) = &app.pending_clarify {
         draw_clarify_card(frame, pending, &app.skin);
     }
+    if let Some(pending) = &app.pending_vault {
+        draw_vault_card(frame, pending, &app.skin);
+    }
+}
+
+/// Centered masked vault prompt card: metadata plus bullet-masked
+/// secret input. Never displays raw password or code characters.
+fn draw_vault_card(frame: &mut ratatui::Frame, pending: &PendingVault, palette: &SkinPalette) {
+    let lines = vault_card_lines_for(pending);
+    let area = frame.area();
+    let height = ((lines.len() + 2) as u16)
+        .min(area.height.saturating_sub(2))
+        .max(4);
+    let width = 64u16
+        .min(area.width.saturating_sub(4))
+        .max(20)
+        .min(area.width);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.ui_warn))
+        .title(Span::styled(
+            " Vault ",
+            Style::default()
+                .fg(palette.ui_warn)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let body: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, Style::default().fg(palette.banner_text))))
+        .collect();
+    frame.render_widget(Paragraph::new(body).block(block), rect);
 }
 
 /// Centered clarify card: progress, question, numbered choices
@@ -24946,7 +25326,11 @@ fn handle_paste_text(app: &mut App, text: &str) {
     // Sensitive modals own their input: tool prompts (the
     // approval card), clarify cards, and setup never receive
     // composer paste (short or folded alike).
-    if app.pending_approval.is_some() || app.pending_clarify.is_some() || app.setup.is_some() {
+    if app.pending_vault.is_some()
+        || app.pending_approval.is_some()
+        || app.pending_clarify.is_some()
+        || app.setup.is_some()
+    {
         return;
     }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -25490,6 +25874,7 @@ fn restart_voice_after_turn(app: &mut App) {
         || app.setup.is_some()
         || app.pending_approval.is_some()
         || app.pending_clarify.is_some()
+        || app.pending_vault.is_some()
     {
         return;
     }
@@ -25824,6 +26209,9 @@ async fn run_loop<W: Write>(
     // is built inside `spawn_turn` from this sender clone).
     let (clarify_tx, mut clarify_rx) = mpsc::channel::<super::approval::PendingClarifyRequest>(4);
     let _clarify_keep = clarify_tx.clone();
+    // Private masked vault prompts from turn tasks (ready for main.rs wiring).
+    let (vault_tx, mut vault_rx) = mpsc::channel::<super::approval::PendingVaultRequest>(4);
+    let _vault_keep = vault_tx.clone();
     // `/wake` listener events: transcripts inject as user turns
     // through `pending_submit` (idle only; busy ignores with a
     // notice), notices land as system lines. The kept sender in
@@ -26289,9 +26677,10 @@ async fn run_loop<W: Write>(
                 }
             }
             maybe_turn = turn_rx.recv() => {
-                // Turn completion clears any open approval card.
+                // Turn completion clears any open approval/clarify/vault card.
                 app.pending_approval = None;
                 app.pending_clarify = None;
+                app.pending_vault = None;
                 current_cancel = None;
                 let suppressed = pending_steer.is_some() || force_pending.is_some();
                 let interrupted_now = turn_interrupted;
@@ -26652,6 +27041,11 @@ async fn run_loop<W: Write>(
                     app.show_clarify(PendingClarify::new(pending.questions, pending.reply));
                 }
             }
+            maybe_vault = vault_rx.recv() => {
+                if let Some(pending) = maybe_vault {
+                    app.show_vault(PendingVault::new(pending));
+                }
+            }
             _ = tick_interval.tick() => {
                 // Async wizard listing fill (no-op without an
                 // open wizard or once landed).
@@ -26667,6 +27061,7 @@ async fn run_loop<W: Write>(
                         && app.setup.is_none()
                         && app.pending_approval.is_none()
                         && app.pending_clarify.is_none()
+                        && app.pending_vault.is_none()
                         && pending_submit.is_none()
                         && app.queue.is_empty()
                         && active_tick_claim.is_none();
@@ -32173,6 +32568,167 @@ mod tests {
         app.begin_turn("do the thing");
         app.finish_turn();
         assert!(app.pending_clarify.is_none());
+    }
+
+    // -- Masked vault prompt card (Plan 08 G2g) --
+
+    fn app_with_vault(
+        kind: super::super::approval::VaultPromptKind,
+    ) -> (
+        App,
+        super::super::approval::VaultPromptBinding,
+        oneshot::Receiver<super::super::approval::VaultPromptResponse>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let binding =
+            super::super::approval::VaultPromptBinding::new("default", "s-1", "t-1", "vault-op-1");
+        let mut app = App::new("default");
+        app.input = "draft text".to_owned();
+        app.cursor = app.input.len();
+        app.show_vault(PendingVault::new(
+            super::super::approval::PendingVaultRequest {
+                binding: binding.clone(),
+                kind,
+                reply: tx,
+            },
+        ));
+        (app, binding, rx)
+    }
+
+    #[test]
+    fn vault_prompt_card_masks_secret_and_never_leaks_to_transcript_or_composer() {
+        use secrecy::ExposeSecret as _;
+
+        // SaveLogin: type identifier, Enter to password, type password, verify masked render and Debug.
+        let (mut app, binding, rx) =
+            app_with_vault(super::super::approval::VaultPromptKind::SaveLogin {
+                origin: "https://example.test".to_owned(),
+                site: "example.test".to_owned(),
+            });
+        for ch in "acct@example.test".chars() {
+            assert_eq!(
+                app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                Action::None
+            );
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        for ch in "s3cr3t9".chars() {
+            assert_eq!(
+                app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                Action::None
+            );
+        }
+        // Backspace removes the last character cleanly.
+        assert_eq!(app.handle_key(key(KeyCode::Backspace)), Action::None);
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE)),
+            Action::None
+        );
+        // Composer paste is blocked while a vault prompt is open.
+        handle_paste_text(&mut app, "should-not-paste");
+
+        let card_dbg = format!("{:?}", app.pending_vault.as_ref().expect("vault card open"));
+        assert!(!card_dbg.contains("acct@example.test"), "{card_dbg}");
+        assert!(!card_dbg.contains("s3cr3t9"), "{card_dbg}");
+        let rendered = buffer_text(&render_terminal(&app, 100, 24));
+        assert!(rendered.contains("example.test"), "{rendered}");
+        assert!(rendered.contains("•••••••"), "{rendered}");
+        assert!(!rendered.contains("s3cr3t9"), "{rendered}");
+        assert!(!rendered.contains("should-not-paste"), "{rendered}");
+        assert_eq!(app.input(), "draft text");
+        assert!(app.transcript.iter().all(|l| !l.contains("s3cr3t9")));
+        assert!(app.queue.is_empty());
+
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), Action::None);
+        assert!(app.pending_vault.is_none());
+        let response = rx.blocking_recv().expect("vault reply sent");
+        assert_eq!(response.binding, binding);
+        match response.outcome {
+            hermes_tools::VaultPromptReply::Answered(
+                super::super::approval::VaultSecretPayload::SaveLogin {
+                    ref identifier,
+                    ref password,
+                },
+            ) => {
+                assert_eq!(identifier, "acct@example.test");
+                assert_eq!(password.expose_secret(), "s3cr3t9");
+            }
+            other => panic!("expected Answered(SaveLogin), got {other:?}"),
+        }
+        assert!(app.transcript.iter().all(|l| !l.contains("s3cr3t9")));
+        assert!(
+            app.transcript
+                .iter()
+                .all(|l| !l.contains("acct@example.test"))
+        );
+    }
+
+    #[test]
+    fn vault_prompt_card_code_unlock_cancel_and_turn_finish() {
+        // Code: Esc declines cleanly without echoing secret into transcript/composer.
+        let (mut app, binding, rx) =
+            app_with_vault(super::super::approval::VaultPromptKind::Code {
+                site: "example.test".to_owned(),
+                hint: "SMS".to_owned(),
+            });
+        for ch in "123456".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let rendered = buffer_text(&render_terminal(&app, 100, 24));
+        assert!(rendered.contains("••••••"), "{rendered}");
+        assert!(!rendered.contains("123456"), "{rendered}");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.pending_vault.is_none());
+        let response = rx.blocking_recv().expect("decline sent");
+        assert_eq!(response.binding, binding);
+        assert!(matches!(
+            response.outcome,
+            hermes_tools::VaultPromptReply::Declined
+        ));
+        assert!(app.transcript.iter().all(|l| !l.contains("123456")));
+        assert_eq!(app.input(), "draft text");
+
+        // ConfirmPayment: bare Enter declines; explicit 'y' consents.
+        let (mut app, _b, rx) =
+            app_with_vault(super::super::approval::VaultPromptKind::ConfirmPayment {
+                label: "Work Card".to_owned(),
+                origin: "https://shop.example.test".to_owned(),
+            });
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            rx.blocking_recv().expect("reply").outcome,
+            hermes_tools::VaultPromptReply::Declined
+        ));
+
+        let (mut app, _b, rx) =
+            app_with_vault(super::super::approval::VaultPromptKind::ConfirmPayment {
+                label: "Work Card".to_owned(),
+                origin: "https://shop.example.test".to_owned(),
+            });
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            rx.blocking_recv().expect("reply").outcome,
+            hermes_tools::VaultPromptReply::Answered(
+                super::super::approval::VaultSecretPayload::PaymentConfirmed
+            )
+        ));
+
+        // Unlock: turn finish dismisses card and drops reply sender (no secret written).
+        let (mut app, _b, rx) = app_with_vault(super::super::approval::VaultPromptKind::Unlock {
+            backend: "onepassword".to_owned(),
+            display_name: "1Password".to_owned(),
+        });
+        for ch in "master99".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.begin_turn("unlock vault");
+        app.finish_turn();
+        assert!(app.pending_vault.is_none());
+        assert!(
+            rx.blocking_recv().is_err(),
+            "reply sender dropped on turn end"
+        );
+        assert!(app.transcript.iter().all(|l| !l.contains("master99")));
     }
 
     #[test]

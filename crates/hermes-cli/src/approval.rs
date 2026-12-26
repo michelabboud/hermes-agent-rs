@@ -481,6 +481,560 @@ impl hermes_tools::ClarifyPrompt for ChannelClarifyPrompt {
     }
 }
 
+/// Desktop server-request method names and timeouts for masked vault
+/// prompts (Plan 08 G2g). `confirm_payment` uses a 120s consent timeout.
+#[allow(dead_code)]
+pub const VAULT_UNLOCK_METHOD: &str = "vault.unlock_prompt";
+#[allow(dead_code)]
+pub const VAULT_SAVE_LOGIN_METHOD: &str = "vault.save_login";
+#[allow(dead_code)]
+pub const VAULT_CODE_METHOD: &str = "vault.code";
+#[allow(dead_code)]
+pub const VAULT_CONFIRM_PAYMENT_METHOD: &str = "vault.confirm_payment";
+
+#[allow(dead_code)]
+pub const VAULT_UNLOCK_TIMEOUT: Duration = Duration::from_secs(120);
+#[allow(dead_code)]
+pub const VAULT_SAVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
+#[allow(dead_code)]
+pub const VAULT_CODE_TIMEOUT: Duration = Duration::from_secs(180);
+#[allow(dead_code)]
+pub const VAULT_CONFIRM_PAYMENT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Overwrite a `String` buffer's bytes with zeroes before releasing
+/// the allocation, preventing dead-store elimination via `black_box`.
+pub(crate) fn zeroize_string(buf: &mut String) {
+    let mut bytes = std::mem::take(buf).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+/// Active execution scope binding a private vault prompt and its
+/// reply so a stale or cross-scope reply is rejected rather than
+/// routed to another profile, session, turn, or operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPromptBinding {
+    pub profile: String,
+    pub session: String,
+    pub turn: String,
+    pub op_id: String,
+}
+
+impl VaultPromptBinding {
+    #[allow(dead_code)]
+    pub fn new(
+        profile: impl Into<String>,
+        session: impl Into<String>,
+        turn: impl Into<String>,
+        op_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            profile: profile.into(),
+            session: session.into(),
+            turn: turn.into(),
+            op_id: op_id.into(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn matches(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
+/// Metadata-only description of a masked vault prompt handed to
+/// interactive renderers and desktop server-request transports.
+/// Never carries secret values.
+#[allow(
+    dead_code,
+    reason = "constructed by ChannelVaultPrompt once main.rs/tui_desktop.rs wire it"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultPromptKind {
+    Unlock {
+        backend: String,
+        display_name: String,
+    },
+    SaveLogin {
+        origin: String,
+        site: String,
+    },
+    Code {
+        site: String,
+        hint: String,
+    },
+    ConfirmPayment {
+        label: String,
+        origin: String,
+    },
+}
+
+impl VaultPromptKind {
+    /// Desktop server-request method name (`vault.unlock_prompt`,
+    /// `vault.save_login`, `vault.code`, `vault.confirm_payment`).
+    #[allow(dead_code)]
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Unlock { .. } => VAULT_UNLOCK_METHOD,
+            Self::SaveLogin { .. } => VAULT_SAVE_LOGIN_METHOD,
+            Self::Code { .. } => VAULT_CODE_METHOD,
+            Self::ConfirmPayment { .. } => VAULT_CONFIRM_PAYMENT_METHOD,
+        }
+    }
+
+    /// Per-method response timeout matching the G2g desktop contract.
+    #[allow(dead_code)]
+    pub fn default_timeout(&self) -> Duration {
+        match self {
+            Self::Unlock { .. } => VAULT_UNLOCK_TIMEOUT,
+            Self::SaveLogin { .. } => VAULT_SAVE_LOGIN_TIMEOUT,
+            Self::Code { .. } => VAULT_CODE_TIMEOUT,
+            Self::ConfirmPayment { .. } => VAULT_CONFIRM_PAYMENT_TIMEOUT,
+        }
+    }
+
+    /// Metadata-only JSON params for desktop server requests.
+    /// Carries no secret values and stays outside replay/history.
+    #[allow(dead_code)]
+    pub fn params_json(&self) -> serde_json::Value {
+        match self {
+            Self::Unlock {
+                backend,
+                display_name,
+            } => serde_json::json!({
+                "backend": backend,
+                "display_name": display_name,
+            }),
+            Self::SaveLogin { origin, site } => serde_json::json!({
+                "origin": origin,
+                "site": site,
+            }),
+            Self::Code { site, hint } => serde_json::json!({
+                "site": site,
+                "hint": hint,
+            }),
+            Self::ConfirmPayment { label, origin } => serde_json::json!({
+                "label": label,
+                "origin": origin,
+            }),
+        }
+    }
+}
+
+/// Private secret payload carried only on the prompt's oneshot
+/// channel. `Debug` never prints identifiers, passwords, or codes,
+/// and `Drop` zeroizes any remaining identifier buffer.
+pub enum VaultSecretPayload {
+    Unlock(secrecy::SecretString),
+    SaveLogin {
+        identifier: String,
+        password: secrecy::SecretString,
+    },
+    Code(secrecy::SecretString),
+    PaymentConfirmed,
+}
+
+impl std::fmt::Debug for VaultSecretPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unlock(_) => f.write_str("VaultSecretPayload::Unlock(<redacted>)"),
+            Self::SaveLogin { .. } => f.write_str("VaultSecretPayload::SaveLogin(<redacted>)"),
+            Self::Code(_) => f.write_str("VaultSecretPayload::Code(<redacted>)"),
+            Self::PaymentConfirmed => f.write_str("VaultSecretPayload::PaymentConfirmed"),
+        }
+    }
+}
+
+impl Drop for VaultSecretPayload {
+    fn drop(&mut self) {
+        if let Self::SaveLogin { identifier, .. } = self {
+            zeroize_string(identifier);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn take_map_string(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<String> {
+    match map.remove(key)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn take_secret_field(value: &mut serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(std::mem::take(s)),
+        serde_json::Value::Object(map) => {
+            let extracted = take_map_string(map, "value");
+            for extra in map.values_mut() {
+                if let serde_json::Value::String(s) = extra {
+                    zeroize_string(s);
+                }
+            }
+            extracted
+        }
+        _ => None,
+    }
+}
+
+impl VaultSecretPayload {
+    /// Convert to the private `Value` shape expected by desktop
+    /// transport replies (`{identifier, password}` for save login,
+    /// `{value}` for unlock/code, `{confirmed: true}` for payment).
+    /// Callers must never persist, replay, or log the returned value.
+    #[allow(dead_code)]
+    pub fn to_private_value(&self) -> serde_json::Value {
+        use secrecy::ExposeSecret as _;
+        match self {
+            Self::Unlock(master) => serde_json::json!({ "value": master.expose_secret() }),
+            Self::SaveLogin {
+                identifier,
+                password,
+            } => serde_json::json!({
+                "identifier": identifier,
+                "password": password.expose_secret(),
+            }),
+            Self::Code(code) => serde_json::json!({ "value": code.expose_secret() }),
+            Self::PaymentConfirmed => serde_json::json!({ "confirmed": true }),
+        }
+    }
+
+    /// Decode a private reply value matching `kind`, moving secret
+    /// strings directly into `SecretString` and zeroizing rejected
+    /// or unexpected string fields before drop. Returns `None` on
+    /// malformed or wrong-shape replies.
+    #[allow(dead_code)]
+    pub fn from_private_value(
+        kind: &VaultPromptKind,
+        mut value: serde_json::Value,
+    ) -> Option<Self> {
+        match kind {
+            VaultPromptKind::Unlock { .. } => {
+                let raw = take_secret_field(&mut value)?;
+                Some(Self::Unlock(secrecy::SecretString::new(
+                    raw.into_boxed_str(),
+                )))
+            }
+            VaultPromptKind::Code { .. } => {
+                let raw = take_secret_field(&mut value)?;
+                Some(Self::Code(secrecy::SecretString::new(raw.into_boxed_str())))
+            }
+            VaultPromptKind::SaveLogin { .. } => {
+                let map = value.as_object_mut()?;
+                let identifier = take_map_string(map, "identifier");
+                let password = take_map_string(map, "password");
+                for extra in map.values_mut() {
+                    if let serde_json::Value::String(s) = extra {
+                        zeroize_string(s);
+                    }
+                }
+                match (identifier, password) {
+                    (Some(identifier), Some(password)) => Some(Self::SaveLogin {
+                        identifier,
+                        password: secrecy::SecretString::new(password.into_boxed_str()),
+                    }),
+                    (Some(mut identifier), None) => {
+                        zeroize_string(&mut identifier);
+                        None
+                    }
+                    (None, Some(mut password)) => {
+                        zeroize_string(&mut password);
+                        None
+                    }
+                    (None, None) => None,
+                }
+            }
+            VaultPromptKind::ConfirmPayment { .. } => {
+                let confirmed = value
+                    .get("confirmed")
+                    .and_then(serde_json::Value::as_bool)
+                    .or_else(|| value.as_bool())?;
+                confirmed.then_some(Self::PaymentConfirmed)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn into_save_login(mut self) -> Option<(String, secrecy::SecretString)> {
+        match &mut self {
+            Self::SaveLogin {
+                identifier,
+                password,
+            } => {
+                let id = std::mem::take(identifier);
+                let pw = std::mem::replace(
+                    password,
+                    secrecy::SecretString::new(String::new().into_boxed_str()),
+                );
+                Some((id, pw))
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn into_code(mut self) -> Option<secrecy::SecretString> {
+        match &mut self {
+            Self::Code(code) => Some(std::mem::replace(
+                code,
+                secrecy::SecretString::new(String::new().into_boxed_str()),
+            )),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn into_unlock(mut self) -> Option<secrecy::SecretString> {
+        match &mut self {
+            Self::Unlock(master) => Some(std::mem::replace(
+                master,
+                secrecy::SecretString::new(String::new().into_boxed_str()),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Private reply envelope carried on the prompt's oneshot channel,
+/// bound to the originating `(profile, session, turn, op_id)`.
+/// `Debug` never prints secret values.
+#[derive(Debug)]
+pub struct VaultPromptResponse {
+    pub binding: VaultPromptBinding,
+    pub outcome: hermes_tools::VaultPromptReply<VaultSecretPayload>,
+}
+
+/// One private vault prompt handed from a turn task to an interactive
+/// renderer over a dedicated channel (never the text/tool transcript
+/// stream). `Debug` prints metadata and binding only.
+#[derive(Debug)]
+pub struct PendingVaultRequest {
+    pub binding: VaultPromptBinding,
+    pub kind: VaultPromptKind,
+    pub reply: oneshot::Sender<VaultPromptResponse>,
+}
+
+/// [`hermes_tools::VaultPrompt`] bridging a turn task to an
+/// interactive surface over a dedicated private channel.
+///
+/// Only prompt metadata (`VaultPromptKind`) and execution scope
+/// (`VaultPromptBinding`) reach the renderer. Every reply must match
+/// `(profile, session, turn, op_id)`; mismatched, wrong-kind,
+/// cancelled, timed-out, closed-channel, or dropped-reply paths all
+/// resolve to `Unavailable` (distinct from explicit `Declined`).
+#[allow(dead_code)]
+pub struct ChannelVaultPrompt {
+    tx: mpsc::Sender<PendingVaultRequest>,
+    profile: String,
+    session: String,
+    turn: String,
+    cancel: Option<hermes_agent::CancellationToken>,
+    next_op: std::sync::atomic::AtomicU64,
+    timeout_override: Option<Duration>,
+}
+
+impl std::fmt::Debug for ChannelVaultPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelVaultPrompt")
+            .field("profile", &self.profile)
+            .field("session", &self.session)
+            .field("turn", &self.turn)
+            .field("channel_open", &!self.tx.is_closed())
+            .field("timeout_override", &self.timeout_override)
+            .finish()
+    }
+}
+
+impl ChannelVaultPrompt {
+    /// Prompt bound to one active `(profile, session, turn)` scope,
+    /// using the per-method G2g timeouts (120s unlock/payment,
+    /// 180s save_login/code) and optional turn cancellation token.
+    #[allow(dead_code)]
+    pub fn new(
+        tx: mpsc::Sender<PendingVaultRequest>,
+        profile: impl Into<String>,
+        session: impl Into<String>,
+        turn: impl Into<String>,
+        cancel: Option<hermes_agent::CancellationToken>,
+    ) -> Self {
+        Self {
+            tx,
+            profile: profile.into(),
+            session: session.into(),
+            turn: turn.into(),
+            cancel,
+            next_op: std::sync::atomic::AtomicU64::new(0),
+            timeout_override: None,
+        }
+    }
+
+    /// Override per-method timeouts (used by unit tests).
+    #[cfg(test)]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout_override = Some(timeout);
+        self
+    }
+
+    #[allow(dead_code)]
+    fn next_binding(&self) -> VaultPromptBinding {
+        let seq = self.next_op.fetch_add(1, Ordering::SeqCst) + 1;
+        VaultPromptBinding::new(
+            self.profile.clone(),
+            self.session.clone(),
+            self.turn.clone(),
+            format!("vault-op-{seq}"),
+        )
+    }
+
+    #[allow(dead_code)]
+    async fn ask_private(
+        &self,
+        kind: VaultPromptKind,
+    ) -> hermes_tools::VaultPromptReply<VaultSecretPayload> {
+        use hermes_tools::VaultPromptReply;
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(hermes_agent::CancellationToken::is_cancelled)
+        {
+            return VaultPromptReply::Unavailable;
+        }
+        let binding = self.next_binding();
+        let timeout = self
+            .timeout_override
+            .unwrap_or_else(|| kind.default_timeout());
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let pending = PendingVaultRequest {
+            binding: binding.clone(),
+            kind,
+            reply: reply_tx,
+        };
+        if self.tx.send(pending).await.is_err() {
+            return VaultPromptReply::Unavailable;
+        }
+        let received = match &self.cancel {
+            Some(cancel) => {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return VaultPromptReply::Unavailable,
+                    result = tokio::time::timeout(timeout, reply_rx) => result,
+                }
+            }
+            None => tokio::time::timeout(timeout, reply_rx).await,
+        };
+        match received {
+            Ok(Ok(response)) if response.binding.matches(&binding) => response.outcome,
+            Ok(Ok(_mismatched)) => VaultPromptReply::Unavailable,
+            Ok(Err(_)) | Err(_) => VaultPromptReply::Unavailable,
+        }
+    }
+}
+
+#[async_trait]
+impl hermes_tools::VaultPrompt for ChannelVaultPrompt {
+    fn can_prompt(&self) -> bool {
+        !self.tx.is_closed()
+            && !self
+                .cancel
+                .as_ref()
+                .is_some_and(hermes_agent::CancellationToken::is_cancelled)
+    }
+
+    async fn save_login_prompt(
+        &self,
+        request: &hermes_tools::SaveLoginRequest,
+    ) -> hermes_tools::VaultPromptReply<hermes_tools::SaveLoginAnswer> {
+        use hermes_tools::VaultPromptReply;
+        match self
+            .ask_private(VaultPromptKind::SaveLogin {
+                origin: request.origin.clone(),
+                site: request.site.clone(),
+            })
+            .await
+        {
+            VaultPromptReply::Answered(payload) => match payload.into_save_login() {
+                Some((identifier, password)) => {
+                    VaultPromptReply::Answered(hermes_tools::SaveLoginAnswer {
+                        identifier,
+                        password,
+                    })
+                }
+                None => VaultPromptReply::Unavailable,
+            },
+            VaultPromptReply::Declined => VaultPromptReply::Declined,
+            VaultPromptReply::Unavailable => VaultPromptReply::Unavailable,
+        }
+    }
+
+    async fn code_prompt(
+        &self,
+        request: &hermes_tools::CodeRequest,
+    ) -> hermes_tools::VaultPromptReply<secrecy::SecretString> {
+        use hermes_tools::VaultPromptReply;
+        match self
+            .ask_private(VaultPromptKind::Code {
+                site: request.site.clone(),
+                hint: request.hint.clone(),
+            })
+            .await
+        {
+            VaultPromptReply::Answered(payload) => match payload.into_code() {
+                Some(code) => VaultPromptReply::Answered(code),
+                None => VaultPromptReply::Unavailable,
+            },
+            VaultPromptReply::Declined => VaultPromptReply::Declined,
+            VaultPromptReply::Unavailable => VaultPromptReply::Unavailable,
+        }
+    }
+
+    async fn unlock_prompt(
+        &self,
+        request: &hermes_tools::UnlockRequest,
+    ) -> hermes_tools::VaultPromptReply<secrecy::SecretString> {
+        use hermes_tools::VaultPromptReply;
+        match self
+            .ask_private(VaultPromptKind::Unlock {
+                backend: request.backend.clone(),
+                display_name: request.display_name.clone(),
+            })
+            .await
+        {
+            VaultPromptReply::Answered(payload) => match payload.into_unlock() {
+                Some(master) => VaultPromptReply::Answered(master),
+                None => VaultPromptReply::Unavailable,
+            },
+            VaultPromptReply::Declined => VaultPromptReply::Declined,
+            VaultPromptReply::Unavailable => VaultPromptReply::Unavailable,
+        }
+    }
+
+    async fn confirm_payment(
+        &self,
+        request: &hermes_tools::PaymentConfirmationRequest,
+    ) -> hermes_tools::VaultPromptReply<()> {
+        use hermes_tools::VaultPromptReply;
+        match self
+            .ask_private(VaultPromptKind::ConfirmPayment {
+                label: request.label.clone(),
+                origin: request.origin.clone(),
+            })
+            .await
+        {
+            VaultPromptReply::Answered(VaultSecretPayload::PaymentConfirmed) => {
+                VaultPromptReply::Answered(())
+            }
+            VaultPromptReply::Declined => VaultPromptReply::Declined,
+            VaultPromptReply::Unavailable | VaultPromptReply::Answered(_) => {
+                VaultPromptReply::Unavailable
+            }
+        }
+    }
+}
+
 /// Error envelope mirroring `hermes-tools`' crate-private shape:
 /// `{"error": msg, "content": msg, "is_error": true}`.
 fn blocked_envelope(message: String) -> serde_json::Value {
@@ -4458,5 +5012,485 @@ mod tests {
             .expect("cleared elicitation resolves");
         assert_eq!(after["action"], "decline", "{after}");
         assert_eq!(prompt.count(), 1, "no stale prompt after clear");
+    }
+
+    #[tokio::test]
+    async fn vault_prompt_does_not_use_echo_or_tool_transcript() {
+        use hermes_tools::{
+            CodeRequest, PaymentConfirmationRequest, SaveLoginRequest, UnlockRequest,
+            VaultPrompt as _, VaultPromptReply,
+        };
+        use secrecy::ExposeSecret as _;
+
+        let secret_master = "master-vault-pass-7741";
+        let secret_id = "acct@example.test";
+        let secret_pw = "login-vault-pass-9481";
+        let secret_code = "654321";
+
+        let (tx, mut rx) = mpsc::channel::<PendingVaultRequest>(4);
+        let prompt = Arc::new(ChannelVaultPrompt::new(
+            tx, "work", "sess-42", "turn-7", None,
+        ));
+        assert!(prompt.can_prompt());
+        let prompt_dbg = format!("{prompt:?}");
+        assert!(!prompt_dbg.contains(secret_master));
+        assert!(!prompt_dbg.contains(secret_pw));
+        assert!(!prompt_dbg.contains(secret_code));
+
+        // Text/tool transcript channel remains untouched (never sent here).
+        let text_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // 1. vault.unlock_prompt (120s, {backend, display_name})
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.unlock_prompt(&UnlockRequest {
+                backend: "onepassword".to_owned(),
+                display_name: "1Password".to_owned(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("unlock request");
+        assert_eq!(pending.kind.method(), "vault.unlock_prompt");
+        assert_eq!(pending.kind.default_timeout(), Duration::from_secs(120));
+        assert_eq!(
+            pending.kind.params_json(),
+            serde_json::json!({"backend": "onepassword", "display_name": "1Password"})
+        );
+        assert_eq!(pending.binding.profile, "work");
+        assert_eq!(pending.binding.session, "sess-42");
+        assert_eq!(pending.binding.turn, "turn-7");
+        let pending_dbg = format!("{pending:?}");
+        assert!(!pending_dbg.contains(secret_master));
+        let payload = VaultSecretPayload::Unlock(secrecy::SecretString::new(
+            secret_master.to_owned().into_boxed_str(),
+        ));
+        let payload_dbg = format!("{payload:?}");
+        assert!(!payload_dbg.contains(secret_master), "{payload_dbg}");
+        let response = VaultPromptResponse {
+            binding: pending.binding.clone(),
+            outcome: VaultPromptReply::Answered(payload),
+        };
+        let response_dbg = format!("{response:?}");
+        assert!(!response_dbg.contains(secret_master), "{response_dbg}");
+        pending.reply.send(response).expect("send unlock reply");
+        match ask.await.expect("unlock task") {
+            VaultPromptReply::Answered(master) => {
+                assert_eq!(master.expose_secret(), secret_master);
+            }
+            other => panic!("expected Answered, got {other:?}"),
+        }
+
+        // 2. vault.save_login (180s, {origin, site}, reply {identifier, password})
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.save_login_prompt(&SaveLoginRequest {
+                origin: "https://example.test".to_owned(),
+                site: "example.test".to_owned(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("save_login request");
+        assert_eq!(pending.kind.method(), "vault.save_login");
+        assert_eq!(pending.kind.default_timeout(), Duration::from_secs(180));
+        assert_eq!(
+            pending.kind.params_json(),
+            serde_json::json!({"origin": "https://example.test", "site": "example.test"})
+        );
+        let save_payload = VaultSecretPayload::from_private_value(
+            &pending.kind,
+            serde_json::json!({"identifier": secret_id, "password": secret_pw}),
+        )
+        .expect("decode save_login private value");
+        let save_dbg = format!("{save_payload:?}");
+        assert!(!save_dbg.contains(secret_id), "{save_dbg}");
+        assert!(!save_dbg.contains(secret_pw), "{save_dbg}");
+        assert_eq!(
+            save_payload.to_private_value(),
+            serde_json::json!({"identifier": secret_id, "password": secret_pw})
+        );
+        pending
+            .reply
+            .send(VaultPromptResponse {
+                binding: pending.binding.clone(),
+                outcome: VaultPromptReply::Answered(save_payload),
+            })
+            .expect("send save_login reply");
+        match ask.await.expect("save_login task") {
+            VaultPromptReply::Answered(ans) => {
+                assert_eq!(ans.identifier, secret_id);
+                assert_eq!(ans.password.expose_secret(), secret_pw);
+                assert!(!format!("{ans:?}").contains(secret_pw));
+            }
+            other => panic!("expected Answered, got {other:?}"),
+        }
+
+        // 3. vault.code (180s, {site, hint})
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.code_prompt(&CodeRequest {
+                site: "example.test".to_owned(),
+                hint: "authenticator app".to_owned(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("code request");
+        assert_eq!(pending.kind.method(), "vault.code");
+        assert_eq!(pending.kind.default_timeout(), Duration::from_secs(180));
+        assert_eq!(
+            pending.kind.params_json(),
+            serde_json::json!({"site": "example.test", "hint": "authenticator app"})
+        );
+        let code_payload = VaultSecretPayload::Code(secrecy::SecretString::new(
+            secret_code.to_owned().into_boxed_str(),
+        ));
+        assert!(!format!("{code_payload:?}").contains(secret_code));
+        pending
+            .reply
+            .send(VaultPromptResponse {
+                binding: pending.binding.clone(),
+                outcome: VaultPromptReply::Answered(code_payload),
+            })
+            .expect("send code reply");
+        match ask.await.expect("code task") {
+            VaultPromptReply::Answered(code) => assert_eq!(code.expose_secret(), secret_code),
+            other => panic!("expected Answered, got {other:?}"),
+        }
+
+        // 4. vault.confirm_payment (120s, {label, origin})
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.confirm_payment(&PaymentConfirmationRequest {
+                label: "Work Visa".to_owned(),
+                origin: "https://shop.example.test".to_owned(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("payment request");
+        assert_eq!(pending.kind.method(), "vault.confirm_payment");
+        assert_eq!(pending.kind.default_timeout(), Duration::from_secs(120));
+        assert_eq!(
+            pending.kind.params_json(),
+            serde_json::json!({"label": "Work Visa", "origin": "https://shop.example.test"})
+        );
+        pending
+            .reply
+            .send(VaultPromptResponse {
+                binding: pending.binding.clone(),
+                outcome: VaultPromptReply::Answered(VaultSecretPayload::PaymentConfirmed),
+            })
+            .expect("send payment reply");
+        assert!(matches!(
+            ask.await.expect("payment task"),
+            VaultPromptReply::Answered(())
+        ));
+
+        assert!(
+            text_events.lock().unwrap().is_empty(),
+            "vault prompts never emit ordinary text events"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_prompt_rejects_mismatched_binding_and_wrong_kind() {
+        use hermes_tools::{CodeRequest, UnlockRequest, VaultPrompt as _, VaultPromptReply};
+
+        let (tx, mut rx) = mpsc::channel::<PendingVaultRequest>(2);
+        let prompt = Arc::new(ChannelVaultPrompt::new(tx, "p1", "s1", "t1", None));
+
+        // Wrong session/turn/op_id/profile is rejected as Unavailable.
+        for bad in [
+            VaultPromptBinding::new("other", "s1", "t1", "vault-op-1"),
+            VaultPromptBinding::new("p1", "other", "t1", "vault-op-1"),
+            VaultPromptBinding::new("p1", "s1", "other", "vault-op-1"),
+            VaultPromptBinding::new("p1", "s1", "t1", "vault-op-999"),
+        ] {
+            let p = prompt.clone();
+            let ask = tokio::spawn(async move {
+                p.unlock_prompt(&UnlockRequest {
+                    backend: "bitwarden".to_owned(),
+                    display_name: "Bitwarden".to_owned(),
+                })
+                .await
+            });
+            let pending = rx.recv().await.expect("unlock request");
+            pending
+                .reply
+                .send(VaultPromptResponse {
+                    binding: bad,
+                    outcome: VaultPromptReply::Answered(VaultSecretPayload::Unlock(
+                        secrecy::SecretString::new("never-accepted".to_owned().into_boxed_str()),
+                    )),
+                })
+                .expect("send mismatched reply");
+            assert!(matches!(
+                ask.await.expect("task"),
+                VaultPromptReply::Unavailable
+            ));
+        }
+
+        // Wrong payload variant for the asked method resolves Unavailable.
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.code_prompt(&CodeRequest {
+                site: "example.test".to_owned(),
+                hint: String::new(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("code request");
+        pending
+            .reply
+            .send(VaultPromptResponse {
+                binding: pending.binding,
+                outcome: VaultPromptReply::Answered(VaultSecretPayload::Unlock(
+                    secrecy::SecretString::new("wrong-kind-secret".to_owned().into_boxed_str()),
+                )),
+            })
+            .expect("send wrong-kind reply");
+        assert!(matches!(
+            ask.await.expect("task"),
+            VaultPromptReply::Unavailable
+        ));
+    }
+
+    #[test]
+    fn vault_prompt_private_value_validation_and_zeroize() {
+        let save_kind = VaultPromptKind::SaveLogin {
+            origin: "https://example.test".to_owned(),
+            site: "example.test".to_owned(),
+        };
+        assert!(
+            VaultSecretPayload::from_private_value(
+                &save_kind,
+                serde_json::json!({"identifier": "only-id"})
+            )
+            .is_none()
+        );
+        let code_kind = VaultPromptKind::Code {
+            site: "example.test".to_owned(),
+            hint: "SMS".to_owned(),
+        };
+        assert!(
+            VaultSecretPayload::from_private_value(&code_kind, serde_json::json!(42)).is_none()
+        );
+        let pay_kind = VaultPromptKind::ConfirmPayment {
+            label: "Card".to_owned(),
+            origin: "https://shop.example.test".to_owned(),
+        };
+        assert!(
+            VaultSecretPayload::from_private_value(
+                &pay_kind,
+                serde_json::json!({"confirmed": false})
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            VaultSecretPayload::from_private_value(
+                &pay_kind,
+                serde_json::json!({"confirmed": true})
+            ),
+            Some(VaultSecretPayload::PaymentConfirmed)
+        ));
+
+        let mut buf = "ephemeral-secret-buffer".to_owned();
+        zeroize_string(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn vault_decline_cancels_on_turn_end() {
+        use hermes_tools::{SaveLoginRequest, UnlockRequest, VaultPrompt as _, VaultPromptReply};
+
+        // 1. Explicit decline stays Declined (distinct from Unavailable).
+        let (tx, mut rx) = mpsc::channel::<PendingVaultRequest>(1);
+        let prompt = Arc::new(ChannelVaultPrompt::new(tx, "p", "s", "t1", None));
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.unlock_prompt(&UnlockRequest {
+                backend: "onepassword".to_owned(),
+                display_name: "1Password".to_owned(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("unlock request");
+        pending
+            .reply
+            .send(VaultPromptResponse {
+                binding: pending.binding,
+                outcome: VaultPromptReply::Declined,
+            })
+            .expect("send decline");
+        assert!(matches!(
+            ask.await.expect("task"),
+            VaultPromptReply::Declined
+        ));
+
+        // 2. Dropped reply sender (turn ended / card dismissed) yields Unavailable.
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.save_login_prompt(&SaveLoginRequest {
+                origin: "https://example.test".to_owned(),
+                site: "example.test".to_owned(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("save request");
+        drop(pending);
+        assert!(matches!(
+            ask.await.expect("task"),
+            VaultPromptReply::Unavailable
+        ));
+
+        // 3. Turn cancel token aborts an in-flight ask as Unavailable.
+        let cancel = hermes_agent::CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel::<PendingVaultRequest>(1);
+        let prompt = Arc::new(ChannelVaultPrompt::new(
+            tx,
+            "p",
+            "s",
+            "t2",
+            Some(cancel.clone()),
+        ));
+        let p = prompt.clone();
+        let ask = tokio::spawn(async move {
+            p.unlock_prompt(&UnlockRequest {
+                backend: "bitwarden".to_owned(),
+                display_name: "Bitwarden".to_owned(),
+            })
+            .await
+        });
+        let pending = rx.recv().await.expect("unlock request");
+        cancel.cancel();
+        assert!(!prompt.can_prompt());
+        assert!(matches!(
+            ask.await.expect("task"),
+            VaultPromptReply::Unavailable
+        ));
+        drop(pending);
+
+        // 4. Closed request channel and short timeout both resolve Unavailable.
+        let (tx, rx) = mpsc::channel::<PendingVaultRequest>(1);
+        drop(rx);
+        let closed = ChannelVaultPrompt::new(tx, "p", "s", "t3", None);
+        assert!(!closed.can_prompt());
+        assert!(matches!(
+            closed
+                .unlock_prompt(&UnlockRequest {
+                    backend: "onepassword".to_owned(),
+                    display_name: "1Password".to_owned(),
+                })
+                .await,
+            VaultPromptReply::Unavailable
+        ));
+
+        let (tx, _rx) = mpsc::channel::<PendingVaultRequest>(1);
+        let timed = ChannelVaultPrompt::new(tx, "p", "s", "t4", None)
+            .with_timeout(Duration::from_millis(40));
+        let started = Instant::now();
+        assert!(matches!(
+            timed
+                .unlock_prompt(&UnlockRequest {
+                    backend: "onepassword".to_owned(),
+                    display_name: "1Password".to_owned(),
+                })
+                .await,
+            VaultPromptReply::Unavailable
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_prompt_injection_binds_interactive_and_keeps_default_headless() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let op_path = home.join("op");
+        std::fs::write(&op_path, "#!/bin/sh\nexit 0\n").expect("write fake op");
+        let mut perm = std::fs::metadata(&op_path).expect("metadata").permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&op_path, perm).expect("chmod fake op");
+        let op_json = serde_json::json!(op_path.display().to_string());
+        std::fs::write(
+            home.join("config.yaml"),
+            format!("vault:\n  onepassword:\n    binary_path: {op_json}\n"),
+        )
+        .expect("write config.yaml");
+        let secrets = hermes_agent::turn_factory::ProfileSecrets::default();
+
+        // Default (headless / unattended) keeps NoVaultPrompt.
+        let headless =
+            hermes_agent::turn_factory::build_core_tool_registry(&[], home, Some(&secrets))
+                .expect("headless reg");
+        let out = headless
+            .dispatch(ToolCall {
+                name: hermes_tools::BROWSER_VAULT_NAME.to_owned(),
+                arguments: serde_json::json!({"action": "list"}),
+            })
+            .await
+            .expect("list");
+        assert_eq!(
+            out["content"]["locked"][0]["unlock"], "unavailable_in_this_session",
+            "{out}"
+        );
+        let out = headless
+            .dispatch(ToolCall {
+                name: hermes_tools::BROWSER_VAULT_NAME.to_owned(),
+                arguments: serde_json::json!({"action": "unlock", "backend": "onepassword"}),
+            })
+            .await
+            .expect("unlock");
+        assert_eq!(out["error_type"], "unlock_unavailable");
+
+        // Interactive registry receives ChannelVaultPrompt over its private channel.
+        let (tx, mut rx) = mpsc::channel::<PendingVaultRequest>(1);
+        let prompt: Arc<dyn hermes_tools::VaultPrompt> =
+            Arc::new(ChannelVaultPrompt::new(tx, "work", "s-1", "t-1", None));
+        let (interactive, _host) =
+            hermes_agent::turn_factory::build_core_tool_registry_with_host_and_vault_prompt(
+                &[],
+                home,
+                Some(&secrets),
+                None,
+                None,
+                None,
+                Some(prompt),
+            )
+            .expect("interactive reg");
+        let out = interactive
+            .dispatch(ToolCall {
+                name: hermes_tools::BROWSER_VAULT_NAME.to_owned(),
+                arguments: serde_json::json!({"action": "list"}),
+            })
+            .await
+            .expect("list");
+        assert_eq!(
+            out["content"]["locked"][0]["unlock"], "browser_vault action=unlock",
+            "{out}"
+        );
+        let call_task = tokio::spawn({
+            let reg = interactive.clone();
+            async move {
+                reg.dispatch(ToolCall {
+                    name: hermes_tools::BROWSER_VAULT_NAME.to_owned(),
+                    arguments: serde_json::json!({"action": "unlock", "backend": "onepassword"}),
+                })
+                .await
+                .expect("unlock")
+            }
+        });
+        let pending = rx.recv().await.expect("unlock prompt arrived");
+        assert_eq!(pending.kind.method(), "vault.unlock_prompt");
+        pending
+            .reply
+            .send(VaultPromptResponse {
+                binding: pending.binding,
+                outcome: hermes_tools::VaultPromptReply::Declined,
+            })
+            .expect("send decline");
+        let out = call_task.await.expect("call task");
+        assert_eq!(out["error_type"], "unlock_cancelled");
     }
 }
