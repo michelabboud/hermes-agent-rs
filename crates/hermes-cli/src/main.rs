@@ -21344,6 +21344,274 @@ fn tui_gateway_history(db: &Path, session_id: &str) -> Option<Vec<serde_json::Va
     )
 }
 
+/// Create a durable session row for TUI gateway `session.create`.
+/// Opens the writer holder briefly and drops it immediately so the
+/// profile writer lock is never held across turns.
+fn tui_gateway_create_session(
+    db: &Path,
+    req: &hermes_tui_gateway::state::CreateSessionMeta,
+) -> Result<Option<hermes_tui_gateway::state::StoredSessionMeta>, String> {
+    if is_python_live_shape(db) {
+        return Err(format!(
+            "refusing to modify the Python live database at {} (set HERMES_HOME to a Rust-owned directory).",
+            db.display()
+        ));
+    }
+    hermes_store::guard_owned_db_path(db)
+        .map_err(|e| format!("refusing to modify session store at {}: {e}", db.display()))?;
+    let holder = StoreHolder::open_own_db(db).map_err(|e| e.to_string())?;
+    let sid = SessionId::new(req.session_id.clone());
+    let source = req.source.as_deref().unwrap_or("tui_gateway").to_owned();
+    holder
+        .ensure_session_with_initial_cwd(
+            &EnsureSessionRequest {
+                session_id: sid.clone(),
+                source: source.clone(),
+                parent_session_id: None,
+                model: req.model.clone(),
+                user_id: None,
+                session_key: None,
+            },
+            req.cwd.as_deref().map(Path::new),
+        )
+        .map_err(|e| e.to_string())?;
+    if let Some(title) = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        holder
+            .set_session_title(&sid, title)
+            .map_err(|e| e.to_string())?;
+    }
+    let (started_at, title, cwd, model, stored_source) = holder
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT started_at, NULLIF(title, ''), cwd, model, source \
+                 FROM sessions WHERE id = ?1",
+                [sid.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<f64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .map_err(hermes_store::StoreError::from)
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Some(hermes_tui_gateway::state::StoredSessionMeta {
+        stored_session_id: req.session_id.clone(),
+        title,
+        cwd,
+        model,
+        source: stored_source.filter(|s| !s.is_empty()).or(Some(source)),
+        message_count: Some(0),
+        started_at,
+        last_active_at: started_at,
+    }))
+}
+
+/// Durable session list for TUI gateway `session.list`, backed by
+/// [`hermes_store::ReadOnlyStore::list_sessions`] plus optional row
+/// metadata when present.
+fn tui_gateway_list_sessions(
+    db: &Path,
+) -> Result<Option<Vec<hermes_tui_gateway::state::StoredSessionMeta>>, String> {
+    struct SessionMetaRow {
+        title: Option<String>,
+        cwd: Option<String>,
+        model: Option<String>,
+        started_at: Option<f64>,
+        ended_at: Option<f64>,
+    }
+    if !db.exists() {
+        return Ok(Some(Vec::new()));
+    }
+    let reader = hermes_store::ReadOnlyStore::open_read_only(db).map_err(|e| e.to_string())?;
+    let summaries = reader.list_sessions().map_err(|e| e.to_string())?;
+    let mut metadata = reader
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, NULLIF(title, ''), cwd, model, started_at, ended_at FROM sessions",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SessionMetaRow {
+                        title: row.get(1)?,
+                        cwd: row.get(2)?,
+                        model: row.get(3)?,
+                        started_at: row.get(4)?,
+                        ended_at: row.get(5)?,
+                    },
+                ))
+            })?;
+            let mut map = std::collections::HashMap::new();
+            for row in rows {
+                let (id, meta) = row?;
+                map.insert(id, meta);
+            }
+            Ok(map)
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(Some(
+        summaries
+            .into_iter()
+            .map(|summary| {
+                let extra = metadata.remove(&summary.id);
+                let (title, cwd, model, started_at, last_active_at) = match extra {
+                    Some(row) => (row.title, row.cwd, row.model, row.started_at, row.ended_at),
+                    None => (None, None, None, None, None),
+                };
+                hermes_tui_gateway::state::StoredSessionMeta {
+                    stored_session_id: summary.id,
+                    title,
+                    cwd,
+                    model,
+                    source: (!summary.source.is_empty()).then_some(summary.source),
+                    message_count: usize::try_from(summary.messages).ok(),
+                    started_at,
+                    last_active_at,
+                }
+            })
+            .collect(),
+    ))
+}
+
+/// Durable session snapshot (metadata plus transcript rows with real
+/// `messages.id` row IDs and timestamps) for TUI gateway resume and
+/// history reads. Optional fields stay absent when the store cannot
+/// supply them; placeholder row IDs are never minted.
+fn tui_gateway_load_session(
+    db: &Path,
+    session_id: &str,
+) -> Option<hermes_tui_gateway::state::StoredSessionRecord> {
+    struct LoadedSessionRow {
+        source: Option<String>,
+        model: Option<String>,
+        started_at: Option<f64>,
+        ended_at: Option<f64>,
+        message_count: Option<i64>,
+        title: Option<String>,
+        cwd: Option<String>,
+    }
+    let reader = hermes_store::ReadOnlyStore::open_read_only(db).ok()?;
+    let sid = SessionId::new(session_id.to_owned());
+    reader.load_session(&sid).ok()??;
+    let row = reader
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT source, model, started_at, ended_at, message_count, NULLIF(title, ''), cwd \
+                 FROM sessions WHERE id = ?1",
+            )?;
+            let mut rows = stmt.query_map([sid.as_str()], |row| {
+                Ok(LoadedSessionRow {
+                    source: row.get(0)?,
+                    model: row.get(1)?,
+                    started_at: row.get(2)?,
+                    ended_at: row.get(3)?,
+                    message_count: row.get(4)?,
+                    title: row.get(5)?,
+                    cwd: row.get(6)?,
+                })
+            })?;
+            match rows.next() {
+                Some(Ok(loaded)) => Ok(Some(loaded)),
+                Some(Err(err)) => Err(hermes_store::StoreError::from(err)),
+                None => Ok(None),
+            }
+        })
+        .ok()??;
+    let messages = reader.load_messages(&sid).ok()?;
+    let transcript = reader.load_transcript_rows(&sid).ok()?;
+    let aligned = transcript.len() == messages.len()
+        && transcript
+            .iter()
+            .zip(&messages)
+            .all(|(row, record)| row.role == record.role);
+    let last_active_at = if aligned {
+        transcript.last().map(|t| t.timestamp)
+    } else {
+        messages.last().map(|m| m.timestamp)
+    }
+    .or(row.ended_at)
+    .or(row.started_at);
+    let rows = messages
+        .into_iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let mut message = serde_json::json!({
+                "role": record.role,
+                "content": record.content,
+            });
+            if let Some(calls) = record.tool_calls {
+                message["tool_calls"] = calls;
+            }
+            if let Some(id) = record.tool_call_id {
+                message["tool_call_id"] = serde_json::Value::String(id);
+            }
+            if let Some(name) = record.tool_name {
+                message["tool_name"] = serde_json::Value::String(name);
+            }
+            if aligned {
+                message["row_id"] = serde_json::json!(transcript[index].id);
+                message["timestamp"] = serde_json::json!(transcript[index].timestamp);
+                if !transcript[index].reactions.is_empty() {
+                    message["reactions"] = serde_json::json!(transcript[index].reactions);
+                }
+            } else {
+                message["timestamp"] = serde_json::json!(record.timestamp);
+            }
+            message
+        })
+        .collect();
+    Some(hermes_tui_gateway::state::StoredSessionRecord {
+        meta: hermes_tui_gateway::state::StoredSessionMeta {
+            stored_session_id: session_id.to_owned(),
+            title: row.title,
+            cwd: row.cwd,
+            model: row.model,
+            source: row.source.filter(|s| !s.is_empty()),
+            message_count: row.message_count.and_then(|c| usize::try_from(c).ok()),
+            started_at: row.started_at,
+            last_active_at,
+        },
+        messages: rows,
+    })
+}
+
+/// Persist a session display title for TUI gateway `session.title`.
+/// Opens the writer holder briefly and drops it immediately so the
+/// profile writer lock is never held across turns.
+fn tui_gateway_set_session_title(
+    db: &Path,
+    session_id: &str,
+    title: &str,
+) -> Result<Option<String>, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err("title required".to_owned());
+    }
+    if is_python_live_shape(db) {
+        return Err(format!(
+            "refusing to modify the Python live database at {} (set HERMES_HOME to a Rust-owned directory).",
+            db.display()
+        ));
+    }
+    hermes_store::guard_owned_db_path(db)
+        .map_err(|e| format!("refusing to modify session store at {}: {e}", db.display()))?;
+    let holder = StoreHolder::open_own_db(db).map_err(|e| e.to_string())?;
+    holder
+        .set_session_title(&SessionId::new(session_id.to_owned()), trimmed)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// JSONL export lines: one JSON object per message of every
 /// exported session (`needle` selects one session by id or
 /// unique prefix; `None` exports all, in id order).
@@ -24127,6 +24395,10 @@ async fn main() -> ExitCode {
                 let run_python_root = paths.python_root.clone();
                 let run_secrets = secrets.clone();
                 let history_db = paths.state_db.clone();
+                let create_db = paths.state_db.clone();
+                let list_db = paths.state_db.clone();
+                let load_db = paths.state_db.clone();
+                let title_db = paths.state_db.clone();
                 // Desktop turns (authenticated desktop windows only)
                 // run on this long-lived runtime with the same
                 // profile, secrets, skills and cancellation map.
@@ -24201,9 +24473,15 @@ async fn main() -> ExitCode {
                     }
                 })
                 .with_history(move |session_id| tui_gateway_history(&history_db, session_id))
+                .with_create_session(move |req| tui_gateway_create_session(&create_db, req))
+                .with_list_sessions(move || tui_gateway_list_sessions(&list_db))
+                .with_load_session(move |session_id| tui_gateway_load_session(&load_db, session_id))
+                .with_set_session_title(move |session_id, title| {
+                    tui_gateway_set_session_title(&title_db, session_id, title)
+                })
                 .with_desktop(move |io, session_id, prompt| desktop.run(io, session_id, prompt))
                 .with_session_end(move |session_id| ended_hosts.expire(session_id));
-                Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)))
+                Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)).with_profile(profile))
             })();
             match startup {
                 Err(error) => {

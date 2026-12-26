@@ -450,6 +450,12 @@ fn handle_desktop_prompt_submit(
             return state.send_to_peer(peer, err(reply_id, &error).to_string());
         }
     };
+    if let Err(error) = state.check_profile(args.profile.as_ref()) {
+        if is_notification {
+            return true;
+        }
+        return state.send_to_peer(peer, err(reply_id, &error).to_string());
+    }
     let admitted = match state.admit_prompt_for_peer(
         peer,
         &args.session_id,

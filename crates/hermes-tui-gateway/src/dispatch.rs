@@ -213,6 +213,7 @@ fn dispatch_method(
         "session.status" => session_status(method, params, state, caller),
         "session.history" => session_history(method, params, state, caller),
         "session.info" => session_info(method, params, state, caller),
+        "session.title" => session_title(method, params, state, caller),
         "session.events.since" => session_events_since(method, params, state, caller),
         "session.events.stats" => session_events_stats(method, params, state),
         "prompt.submit" => prompt_submit(method, params, state, caller),
@@ -300,6 +301,7 @@ fn client_hello(method: &str, params: &Map<String, Value>, state: &AppState) -> 
             "capabilities",
         ],
     )?;
+    state.check_profile(params.get("profile"))?;
     let sessions: Vec<Value> = state
         .list_sessions()
         .iter()
@@ -327,7 +329,8 @@ fn runtime_describe(
     state: &AppState,
 ) -> RpcResult<Value> {
     reject_extra(method, params, &["profile"])?;
-    Ok(json!({
+    state.check_profile(params.get("profile"))?;
+    let mut info = json!({
         "name": "hermes-tui-gateway",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": "hermes-gateway-v1",
@@ -335,7 +338,11 @@ fn runtime_describe(
         "canonical_methods": CANONICAL_METHODS.len(),
         "legacy_methods": LEGACY_METHODS.len(),
         "server_requests": SERVER_REQUEST_METHODS,
-    }))
+    });
+    if let Some(profile) = state.profile() {
+        info["profile"] = json!(profile);
+    }
+    Ok(info)
 }
 
 fn opt_str(params: &Map<String, Value>, key: &str) -> Option<String> {
@@ -373,6 +380,7 @@ fn session_create(
             "client",
         ],
     )?;
+    state.check_profile(params.get("profile"))?;
     let seed_messages: Vec<Value> = match params.get("messages") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items
@@ -398,7 +406,6 @@ fn session_create(
             ));
         }
     };
-    let message_count = seed_messages.len();
     let session = state.create_session_for_peer(
         caller,
         opt_str(params, "title"),
@@ -411,7 +418,7 @@ fn session_create(
     Ok(json!({
         "session_id": session.session_id,
         "stored_session_id": session.stored_session_id,
-        "message_count": message_count,
+        "message_count": session.messages.len(),
         "messages": session.messages,
         "info": session.info_json(),
         "desktop_contract": 8,
@@ -424,11 +431,8 @@ fn session_list(method: &str, params: &Map<String, Value>, state: &AppState) -> 
         params,
         &["profile", "limit", "cursor", "archived", "include_archived"],
     )?;
-    let sessions: Vec<Value> = state
-        .list_sessions()
-        .iter()
-        .map(|s| s.summary_json())
-        .collect();
+    state.check_profile(params.get("profile"))?;
+    let sessions = state.list_session_summaries()?;
     let count = sessions.len();
     Ok(json!({"sessions": sessions, "count": count}))
 }
@@ -444,6 +448,7 @@ fn session_resume(
         params,
         &["session_id", "stored_session_id", "profile"],
     )?;
+    state.check_profile(params.get("profile"))?;
     let session_id = require_session_id(params)?;
     let session = state.resume_session_for_peer(
         caller,
@@ -471,11 +476,21 @@ fn session_close(
         params,
         &["session_id", "stored_session_id", "profile", "reason"],
     )?;
+    state.check_profile(params.get("profile"))?;
     let session_id = require_session_id(params)?;
     let messages = state
         .close_session_for_peer(caller, &session_id)?
         .ok_or_else(RpcError::session_not_found)?;
     Ok(json!({"closed": true, "session_id": session_id, "messages": messages}))
+}
+
+fn ensure_stored_session_id(actual: &str, params: &Map<String, Value>) -> RpcResult<()> {
+    if let Some(expected) = str_param(params, "stored_session_id")
+        && expected != actual
+    {
+        return Err(RpcError::new(4009, "stored_session_id mismatch"));
+    }
+    Ok(())
 }
 
 fn session_status(
@@ -489,11 +504,13 @@ fn session_status(
         params,
         &["session_id", "stored_session_id", "profile"],
     )?;
+    state.check_profile(params.get("profile"))?;
     let session_id = require_session_id(params)?;
     state.ensure_session_access(caller, &session_id)?;
     let session = state
         .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
+    ensure_stored_session_id(&session.stored_session_id, params)?;
     Ok(json!({
         "session_id": session.session_id,
         "running": session.running,
@@ -515,15 +532,20 @@ fn session_history(
         params,
         &["session_id", "stored_session_id", "profile"],
     )?;
+    state.check_profile(params.get("profile"))?;
     let session_id = require_session_id(params)?;
     state.ensure_session_access(caller, &session_id)?;
     let session = state
         .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
+    ensure_stored_session_id(&session.stored_session_id, params)?;
+    let count = session.messages.len();
     Ok(json!({
         "session_id": session.session_id,
+        "stored_session_id": session.stored_session_id,
         "messages": session.messages,
-        "message_count": session.messages.len(),
+        "count": count,
+        "message_count": count,
     }))
 }
 
@@ -538,12 +560,61 @@ fn session_info(
         params,
         &["session_id", "stored_session_id", "profile"],
     )?;
+    state.check_profile(params.get("profile"))?;
     let session_id = require_session_id(params)?;
     state.ensure_session_access(caller, &session_id)?;
     let session = state
         .get_or_resume_session(&session_id)
         .ok_or_else(RpcError::session_not_found)?;
+    ensure_stored_session_id(&session.stored_session_id, params)?;
     Ok(session.info_json())
+}
+
+fn session_title(
+    method: &str,
+    params: &Map<String, Value>,
+    state: &AppState,
+    caller: Option<PeerId>,
+) -> RpcResult<Value> {
+    reject_extra(
+        method,
+        params,
+        &["session_id", "stored_session_id", "title", "profile"],
+    )?;
+    state.check_profile(params.get("profile"))?;
+    let session_id = require_session_id(params)?;
+    let title = match params.get("title") {
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(RpcError::new(4021, "title required"));
+            }
+            trimmed.to_owned()
+        }
+        None | Some(Value::Null) => return Err(RpcError::new(4021, "title required")),
+        Some(_) => {
+            return Err(RpcError::new(
+                -32602,
+                "invalid params: title must be a string",
+            ));
+        }
+    };
+    let (stored_session_id, saved_title, info) = state.set_session_title_for_peer(
+        caller,
+        &session_id,
+        str_param(params, "stored_session_id"),
+        &title,
+    )?;
+    let mut reply = json!({
+        "ok": true,
+        "session_id": session_id,
+        "stored_session_id": stored_session_id,
+        "title": saved_title,
+    });
+    if let Some(info) = info {
+        reply["info"] = info;
+    }
+    Ok(reply)
 }
 
 fn session_events_since(
@@ -565,6 +636,7 @@ fn session_events_since(
             "profile",
         ],
     )?;
+    state.check_profile(params.get("profile"))?;
     let session_id = require_session_id(params)?;
     let last_seen = ["last_seen", "since", "seq"]
         .iter()
@@ -594,6 +666,7 @@ fn session_events_stats(
     state: &AppState,
 ) -> RpcResult<Value> {
     reject_extra(method, params, &["profile"])?;
+    state.check_profile(params.get("profile"))?;
     Ok(state.replay_stats())
 }
 
@@ -625,6 +698,7 @@ pub(crate) struct PromptSubmitArgs {
     pub session_id: String,
     pub stored_session_id: Option<String>,
     pub text: String,
+    pub profile: Option<Value>,
 }
 
 pub(crate) fn parse_prompt_submit_frame(
@@ -695,10 +769,12 @@ fn parse_prompt_submit(method: &str, params: &Map<String, Value>) -> RpcResult<P
     let session_id = require_session_id(params)?;
     let stored_session_id = opt_str(params, "stored_session_id");
     let text = prompt_text(params)?;
+    let profile = params.get("profile").cloned();
     Ok(PromptSubmitArgs {
         session_id,
         stored_session_id,
         text,
+        profile,
     })
 }
 
@@ -708,6 +784,7 @@ fn prompt_submit(
     state: &AppState,
     caller: Option<PeerId>,
 ) -> RpcResult<Value> {
+    state.check_profile(params.get("profile"))?;
     let args = parse_prompt_submit(method, params)?;
     let outcome = state.submit_prompt_for_peer(
         caller,
@@ -742,6 +819,7 @@ fn prompt_cancel(
             "resume",
         ],
     )?;
+    state.check_profile(params.get("profile"))?;
     let session_id = require_session_id(params)?;
     let admission_id =
         state.cancel_prompt_for_peer(caller, &session_id, str_param(params, "admission_id"))?;

@@ -108,6 +108,40 @@ impl RpcError {
 
 pub type RpcResult<T> = Result<T, RpcError>;
 
+/// Durable inputs for creating a session row in the profile store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateSessionMeta {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Durable metadata for one session supplied by the profile store
+/// behind [`Responder`]. Optional fields stay absent (`None`) when the
+/// store could not supply them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoredSessionMeta {
+    pub stored_session_id: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub source: Option<String>,
+    pub message_count: Option<usize>,
+    pub started_at: Option<f64>,
+    pub last_active_at: Option<f64>,
+}
+
+/// Durable session snapshot loaded from the profile store for
+/// `session.resume`, `session.history`, `session.info`, and
+/// `session.status`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoredSessionRecord {
+    pub meta: StoredSessionMeta,
+    pub messages: Vec<Value>,
+}
+
 /// Injected prompt responder so tests need no LLM. Implementations must
 /// not panic on any prompt text. `Err` refuses the turn honestly: the
 /// caller stamps an error completion and answers the submit with an
@@ -122,6 +156,44 @@ pub trait Responder: Send + Sync {
     /// restarts. `None` means the session is unknown to the store.
     fn load_history(&self, _session_id: &str) -> Option<Vec<Value>> {
         None
+    }
+    /// Create a durable session row in the profile store when wired.
+    /// Returns `Ok(None)` when no durable create hook is configured,
+    /// `Ok(Some(meta))` with the persisted session metadata, or
+    /// `Err(message)` when persistence failed.
+    fn create_session(
+        &self,
+        _req: &CreateSessionMeta,
+    ) -> Result<Option<StoredSessionMeta>, String> {
+        Ok(None)
+    }
+    /// Durable session list from the profile store when wired.
+    /// Returns `Ok(None)` when no durable list hook is configured (the
+    /// gateway lists in-memory sessions only), `Ok(Some(rows))` for a
+    /// durable list, or `Err(message)` when the store failed.
+    fn list_sessions(&self) -> Result<Option<Vec<StoredSessionMeta>>, String> {
+        Ok(None)
+    }
+    /// Durable session snapshot (metadata plus transcript messages)
+    /// for `session.resume` and related reads. Default delegates to
+    /// [`Responder::load_history`] so existing responders keep working
+    /// unchanged. `None` means the session is unknown to the store.
+    fn load_session(&self, session_id: &str) -> Option<StoredSessionRecord> {
+        let messages = self.load_history(session_id)?;
+        Some(StoredSessionRecord {
+            meta: StoredSessionMeta {
+                stored_session_id: session_id.to_owned(),
+                ..StoredSessionMeta::default()
+            },
+            messages,
+        })
+    }
+    /// Persist a session display title in the profile store when wired.
+    /// Returns `Ok(None)` when no durable title hook is configured
+    /// (in-memory responders update live state only), `Ok(Some(saved))`
+    /// with the saved title, or `Err(message)` when persistence failed.
+    fn set_session_title(&self, _session_id: &str, _title: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     /// Whether this responder runs desktop turns. Only then does a
     /// turn admitted for an authenticated desktop window go through
@@ -166,6 +238,11 @@ impl Responder for EchoResponder {
 type RunHook = dyn Fn(&str, &str) -> Result<String, String> + Send + Sync;
 type CancelHook = dyn Fn(&str) + Send + Sync;
 type HistoryHook = dyn Fn(&str) -> Option<Vec<Value>> + Send + Sync;
+type CreateSessionHook =
+    dyn Fn(&CreateSessionMeta) -> Result<Option<StoredSessionMeta>, String> + Send + Sync;
+type ListSessionsHook = dyn Fn() -> Result<Option<Vec<StoredSessionMeta>>, String> + Send + Sync;
+type LoadSessionHook = dyn Fn(&str) -> Option<StoredSessionRecord> + Send + Sync;
+type SetTitleHook = dyn Fn(&str, &str) -> Result<Option<String>, String> + Send + Sync;
 type DesktopHook = dyn Fn(DesktopTurnIo, &str, &str) -> Result<String, String> + Send + Sync;
 type SessionEndHook = dyn Fn(&str) + Send + Sync;
 
@@ -173,6 +250,10 @@ pub struct ClosureResponder {
     run: Arc<RunHook>,
     cancel: Arc<CancelHook>,
     history: Arc<HistoryHook>,
+    create_session: Option<Arc<CreateSessionHook>>,
+    list_sessions: Option<Arc<ListSessionsHook>>,
+    load_session: Option<Arc<LoadSessionHook>>,
+    set_session_title: Option<Arc<SetTitleHook>>,
     desktop: Option<Arc<DesktopHook>>,
     session_end: Arc<SessionEndHook>,
 }
@@ -183,6 +264,10 @@ impl ClosureResponder {
             run: Arc::new(run),
             cancel: Arc::new(|_| {}),
             history: Arc::new(|_| None),
+            create_session: None,
+            list_sessions: None,
+            load_session: None,
+            set_session_title: None,
             desktop: None,
             session_end: Arc::new(|_| {}),
         }
@@ -218,6 +303,49 @@ impl ClosureResponder {
         self.history = Arc::new(history);
         self
     }
+
+    /// Durable session creation hook backed by the profile store.
+    pub fn with_create_session(
+        mut self,
+        create_session: impl Fn(&CreateSessionMeta) -> Result<Option<StoredSessionMeta>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.create_session = Some(Arc::new(create_session));
+        self
+    }
+
+    /// Durable session list hook backed by the profile store.
+    pub fn with_list_sessions(
+        mut self,
+        list_sessions: impl Fn() -> Result<Option<Vec<StoredSessionMeta>>, String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.list_sessions = Some(Arc::new(list_sessions));
+        self
+    }
+
+    /// Durable session snapshot hook (metadata + transcript rows with
+    /// durable row IDs) backed by the profile store.
+    pub fn with_load_session(
+        mut self,
+        load_session: impl Fn(&str) -> Option<StoredSessionRecord> + Send + Sync + 'static,
+    ) -> Self {
+        self.load_session = Some(Arc::new(load_session));
+        self
+    }
+
+    /// Durable title persistence hook backed by the profile store.
+    pub fn with_set_session_title(
+        mut self,
+        set_session_title: impl Fn(&str, &str) -> Result<Option<String>, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.set_session_title = Some(Arc::new(set_session_title));
+        self
+    }
 }
 
 impl Responder for ClosureResponder {
@@ -229,6 +357,39 @@ impl Responder for ClosureResponder {
     }
     fn load_history(&self, session_id: &str) -> Option<Vec<Value>> {
         (self.history)(session_id)
+    }
+    fn create_session(&self, req: &CreateSessionMeta) -> Result<Option<StoredSessionMeta>, String> {
+        match &self.create_session {
+            Some(create_session) => create_session(req),
+            None => Ok(None),
+        }
+    }
+    fn list_sessions(&self) -> Result<Option<Vec<StoredSessionMeta>>, String> {
+        match &self.list_sessions {
+            Some(list_sessions) => list_sessions(),
+            None => Ok(None),
+        }
+    }
+    fn load_session(&self, session_id: &str) -> Option<StoredSessionRecord> {
+        match &self.load_session {
+            Some(load_session) => load_session(session_id),
+            None => {
+                let messages = (self.history)(session_id)?;
+                Some(StoredSessionRecord {
+                    meta: StoredSessionMeta {
+                        stored_session_id: session_id.to_owned(),
+                        ..StoredSessionMeta::default()
+                    },
+                    messages,
+                })
+            }
+        }
+    }
+    fn set_session_title(&self, session_id: &str, title: &str) -> Result<Option<String>, String> {
+        match &self.set_session_title {
+            Some(set_session_title) => set_session_title(session_id, title),
+            None => Ok(None),
+        }
     }
     fn supports_desktop(&self) -> bool {
         self.desktop.is_some()
@@ -274,6 +435,7 @@ pub struct SessionState {
     pub cwd: Option<String>,
     pub model: Option<String>,
     pub source: Option<String>,
+    pub profile_id: Option<String>,
     pub messages: Vec<Value>,
     pub running: bool,
     pub turn_count: u64,
@@ -295,21 +457,53 @@ impl SessionState {
             "lazy": false,
             "running": self.running,
             "archived": false,
-            "profile_id": "default",
+            "profile_id": self.profile_id,
             "desktop_protocol": "hermes-gateway-v1",
             "started_at": self.started_at,
             "last_active_at": self.last_active_at,
         })
     }
     pub fn summary_json(&self) -> Value {
-        json!({
+        let mut summary = json!({
             "session_id": self.session_id,
             "stored_session_id": self.stored_session_id,
             "title": self.title,
             "running": self.running,
             "message_count": self.messages.len(),
-        })
+        });
+        if let Some(source) = &self.source {
+            summary["source"] = json!(source);
+        }
+        summary
     }
+}
+
+fn stored_summary_json(meta: &StoredSessionMeta) -> Value {
+    let mut summary = json!({
+        "session_id": meta.stored_session_id,
+        "stored_session_id": meta.stored_session_id,
+        "title": meta.title,
+        "running": false,
+    });
+    if let Some(message_count) = meta.message_count {
+        summary["message_count"] = json!(message_count);
+    }
+    if let Some(source) = &meta.source {
+        summary["source"] = json!(source);
+    }
+    if let Some(cwd) = &meta.cwd {
+        summary["cwd"] = json!(cwd);
+    }
+    if let Some(model) = &meta.model {
+        summary["model"] = json!(model);
+    }
+    if let Some(started_at) = meta.started_at {
+        summary["started_at"] = json!(started_at);
+    }
+    if let Some(last_active_at) = meta.last_active_at {
+        summary["last_active_at"] = json!(last_active_at);
+    }
+    summary
 }
 
 /// Identity of one live websocket connection. Assigned by
@@ -580,6 +774,7 @@ pub struct AppState {
     responder: Arc<dyn Responder>,
     config: Config,
     epoch: String,
+    profile: Option<String>,
 }
 
 fn now_epoch_seconds() -> f64 {
@@ -604,6 +799,46 @@ impl AppState {
             responder,
             config,
             epoch: uuid::Uuid::new_v4().simple().to_string(),
+            profile: None,
+        }
+    }
+
+    /// Bind this gateway instance to one served profile name. RPC
+    /// requests specifying any other `profile` are rejected before
+    /// store access with `-32602`.
+    pub fn with_profile(mut self, profile: impl Into<String>) -> Self {
+        self.profile = Some(profile.into());
+        self
+    }
+
+    /// Configured profile served by this gateway, if any.
+    pub fn profile(&self) -> Option<&str> {
+        self.profile.as_deref()
+    }
+
+    /// Validate an optional RPC `profile` param against the served
+    /// profile before touching session state or the store. Absent or
+    /// `null` is accepted; any string not matching the configured
+    /// profile exactly (including when no profile is configured) is
+    /// refused with `-32602` (`profile is not served by this
+    /// connection`).
+    pub(crate) fn check_profile(&self, requested: Option<&Value>) -> RpcResult<()> {
+        match requested {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::String(name)) => {
+                if self.profile.as_deref() == Some(name.as_str()) {
+                    Ok(())
+                } else {
+                    Err(RpcError::new(
+                        -32602,
+                        "profile is not served by this connection",
+                    ))
+                }
+            }
+            Some(_) => Err(RpcError::new(
+                -32602,
+                "invalid params: profile must be a string",
+            )),
         }
     }
 
@@ -791,6 +1026,7 @@ impl AppState {
             cwd,
             model,
             source,
+            profile_id: self.profile.clone(),
             messages: seed_messages,
             running: false,
             turn_count: 0,
@@ -809,8 +1045,9 @@ impl AppState {
         session
     }
 
-    /// [`AppState::create_session`] with atomic peer ownership and
-    /// conflict enforcement (`4009`) on idempotency-key hits.
+    /// [`AppState::create_session`] with server-owned desktop source,
+    /// durable store persistence when wired, atomic peer ownership,
+    /// and conflict enforcement (`4009`) on idempotency-key hits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_session_for_peer(
         &self,
@@ -822,6 +1059,94 @@ impl AppState {
         idempotency_key: Option<&str>,
         seed_messages: Vec<Value>,
     ) -> RpcResult<SessionState> {
+        let (caller_kind, req) = {
+            let mut inner = self.lock();
+            if let Some(key) = idempotency_key
+                && let Some((sid, at)) = inner.idempotency.get(key)
+                && at.elapsed().as_secs() < 300
+                && let Some(existing) = inner.sessions.get(sid).cloned()
+            {
+                Self::check_session_access(&inner, caller, &existing.session_id)?;
+                let moved = caller.is_some_and(|peer| {
+                    Self::attach_owner_locked(&mut inner, &existing.session_id, peer)
+                });
+                drop(inner);
+                if moved {
+                    self.responder.desktop_session_ended(&existing.session_id);
+                }
+                return Ok(existing);
+            }
+            let caller_kind = caller.and_then(|peer| inner.peers.get(&peer).map(|e| e.kind));
+            // Server-owned source for authenticated desktop windows;
+            // legacy connections may never claim `source: "desktop"`.
+            let source = match caller_kind {
+                Some(PeerKind::DesktopOperator) => Some("desktop".to_owned()),
+                Some(PeerKind::Legacy) if source.as_deref() == Some("desktop") => None,
+                _ => source,
+            };
+            let req = CreateSessionMeta {
+                session_id: uuid::Uuid::new_v4().to_string(),
+                title,
+                cwd,
+                model,
+                source,
+            };
+            (caller_kind, req)
+        };
+        let stored = self
+            .responder
+            .create_session(&req)
+            .map_err(|e| RpcError::new(-32603, e))?;
+        let now = now_epoch_seconds();
+        let candidate = match stored {
+            Some(meta) => {
+                if meta.stored_session_id.trim().is_empty() {
+                    return Err(RpcError::new(
+                        -32603,
+                        "store returned empty stored_session_id",
+                    ));
+                }
+                let stored_session_id = meta.stored_session_id;
+                let source = match caller_kind {
+                    Some(PeerKind::DesktopOperator) => Some("desktop".to_owned()),
+                    _ => meta.source.or(req.source),
+                };
+                let started_at = meta.started_at.unwrap_or(now);
+                let last_active_at = meta.last_active_at.unwrap_or(started_at);
+                SessionState {
+                    session_id: stored_session_id.clone(),
+                    stored_session_id,
+                    title: meta.title.or(req.title),
+                    cwd: meta.cwd.or(req.cwd),
+                    model: meta.model.or(req.model),
+                    source,
+                    profile_id: self.profile.clone(),
+                    messages: seed_messages,
+                    running: false,
+                    turn_count: 0,
+                    cancelled_turns: 0,
+                    last_admission_id: None,
+                    started_at,
+                    last_active_at,
+                }
+            }
+            None => SessionState {
+                stored_session_id: req.session_id.clone(),
+                session_id: req.session_id,
+                title: req.title,
+                cwd: req.cwd,
+                model: req.model,
+                source: req.source,
+                profile_id: self.profile.clone(),
+                messages: seed_messages,
+                running: false,
+                turn_count: 0,
+                cancelled_turns: 0,
+                last_admission_id: None,
+                started_at: now,
+                last_active_at: now,
+            },
+        };
         let mut inner = self.lock();
         if let Some(key) = idempotency_key
             && let Some((sid, at)) = inner.idempotency.get(key)
@@ -838,24 +1163,20 @@ impl AppState {
             }
             return Ok(existing);
         }
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let now = now_epoch_seconds();
-        let session = SessionState {
-            stored_session_id: session_id.clone(),
-            session_id: session_id.clone(),
-            title,
-            cwd,
-            model,
-            source,
-            messages: seed_messages,
-            running: false,
-            turn_count: 0,
-            cancelled_turns: 0,
-            last_admission_id: None,
-            started_at: now,
-            last_active_at: now,
-        };
-        inner.sessions.insert(session_id.clone(), session.clone());
+        if inner.forgotten.contains(&candidate.session_id) {
+            return Err(RpcError::new(
+                4009,
+                "store returned a closed session identifier",
+            ));
+        }
+        if inner.sessions.contains_key(&candidate.session_id) {
+            return Err(RpcError::new(
+                4009,
+                "store returned an already-active session identifier",
+            ));
+        }
+        let session_id = candidate.session_id.clone();
+        inner.sessions.insert(session_id.clone(), candidate.clone());
         inner.order.push(session_id.clone());
         if let Some(key) = idempotency_key {
             inner
@@ -865,7 +1186,7 @@ impl AppState {
         if let Some(peer) = caller {
             Self::attach_owner_locked(&mut inner, &session_id, peer);
         }
-        Ok(session)
+        Ok(candidate)
     }
 
     pub fn get_session(&self, session_id: &str) -> Option<SessionState> {
@@ -879,6 +1200,37 @@ impl AppState {
             .iter()
             .filter_map(|id| inner.sessions.get(id).cloned())
             .collect()
+    }
+
+    /// Live session summaries merged with durable rows from
+    /// [`Responder::list_sessions`] when wired (deduplicated by
+    /// `stored_session_id`, live state winning).
+    pub(crate) fn list_session_summaries(&self) -> RpcResult<Vec<Value>> {
+        let (mut summaries, live_ids): (Vec<Value>, HashSet<String>) = {
+            let inner = self.lock();
+            let mut out = Vec::with_capacity(inner.order.len());
+            let mut ids = HashSet::with_capacity(inner.order.len());
+            for id in &inner.order {
+                if let Some(session) = inner.sessions.get(id) {
+                    ids.insert(session.stored_session_id.clone());
+                    out.push(session.summary_json());
+                }
+            }
+            (out, ids)
+        };
+        if let Some(stored) = self
+            .responder
+            .list_sessions()
+            .map_err(|e| RpcError::new(-32603, e))?
+        {
+            for meta in stored {
+                if !meta.stored_session_id.is_empty() && !live_ids.contains(&meta.stored_session_id)
+                {
+                    summaries.push(stored_summary_json(&meta));
+                }
+            }
+        }
+        Ok(summaries)
     }
 
     /// Close and forget a session: returns its final transcript. The
@@ -928,39 +1280,52 @@ impl AppState {
             .ok_or_else(RpcError::session_not_found)
     }
 
-    /// In-memory session, or one materialized from the responder's
-    /// durable history (`load_history`) when this process never
-    /// created it — the cross-restart `session.resume` path.
-    pub fn get_or_resume_session(&self, session_id: &str) -> Option<SessionState> {
-        if let Some(session) = self.get_session(session_id) {
-            return Some(session);
-        }
-        let messages = self.responder.load_history(session_id)?;
-        let mut inner = self.lock();
-        if let Some(existing) = inner.sessions.get(session_id) {
-            return Some(existing.clone());
-        }
+    fn session_from_stored(&self, session_id: &str, record: StoredSessionRecord) -> SessionState {
         let now = now_epoch_seconds();
-        let session = SessionState {
-            stored_session_id: session_id.to_owned(),
+        let stored_session_id = if record.meta.stored_session_id.is_empty() {
+            session_id.to_owned()
+        } else {
+            record.meta.stored_session_id
+        };
+        let started_at = record.meta.started_at.unwrap_or(now);
+        let last_active_at = record.meta.last_active_at.unwrap_or(started_at);
+        SessionState {
+            stored_session_id,
             session_id: session_id.to_owned(),
-            title: None,
-            cwd: None,
-            model: None,
-            source: None,
-            messages,
+            title: record.meta.title,
+            cwd: record.meta.cwd,
+            model: record.meta.model,
+            source: record.meta.source,
+            profile_id: self.profile.clone(),
+            messages: record.messages,
             running: false,
             turn_count: 0,
             cancelled_turns: 0,
             last_admission_id: None,
-            started_at: now,
-            last_active_at: now,
-        };
+            started_at,
+            last_active_at,
+        }
+    }
+
+    /// In-memory session, or one materialized from the responder's
+    /// durable snapshot (`load_session`, falling back to
+    /// `load_history`) when this process never created it — the
+    /// cross-restart `session.resume` path.
+    pub fn get_or_resume_session(&self, session_id: &str) -> Option<SessionState> {
+        if let Some(session) = self.get_session(session_id) {
+            return Some(session);
+        }
+        let record = self.responder.load_session(session_id)?;
+        let candidate = self.session_from_stored(session_id, record);
+        let mut inner = self.lock();
+        if let Some(existing) = inner.sessions.get(session_id) {
+            return Some(existing.clone());
+        }
         inner
             .sessions
-            .insert(session_id.to_owned(), session.clone());
+            .insert(session_id.to_owned(), candidate.clone());
         inner.order.push(session_id.to_owned());
-        Some(session)
+        Some(candidate)
     }
 
     pub(crate) fn resume_session_for_peer(
@@ -983,38 +1348,26 @@ impl AppState {
                 return Ok(session);
             }
         }
-        let messages = self
+        let record = self
             .responder
-            .load_history(session_id)
+            .load_session(session_id)
             .ok_or_else(RpcError::session_not_found)?;
+        let candidate = self.session_from_stored(session_id, record);
         let mut inner = self.lock();
-        let session = if let Some(existing) = inner.sessions.get(session_id) {
-            existing.clone()
-        } else {
-            let now = now_epoch_seconds();
-            let session = SessionState {
-                stored_session_id: session_id.to_owned(),
-                session_id: session_id.to_owned(),
-                title: None,
-                cwd: None,
-                model: None,
-                source: None,
-                messages,
-                running: false,
-                turn_count: 0,
-                cancelled_turns: 0,
-                last_admission_id: None,
-                started_at: now,
-                last_active_at: now,
-            };
-            inner
-                .sessions
-                .insert(session_id.to_owned(), session.clone());
-            inner.order.push(session_id.to_owned());
-            session
-        };
+        let existing = inner.sessions.get(session_id).cloned();
+        let target = existing.as_ref().unwrap_or(&candidate);
         Self::check_session_access(&inner, caller, session_id)?;
-        Self::check_stored_session_id(&session, stored_session_id)?;
+        Self::check_stored_session_id(target, stored_session_id)?;
+        let session = match existing {
+            Some(existing) => existing,
+            None => {
+                inner
+                    .sessions
+                    .insert(session_id.to_owned(), candidate.clone());
+                inner.order.push(session_id.to_owned());
+                candidate
+            }
+        };
         let moved =
             caller.is_some_and(|peer| Self::attach_owner_locked(&mut inner, session_id, peer));
         drop(inner);
@@ -1022,6 +1375,81 @@ impl AppState {
             self.responder.desktop_session_ended(session_id);
         }
         Ok(session)
+    }
+
+    /// Update a session's display title: validate non-blank (`4021`),
+    /// persist FIRST through [`Responder::set_session_title`], update
+    /// live session metadata SECOND, then emit `session.title` with
+    /// the saved title.
+    pub(crate) fn set_session_title_for_peer(
+        &self,
+        caller: Option<PeerId>,
+        session_id: &str,
+        stored_session_id: Option<&str>,
+        title: &str,
+    ) -> RpcResult<(String, String, Option<Value>)> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::new(4021, "title required"));
+        }
+        let in_memory_stored_id = {
+            let inner = self.lock();
+            Self::check_session_access(&inner, caller, session_id)?;
+            if let Some(session) = inner.sessions.get(session_id) {
+                Self::check_stored_session_id(session, stored_session_id)?;
+                Some(session.stored_session_id.clone())
+            } else if let Some(expected) = stored_session_id
+                && expected != session_id
+            {
+                return Err(RpcError::new(4009, "stored_session_id mismatch"));
+            } else {
+                None
+            }
+        };
+        // Persist first, outside the state lock; a store failure leaves
+        // live session info untouched and emits no event.
+        let saved = match self
+            .responder
+            .set_session_title(session_id, trimmed)
+            .map_err(|e| RpcError::new(-32603, e))?
+        {
+            Some(saved) => saved,
+            None => {
+                if in_memory_stored_id.is_none() {
+                    return Err(RpcError::session_not_found());
+                }
+                trimmed.to_owned()
+            }
+        };
+        let mut inner = self.lock();
+        let (resolved_stored_id, info) = if let Some(session) = inner.sessions.get_mut(session_id) {
+            session.title = Some(saved.clone());
+            session.last_active_at = now_epoch_seconds();
+            (session.stored_session_id.clone(), Some(session.info_json()))
+        } else {
+            (
+                stored_session_id
+                    .or(in_memory_stored_id.as_deref())
+                    .unwrap_or(session_id)
+                    .to_owned(),
+                None,
+            )
+        };
+        let event = json!({
+            "type": "session.title",
+            "session_id": session_id,
+            "payload": {
+                "session_id": session_id,
+                "stored_session_id": resolved_stored_id,
+                "title": saved,
+            },
+        });
+        if info.is_some() {
+            Self::stamp_and_emit(&mut inner, &self.config, session_id, event, true);
+        } else {
+            Self::emit_stamped_to_desktop_owner(&inner, session_id, event);
+        }
+        Ok((resolved_stored_id, saved, info))
     }
 
     /// Run one prompt turn through the injected responder: appends the
