@@ -5524,48 +5524,23 @@ pub async fn list_skills_hub_sources(
     .into_response()
 }
 
-/// `GET /api/skills/hub/search?q=&source=&limit=` — local subset:
-/// searches this profile's LOCAL skill roots (profile + bundled
-/// discovery) and labels hits `source: "local"`. A named remote
-/// source (`github`, `skills-sh`, …) refuses 501 by name: no hub
-/// client exists in this build. Empty query answers the upstream
-/// empty shape.
-pub async fn search_skills_hub(
-    State(state): State<DashboardState>,
-    uri: axum::http::Uri,
-) -> Response {
-    let query = parse_query(uri.query().unwrap_or(""));
-    let home = match profile_home(&state, query.profile.as_deref()) {
-        Ok(home) => home,
-        Err(e) => return e,
-    };
-    let q = query_param(&uri, "q").unwrap_or_default();
-    let source = query_param(&uri, "source").unwrap_or_else(|| "all".to_owned());
-    let limit = query_i64(&uri, "limit").unwrap_or(20).clamp(1, 50);
-    let needle = q.trim().to_lowercase();
+/// Local skills-hub search helper for a resolved profile home.
+/// Searches `skill_roots(state, home)` by case-insensitive substring
+/// over name, description, and category, deduplicated by skill name,
+/// capped at `limit.clamp(1, 50)`. Empty queries return an empty list.
+pub(crate) fn search_local_skills_hub(
+    state: &DashboardState,
+    home: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
-        return Json(json!({
-            "results": [], "source_counts": {}, "timed_out": [], "installed": {},
-        }))
-        .into_response();
+        return Ok(Vec::new());
     }
-    if source != "all" && source != "local" {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({
-                "detail": format!(
-                    "skills hub search for source '{source}' is not available in this build: \
-                     no skills hub client in this build (local search only)"
-                ),
-                "error": "not_implemented",
-            })),
-        )
-            .into_response();
-    }
-    let report = match hermes_skills::discover_skills(&skill_roots(&state, &home)) {
-        Ok(report) => report,
-        Err(e) => return server_err(format!("discover skills: {e}")),
-    };
+    let cap = limit.clamp(1, 50);
+    let report = hermes_skills::discover_skills(&skill_roots(state, home))
+        .map_err(|e| format!("discover skills: {e}"))?;
     let mut seen: Vec<String> = Vec::new();
     let mut results: Vec<Value> = Vec::new();
     for entry in &report.entries {
@@ -5592,10 +5567,54 @@ pub async fn search_skills_hub(
             "tags": [],
             "category": entry.category,
         }));
-        if results.len() >= limit as usize {
+        if results.len() >= cap {
             break;
         }
     }
+    Ok(results)
+}
+
+/// `GET /api/skills/hub/search?q=&source=&limit=` — local subset:
+/// searches this profile's LOCAL skill roots (profile + bundled
+/// discovery) and labels hits `source: "local"`. A named remote
+/// source (`github`, `skills-sh`, …) refuses 501 by name: no hub
+/// client exists in this build. Empty query answers the upstream
+/// empty shape.
+pub async fn search_skills_hub(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let query = parse_query(uri.query().unwrap_or(""));
+    let home = match profile_home(&state, query.profile.as_deref()) {
+        Ok(home) => home,
+        Err(e) => return e,
+    };
+    let q = query_param(&uri, "q").unwrap_or_default();
+    let source = query_param(&uri, "source").unwrap_or_else(|| "all".to_owned());
+    let limit = query_i64(&uri, "limit").unwrap_or(20).clamp(1, 50);
+    if q.trim().is_empty() {
+        return Json(json!({
+            "results": [], "source_counts": {}, "timed_out": [], "installed": {},
+        }))
+        .into_response();
+    }
+    if source != "all" && source != "local" {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "detail": format!(
+                    "skills hub search for source '{source}' is not available in this build: \
+                     no skills hub client in this build (local search only)"
+                ),
+                "error": "not_implemented",
+            })),
+        )
+            .into_response();
+    }
+    let results = match search_local_skills_hub(&state, &home, &q, limit as usize) {
+        Ok(results) => results,
+        Err(e) => return server_err(e),
+    };
     let count = results.len();
     Json(json!({
         "results": results,

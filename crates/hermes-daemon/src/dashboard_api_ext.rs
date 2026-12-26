@@ -40,6 +40,8 @@ use hermes_agent::turn_factory::mcp_oauth::{
     McpOAuthFlows, ReqwestTransport, system_host_resolver,
 };
 
+pub mod catalog_host;
+
 type ApiResult<T> = Result<T, Response>;
 
 fn err(status: StatusCode, detail: impl Into<String>) -> Response {
@@ -3936,19 +3938,11 @@ fn provider_options(agents: &[AgentPlugin], category: &str, current: &str) -> Ve
     options
 }
 
-pub async fn get_plugins_hub(
-    State(state): State<DashboardState>,
-    uri: axum::http::Uri,
-) -> Response {
-    let home = match query_home(&state, &uri) {
-        Ok(h) => h,
-        Err(e) => return e,
-    };
-    let config = match read_config(&home) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    let roots = plugin_roots(&state, &home);
+/// Build the plugins-hub payload for a resolved profile home
+/// (in-process twin of `GET /api/dashboard/agent-plugins/hub`).
+pub(crate) fn plugins_hub_for_home(state: &DashboardState, home: &Path) -> Result<Value, String> {
+    let config = read_config_map(home)?;
+    let roots = plugin_roots(state, home);
     let agents = scan_agent_plugins(&roots);
     let dashboard = scan_dashboard_plugins(&roots);
     let enabled = config_name_set(&config, "plugins", "enabled");
@@ -4002,7 +3996,7 @@ pub async fn get_plugins_hub(
         .unwrap_or("compressor")
         .trim()
         .to_owned();
-    Json(json!({
+    Ok(json!({
         "plugins": rows,
         "orphan_dashboard_plugins": orphans,
         "providers": {
@@ -4012,7 +4006,20 @@ pub async fn get_plugins_hub(
             "context_options": provider_options(&agents, "context_engine", &context_engine),
         },
     }))
-    .into_response()
+}
+
+pub async fn get_plugins_hub(
+    State(state): State<DashboardState>,
+    uri: axum::http::Uri,
+) -> Response {
+    let home = match query_home(&state, &uri) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    match plugins_hub_for_home(&state, &home) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(e) => server_err(e),
+    }
 }
 
 pub async fn get_plugins_catalog(
@@ -6193,12 +6200,16 @@ fn plugin_catalog_url_is_override() -> bool {
 #[derive(Clone)]
 struct CatalogEntry {
     name: String,
+    title: String,
+    description: String,
     repo: Option<String>,
     sha: Option<String>,
     zip_url: Option<String>,
     subdir: Option<String>,
-    #[allow(dead_code)]
     tier: String,
+    platforms: Vec<String>,
+    requires_env: Vec<String>,
+    requires_hermes: Option<String>,
 }
 
 #[derive(Clone)]
@@ -6254,13 +6265,38 @@ fn catalog_entry_from_value(value: &Value) -> Option<CatalogEntry> {
     let subdir = text_field(&["subdir"])
         .and_then(|s| validate_subdir(&s).ok())
         .flatten();
+    let string_list = |parent: &Map<String, Value>, key: &str| -> Vec<String> {
+        parent
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let requires_env = obj
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .map(|caps| string_list(caps, "requires_env"))
+        .unwrap_or_default();
     Some(CatalogEntry {
         name,
+        title: text_field(&["title"]).unwrap_or_default(),
+        description: text_field(&["description"]).unwrap_or_default(),
         repo,
         sha,
         zip_url,
         subdir,
         tier: text_field(&["tier"]).unwrap_or_else(|| "community".to_owned()),
+        platforms: string_list(obj, "platforms"),
+        requires_env,
+        requires_hermes: text_field(&["requires_hermes"]),
     })
 }
 
@@ -6642,6 +6678,114 @@ async fn stage_catalog_entry(
 const INSECURE_SCHEME_WARNING: &str =
     "Insecure URL scheme; prefer https:// or git@ for production installs.";
 
+/// Resolve a reviewed catalog entry by name, refuse removed entries
+/// (by name or repo URL), and stage it through the shared git/zip
+/// pipeline at its reviewed pin (or validated `git_ref_override`).
+async fn stage_catalog_plugin_at(
+    state: &DashboardState,
+    home: &Path,
+    catalog_name: &str,
+    git_ref_override: Option<&str>,
+) -> Result<(StagedInstall, Vec<String>), String> {
+    let mut warnings = Vec::new();
+    let index = load_catalog_index(home).await?;
+    if let Some(fetch_warning) = &index.fetch_warning {
+        warnings.push(format!(
+            "Catalog fetch failed; using the cached catalog index ({fetch_warning})."
+        ));
+    }
+    let Some(entry) = index
+        .entries
+        .iter()
+        .find(|e| e.name == catalog_name)
+        .cloned()
+    else {
+        return Err(format!(
+            "'{catalog_name}' is not in the Hermes plugin catalog."
+        ));
+    };
+    let mut removed_keys = vec![catalog_name];
+    if let Some(repo) = entry.repo.as_deref() {
+        removed_keys.push(repo);
+    }
+    if let Some(removed) = removed_match(&index, &removed_keys) {
+        return Err(removed_install_message(removed));
+    }
+    let staged = stage_catalog_entry(state, home, &entry, git_ref_override).await?;
+    Ok((staged, warnings))
+}
+
+fn build_install_payload(
+    home: &Path,
+    target: &Path,
+    staged: &StagedInstall,
+    enable: bool,
+    warnings: Vec<String>,
+) -> Value {
+    let after_install = target.join("after-install.md");
+    let mut payload = json!({
+        "ok": true,
+        "plugin_name": staged.name,
+        "warnings": warnings,
+        "python_dependencies": [],
+        "missing_env": missing_env_names(home, &staged.manifest),
+        "after_install_path": if after_install.is_file() {
+            Value::String(after_install.display().to_string())
+        } else {
+            Value::Null
+        },
+        "enabled": enable,
+        "restart_required": enable,
+        "source_kind": staged.source_kind,
+        "sha256": staged.tree_sha256,
+    });
+    if let Some(map) = payload.as_object_mut() {
+        if let Some(sha) = &staged.meta.git_sha {
+            map.insert("git_sha".to_owned(), json!(sha));
+        }
+        if let Some(name) = &staged.meta.catalog_name {
+            map.insert("catalog_name".to_owned(), json!(name));
+        }
+    }
+    payload
+}
+
+/// Install a reviewed catalog plugin by name into the stamped profile
+/// `home`, reusing catalog lookup, kill-list checks, staged cloning /
+/// zip extraction, pin verification, atomic publish, and config enable.
+/// Errors keep the `io:` / `badgw:` transport prefixes used by
+/// `install_error_response`.
+pub(crate) async fn install_catalog_plugin_at(
+    state: &DashboardState,
+    home: &Path,
+    catalog_name: &str,
+    force: bool,
+    enable: bool,
+    git_ref_override: Option<&str>,
+) -> Result<Value, String> {
+    let validated_ref = match git_ref_override.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(raw) => Some(validate_git_ref(raw)?),
+        None => None,
+    };
+    let (staged, warnings) =
+        stage_catalog_plugin_at(state, home, catalog_name, validated_ref.as_deref()).await?;
+    let target = home.join("plugins").join(&staged.name);
+    if let Err(e) = publish_staged_plugin(home, &staged, &target, force) {
+        discard_staged(&staged);
+        return Err(e);
+    }
+    if enable && let Err(resp) = set_plugin_enabled_in_config(home, &staged.name, true) {
+        return Err(format!(
+            "io: enable plugin '{}' failed (HTTP {})",
+            staged.name,
+            resp.status().as_u16()
+        ));
+    }
+    Ok(build_install_payload(
+        home, &target, &staged, enable, warnings,
+    ))
+}
+
 pub async fn install_agent_plugin(
     State(state): State<DashboardState>,
     uri: axum::http::Uri,
@@ -6684,32 +6828,15 @@ pub async fn install_agent_plugin(
         // Catalog install (Python `dashboard_install_plugin` with a
         // catalog name): resolve the entry, honor the removed kill
         // list, then install at its pin through the git/zip pipeline.
-        let index = match load_catalog_index(&home).await {
-            Ok(i) => i,
-            Err(e) => return install_error_response(e),
-        };
-        if let Some(fetch_warning) = &index.fetch_warning {
-            warnings.push(format!(
-                "Catalog fetch failed; using the cached catalog index ({fetch_warning})."
-            ));
-        }
-        let Some(entry) = index
-            .entries
-            .iter()
-            .find(|e| e.name == catalog_name)
-            .cloned()
-        else {
-            return bad(format!(
-                "'{catalog_name}' is not in the Hermes plugin catalog."
-            ));
-        };
-        if let Some(removed) = removed_match(&index, &[catalog_name.as_str()]) {
-            return bad(removed_install_message(removed));
-        }
-        match stage_catalog_entry(&state, &home, &entry, validated_ref.as_deref()).await {
-            Ok(s) => s,
-            Err(e) => return install_error_response(e),
-        }
+        let (staged, cat_warnings) =
+            match stage_catalog_plugin_at(&state, &home, &catalog_name, validated_ref.as_deref())
+                .await
+            {
+                Ok(pair) => pair,
+                Err(e) => return install_error_response(e),
+            };
+        warnings.extend(cat_warnings);
+        staged
     } else if identifier.is_empty() {
         return bad("Provide an identifier or a catalog_name.");
     } else {
@@ -6777,32 +6904,10 @@ pub async fn install_agent_plugin(
     if enable && let Err(e) = set_plugin_enabled_in_config(&home, &staged.name, true) {
         return e;
     }
-    let after_install = target.join("after-install.md");
-    let mut payload = json!({
-        "ok": true,
-        "plugin_name": staged.name,
-        "warnings": warnings,
-        "python_dependencies": [],
-        "missing_env": missing_env_names(&home, &staged.manifest),
-        "after_install_path": if after_install.is_file() {
-            Value::String(after_install.display().to_string())
-        } else {
-            Value::Null
-        },
-        "enabled": enable,
-        "restart_required": enable,
-        "source_kind": staged.source_kind,
-        "sha256": staged.tree_sha256,
-    });
-    if let Some(map) = payload.as_object_mut() {
-        if let Some(sha) = &staged.meta.git_sha {
-            map.insert("git_sha".to_owned(), json!(sha));
-        }
-        if let Some(name) = &staged.meta.catalog_name {
-            map.insert("catalog_name".to_owned(), json!(name));
-        }
-    }
-    Json(payload).into_response()
+    Json(build_install_payload(
+        &home, &target, &staged, enable, warnings,
+    ))
+    .into_response()
 }
 
 pub async fn update_agent_plugin(
@@ -7685,6 +7790,45 @@ pub fn routes() -> axum::Router<crate::dashboard_api::DashboardState> {
             "/api/dashboard/font",
             get(get_dashboard_font).put(set_dashboard_font),
         )
+}
+
+#[cfg(test)]
+pub(super) static CATALOG_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) struct CatalogEnvGuard {
+    previous: Option<String>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl CatalogEnvGuard {
+    pub(crate) async fn set(url: &str) -> Self {
+        let lock = CATALOG_ENV_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let previous = std::env::var("HERMES_PLUGIN_CATALOG_URL").ok();
+        // SAFETY: every env-mutating catalog test holds this lock for
+        // the whole mutation window; no other test reads this variable.
+        unsafe { std::env::set_var("HERMES_PLUGIN_CATALOG_URL", url) };
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CatalogEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: still under the guard's lock until drop completes.
+        match &self.previous {
+            Some(v) => unsafe { std::env::set_var("HERMES_PLUGIN_CATALOG_URL", v) },
+            None => unsafe { std::env::remove_var("HERMES_PLUGIN_CATALOG_URL") },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9432,41 +9576,6 @@ mod tests {
             }
         });
         format!("http://{addr}")
-    }
-
-    static CATALOG_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-        std::sync::OnceLock::new();
-
-    struct CatalogEnvGuard {
-        previous: Option<String>,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
-    }
-
-    impl CatalogEnvGuard {
-        async fn set(url: &str) -> Self {
-            let lock = CATALOG_ENV_LOCK
-                .get_or_init(|| tokio::sync::Mutex::new(()))
-                .lock()
-                .await;
-            let previous = std::env::var("HERMES_PLUGIN_CATALOG_URL").ok();
-            // SAFETY: every env-mutating catalog test holds this lock for
-            // the whole mutation window; no other test reads this variable.
-            unsafe { std::env::set_var("HERMES_PLUGIN_CATALOG_URL", url) };
-            Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for CatalogEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: still under the guard's lock until drop completes.
-            match &self.previous {
-                Some(v) => unsafe { std::env::set_var("HERMES_PLUGIN_CATALOG_URL", v) },
-                None => unsafe { std::env::remove_var("HERMES_PLUGIN_CATALOG_URL") },
-            }
-        }
     }
 
     #[tokio::test]

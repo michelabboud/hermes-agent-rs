@@ -56,7 +56,7 @@ pub mod computer_use;
 pub mod computer_use_capture;
 pub mod computer_use_input;
 pub mod computer_use_output;
-mod connections;
+pub mod connections;
 pub mod desktop_appearance;
 pub mod desktop_preview;
 pub mod desktop_ui;
@@ -85,7 +85,11 @@ mod vision_analyze;
 mod web_extract;
 mod web_search;
 
-pub use browser_exec::vault::{BitwardenVaultBackend, OnePasswordVaultBackend, VaultBackend};
+pub use browser_exec::vault::{
+    BitwardenVaultBackend, CodeRequest, NoVaultPrompt, OnePasswordVaultBackend,
+    PaymentConfirmationRequest, PreviewVaultCallback, PreviewVaultRequest, SaveLoginAnswer,
+    SaveLoginRequest, UnlockRequest, VaultBackend, VaultPrompt, VaultPromptReply,
+};
 pub use browser_exec::{
     BROWSER_CDP_NAME, BROWSER_DIALOG_NAME, BROWSER_EXEC_NAME, BROWSER_VAULT_NAME,
     BrowserExecConfig, DEFAULT_DIALOG_TIMEOUT_SECS, DialogPolicy, SUPPORTED_ACTIONS,
