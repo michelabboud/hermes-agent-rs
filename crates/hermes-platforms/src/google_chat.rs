@@ -28,12 +28,14 @@
 //!   typing cards, and the `/setup-files` intercept are not ported;
 //!   the F3a contract here is text in / text out.
 
+use crate::common::intake::{IntakeError, WebhookIntake};
 use crate::common::{
     Inbox, bearer_header, chunk_text, json_str, malformed, now_unix_secs, parse_iso8601_secs,
     platform_error, trim_base_url,
 };
 use crate::transport::{HttpRequest, HttpTransport, ensure_success, transport_error};
 use base64::Engine as _;
+use hermes_gateway::messaging::{Event, Kind, Route};
 use hermes_gateway::{AdapterError, InboundMessage, OutboundMessage, PlatformAdapter, ReceiptId};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -430,19 +432,85 @@ pub fn verify_http_event_request(
     (true, "")
 }
 
+/// Parse a Google Chat envelope into a rich Plan 01 [`Event`] preserving
+/// space kind (`DM` vs `GROUP` vs `THREAD`) and qualified thread name
+/// (`spaces/.../threads/...`). Returns `None` for non-MESSAGE envelopes
+/// and bot-sourced messages.
+pub fn parse_event_with_route(envelope: &Value) -> Option<Event> {
+    let (msg_val, space_val) = extract_message_payload(envelope)?;
+    let msg = parse_envelope(envelope)?;
+    let space_type = {
+        let t = json_str(&space_val, "type");
+        if t.trim().is_empty() {
+            json_str(&space_val, "spaceType")
+        } else {
+            t
+        }
+        .trim()
+        .to_ascii_uppercase()
+    };
+    let thread_name = msg_val
+        .get("thread")
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let kind = match space_type.as_str() {
+        "DM" | "DIRECT_MESSAGE" => Kind::Dm,
+        _ if thread_name.is_some() => Kind::Thread,
+        _ => Kind::Group,
+    };
+    let mut event = Event::legacy(msg);
+    event.route.kind = kind;
+    event.route.thread = thread_name;
+    Some(event)
+}
+
+/// Parse a Pub/Sub *push* envelope into a rich Plan 01 [`Event`] preserving
+/// space kind and thread name. Membership and card/widget events return
+/// `Ok(None)`; malformed base64/JSON returns [`AdapterError::Malformed`].
+pub fn parse_pubsub_push_event(push_envelope: &Value) -> Result<Option<Event>, AdapterError> {
+    let message = push_envelope
+        .get("message")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| malformed(PLATFORM, "pubsub push envelope has no message object"))?;
+    let data_b64 = json_str(message, "data");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.trim())
+        .map_err(|e| malformed(PLATFORM, format!("pubsub push data is not base64: {e}")))?;
+    let envelope: Value = serde_json::from_slice(&decoded)
+        .map_err(|e| malformed(PLATFORM, format!("pubsub push data is not JSON: {e}")))?;
+    let ce_type = message
+        .get("attributes")
+        .and_then(|a| a.get("ce-type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if ce_type.contains("membership") || ce_type.contains("MEMBERSHIP") {
+        return Ok(None);
+    }
+    if ce_type.contains("widget") || ce_type.to_lowercase().contains("card") {
+        return Ok(None);
+    }
+    Ok(parse_event_with_route(&envelope))
+}
+
 /// Google Chat adapter over an injected [`HttpTransport`]. Inbound
 /// envelopes are fed via [`GoogleChatAdapter::ingest_envelope`] /
-/// [`GoogleChatAdapter::ingest_pubsub_push`] (the HTTP listener and
-/// Pub/Sub push receiver are gateway wiring).
+/// [`GoogleChatAdapter::ingest_pubsub_push`] (legacy inbox) or
+/// [`GoogleChatAdapter::submit_http_event`] (acknowledged live intake).
 pub struct GoogleChatAdapter {
     transport: Arc<dyn HttpTransport>,
     config: GoogleChatConfig,
+    tokens: Option<Arc<auth::ServiceAccountTokens>>,
     inbox: Arc<Inbox>,
+    intake: WebhookIntake,
     closed: AtomicBool,
     seen_names: Mutex<VecDeque<String>>,
 }
 
 const DEDUP_CAPACITY: usize = 5000;
+const HTTP_INTAKE_CAPACITY: usize = 64;
 
 impl GoogleChatAdapter {
     /// Adapter over the given transport and config.
@@ -450,30 +518,132 @@ impl GoogleChatAdapter {
         Self {
             transport,
             config,
+            tokens: None,
             inbox: Arc::new(Inbox::default()),
+            intake: WebhookIntake::new(HTTP_INTAKE_CAPACITY),
             closed: AtomicBool::new(false),
             seen_names: Mutex::new(VecDeque::new()),
         }
     }
 
-    /// Shared inbox handle (for a future HTTP listener task).
+    /// Attach a [`auth::ServiceAccountTokens`] exchanger for outbound OAuth
+    /// bearer resolution when no static `access_token` is configured.
+    pub fn with_tokens(mut self, tokens: Arc<auth::ServiceAccountTokens>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    /// Shared inbox handle (for legacy callers).
     pub fn inbox(&self) -> Arc<Inbox> {
         self.inbox.clone()
+    }
+
+    fn is_name_seen(&self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let seen = self.seen_names.lock().expect("dedup lock");
+        seen.iter().any(|existing| existing == name)
+    }
+
+    fn record_name(&self, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let mut seen = self.seen_names.lock().expect("dedup lock");
+        if seen.iter().any(|existing| existing == name) {
+            return;
+        }
+        seen.push_back(name.to_owned());
+        while seen.len() > DEDUP_CAPACITY {
+            seen.pop_front();
+        }
     }
 
     fn dedup_seen(&self, name: &str) -> bool {
         if name.is_empty() {
             return false;
         }
-        let mut seen = self.seen_names.lock().expect("dedup lock");
-        if seen.contains(&name.to_owned()) {
+        if self.is_name_seen(name) {
             return true;
         }
-        seen.push_back(name.to_owned());
-        while seen.len() > DEDUP_CAPACITY {
-            seen.pop_front();
-        }
+        self.record_name(name);
         false
+    }
+
+    /// Submit an already-parsed [`Event`] through acknowledged [`WebhookIntake`],
+    /// recording its message name for dedup only after durable acceptance.
+    pub async fn submit_event(&self, event: Event) -> Result<bool, IntakeError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(IntakeError::Closed);
+        }
+        let msg_name = event.msg.message_id.clone().unwrap_or_default();
+        if self.is_name_seen(&msg_name) {
+            return Ok(false);
+        }
+        self.intake.submit(vec![event]).await?;
+        self.record_name(&msg_name);
+        Ok(true)
+    }
+
+    /// Parse a direct/Add-ons/relay HTTP event envelope and submit it through
+    /// acknowledged [`WebhookIntake`]. Returns `Ok(false)` for ignored or
+    /// duplicate events.
+    pub async fn submit_http_event(&self, envelope: &Value) -> Result<bool, IntakeError> {
+        let Some(event) = parse_event_with_route(envelope) else {
+            return Ok(false);
+        };
+        self.submit_event(event).await
+    }
+
+    async fn resolve_bearer_token(&self) -> Result<String, AdapterError> {
+        if let Some(static_tok) = nonempty(&self.config.access_token) {
+            return Ok(static_tok);
+        }
+        if let Some(tokens) = self.tokens.as_ref() {
+            return tokens.access_token().await;
+        }
+        Err(AdapterError::Unavailable(SA_TOKEN_REFUSAL.to_owned()))
+    }
+
+    async fn send_with_thread(
+        &self,
+        msg: &OutboundMessage,
+        thread_id: Option<&str>,
+    ) -> Result<ReceiptId, AdapterError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(AdapterError::Unavailable(
+                "google_chat adapter shut down".to_owned(),
+            ));
+        }
+        if msg.text.trim().is_empty() {
+            // Upstream returns SendResult(success=False, error="empty message").
+            return Err(platform_error(PLATFORM, "empty message"));
+        }
+        // Resolve token once per send before posting chunks.
+        let token = self.resolve_bearer_token().await?;
+        let mut last_receipt = String::new();
+        for chunk in chunk_text(&msg.text, MAX_TEXT_LENGTH) {
+            let body = thread_body(&chunk, thread_id);
+            let url = create_url(&self.config.resolved_api_base(), &msg.chat_id, thread_id);
+            let req = HttpRequest::new("POST", url)
+                .header("Authorization", bearer_header(&token))
+                .json(&body);
+            let resp = self
+                .transport
+                .request(req)
+                .await
+                .map_err(|e| transport_error(PLATFORM, &e))?;
+            let resp = ensure_success(PLATFORM, resp)?;
+            let data: Value = resp.json_value().unwrap_or(Value::Null);
+            last_receipt = data
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(crate::common::now_millis_string);
+        }
+        Ok(last_receipt)
     }
 
     fn queue_parsed(
@@ -533,18 +703,6 @@ impl PlatformAdapter for GoogleChatAdapter {
     }
 
     async fn send(&self, msg: &OutboundMessage) -> Result<ReceiptId, AdapterError> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(AdapterError::Unavailable(
-                "google_chat adapter shut down".to_owned(),
-            ));
-        }
-        if let Some(reason) = self.config.unavailable_reason() {
-            return Err(AdapterError::Unavailable(reason));
-        }
-        if msg.text.trim().is_empty() {
-            // Upstream returns SendResult(success=False, error="empty message").
-            return Err(platform_error(PLATFORM, "empty message"));
-        }
         // F3a reply_to carries a message id upstream; a thread
         // resource name (`threads/…`) replies into that thread.
         let thread_id = msg
@@ -552,37 +710,56 @@ impl PlatformAdapter for GoogleChatAdapter {
             .as_deref()
             .map(str::trim)
             .filter(|s| s.starts_with("threads/"));
-        let token = nonempty(&self.config.access_token).unwrap_or_default();
-        let mut last_receipt = String::new();
-        for chunk in chunk_text(&msg.text, MAX_TEXT_LENGTH) {
-            let body = thread_body(&chunk, thread_id);
-            let url = create_url(&self.config.resolved_api_base(), &msg.chat_id, thread_id);
-            let req = HttpRequest::new("POST", url)
-                .header("Authorization", bearer_header(&token))
-                .json(&body);
-            let resp = self
-                .transport
-                .request(req)
-                .await
-                .map_err(|e| transport_error(PLATFORM, &e))?;
-            let resp = ensure_success(PLATFORM, resp)?;
-            let data: Value = resp.json_value().unwrap_or(Value::Null);
-            last_receipt = data
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(crate::common::now_millis_string);
+        self.send_with_thread(msg, thread_id).await
+    }
+
+    async fn send_to(
+        &self,
+        route: &Route,
+        msg: &OutboundMessage,
+    ) -> Result<ReceiptId, AdapterError> {
+        if route.chat != msg.chat_id {
+            return Err(AdapterError::unsupported(PLATFORM, "send_to"));
         }
-        Ok(last_receipt)
+        let thread = route
+            .thread
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(thread_name) = thread {
+            let prefix = format!("{}/threads/", route.chat.trim_end_matches('/'));
+            if !thread_name.starts_with(&prefix) {
+                return Err(malformed(
+                    PLATFORM,
+                    "google_chat thread does not belong to target space",
+                ));
+            }
+            return self.send_with_thread(msg, Some(thread_name)).await;
+        }
+        self.send(msg).await
     }
 
     async fn next_inbound(&self) -> Option<InboundMessage> {
         self.inbox.pop()
     }
 
+    async fn next_event(&self) -> Option<Event> {
+        self.intake.next().await
+    }
+
+    async fn settled(&self, event_id: &str, accepted: bool) {
+        self.intake.settled(event_id, accepted);
+    }
+
+    async fn quiesce(&self) -> Result<(), AdapterError> {
+        self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.intake.close();
         self.inbox.close();
         self.inbox.clear();
     }

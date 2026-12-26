@@ -57,6 +57,7 @@ use crate::cron_ticker::ProfileInfo;
 use crate::state::{RuntimeState, STATE_RUNNING, STATE_STARTING};
 
 pub mod discord;
+pub mod google_chat;
 pub mod matrix;
 pub mod options;
 pub mod other;
@@ -106,6 +107,7 @@ pub type Factory = for<'a> fn(&Boot<'a>) -> Result<Option<Binding>, &'static str
 /// is one module and one tuple here; nothing else switches on platform.
 pub const FACTORIES: &[(&str, Factory)] = &[
     ("discord", discord::build),
+    ("google_chat", google_chat::build),
     ("matrix", matrix::build),
     ("slack", slack::build),
     ("telegram", telegram::build),
