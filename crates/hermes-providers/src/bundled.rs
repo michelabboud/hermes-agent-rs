@@ -670,6 +670,7 @@ pub fn bundled_profiles() -> Vec<ProviderProfile> {
                 "anthropic/claude-sonnet-4.6".to_owned(),
                 "openai/gpt-5.4".to_owned(),
                 "deepseek/deepseek-chat".to_owned(),
+                "google/gemini-helium".to_owned(),
                 "google/gemini-3.8-flash".to_owned(),
                 "google/gemini-3.7-flash".to_owned(),
                 "qwen/qwen3-plus".to_owned(),
@@ -820,6 +821,37 @@ pub fn pkce_capable_profiles(profiles: &[ProviderProfile]) -> Vec<&ProviderProfi
 mod tests {
     use super::*;
     use crate::profile::PkceProfileConfig;
+
+    #[test]
+    fn helium_openrouter_fallback_catalog_keeps_existing_models_available() {
+        let profiles = bundled_profiles();
+        let openrouter = profiles
+            .iter()
+            .find(|profile| profile.name == "openrouter")
+            .unwrap();
+        for model in [
+            "google/gemini-helium",
+            "google/gemini-3.8-flash",
+            "google/gemini-3.7-flash",
+            "anthropic/claude-sonnet-4.6",
+            "openai/gpt-5.4",
+            "deepseek/deepseek-chat",
+            "qwen/qwen3-plus",
+        ] {
+            assert!(
+                openrouter.fallback_models.iter().any(|id| id == model),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            openrouter
+                .fallback_models
+                .iter()
+                .filter(|model| model.as_str() == "google/gemini-helium")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn anthropic_is_the_only_bundled_pkce_profile() {

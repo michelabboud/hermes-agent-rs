@@ -7408,6 +7408,14 @@ const VENDORED_MODEL_PRICES: &[VendoredPriceRow] = &[
     (
         "google",
         "https://ai.google.dev/gemini-api/docs/pricing",
+        "google-pricing-2026-12-18",
+        1.50,
+        7.50,
+        &["gemini-helium", "gemini-4-helium"],
+    ),
+    (
+        "google",
+        "https://ai.google.dev/gemini-api/docs/pricing",
         "google-pricing-2026-11-18",
         3.00,
         15.00,
@@ -26364,6 +26372,38 @@ mod tests {
                 expensive_model_warning_for_profile(model, Some("anthropic"), Some(dir.path()))
                     .is_none(),
                 "{model} should use the bundled price before a stale live price"
+            );
+        }
+    }
+
+    #[test]
+    fn helium_bundled_prices_precede_live_warning_prices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(MODELS_DEV_CACHE_FILE),
+            serde_json::json!({
+                "google": {"models": {
+                    "gemini-helium": {"cost": {"input": 99.0, "output": 999.0}},
+                    "gemini-4-helium": {"cost": {"input": 99.0, "output": 999.0}}
+                }}
+            })
+            .to_string(),
+        )
+        .expect("cache fixture");
+        for model in ["gemini-helium", "gemini-4-helium"] {
+            assert!(
+                expensive_model_warning_for_profile(model, Some("google"), Some(dir.path()))
+                    .is_none(),
+                "{model} should use the bundled price before a stale live price"
+            );
+            assert!(
+                expensive_model_warning_for_profile(
+                    &format!("google/{model}"),
+                    None,
+                    Some(dir.path())
+                )
+                .is_none(),
+                "google/{model} should use the bundled price"
             );
         }
     }

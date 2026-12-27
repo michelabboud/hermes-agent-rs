@@ -3,6 +3,10 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.506 — 2026-12-27
+
+Support Gemini Helium on Google compatibility routes and respect thinking floors.
+
 ## 0.19.505 — 2026-12-27
 
 Preserve incoming speech while editing a queued message.

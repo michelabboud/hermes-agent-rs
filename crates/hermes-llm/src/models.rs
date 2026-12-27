@@ -7,8 +7,9 @@
 //! every failure falls back fail-soft to the curated built-in list
 //! with an honest `(live list unavailable: <reason>)` notice — a
 //! live label is never faked. Codex has no public list endpoint, so
-//! its built-in names are labelled as such. Any other provider
-//! slug gets an honest no-live-catalog subset (the current model).
+//! its built-in names are labelled as such. Vertex uses an explicitly
+//! curated list because its endpoint has no model-list route. Other
+//! providers get an honest no-live-catalog subset (the current model).
 //! Key values never appear in notices or errors: HTTP failures
 //! report the status code only, and transport failures report a
 //! kind (`connection failed`, `request timed out`, …) — never the
@@ -89,6 +90,27 @@ pub const ANTHROPIC_CURATED_MODELS: &[&str] = &[
     "claude-opus-4-20250514",
     "claude-sonnet-4-20250514",
     "claude-haiku-4-5-20251001",
+];
+
+/// Vertex's OpenAI-compatible endpoint has no model-list route. This
+/// curated snapshot follows Python `models_catalog_static.py`; availability
+/// depends on the configured project and region. The cheaper default stays first.
+pub const VERTEX_CURATED_MODELS: &[&str] = &[
+    "google/gemini-3.8-flash",
+    "google/gemini-4-neon",
+    "google/gemini-helium",
+    "google/gemini-4-hydrogen",
+    "google/gemini-4-carbon",
+    "google/gemini-4-argon",
+    "google/gemini-3.7-flash",
+    "google/gemini-3.1-pro-preview",
+    "google/gemini-3-pro-preview",
+    "google/gemini-3.6-flash",
+    "google/gemini-3.5-flash",
+    "google/gemini-3.5-flash-lite",
+    "google/gemini-3-flash-preview",
+    "google/gemini-3.1-flash-lite-preview",
+    "google/gemini-3.1-flash-lite",
 ];
 
 /// Built-in Codex model names, mirroring upstream Python's
@@ -636,9 +658,26 @@ fn percent_encode_query(value: &str) -> String {
     out
 }
 
+/// Keep an existing custom Vertex model pickable alongside the curated list.
+fn vertex_curated_models(current_model: &str) -> Vec<ListedModel> {
+    let current = current_model.trim();
+    let custom_current = (!current.is_empty()
+        && !model_id_is_non_chat_id(current)
+        && !VERTEX_CURATED_MODELS.contains(&current))
+    .then_some(current);
+    custom_current
+        .into_iter()
+        .chain(VERTEX_CURATED_MODELS.iter().copied())
+        .map(|id| ListedModel {
+            id: id.to_owned(),
+            context_length: None,
+        })
+        .collect()
+}
+
 /// The curated fallback (or built-in/subset listing) for a slug,
 /// with its honest notice. `current_model` is the caller's
-/// effective bare model name, used only for the subset case.
+/// effective model name, retained for custom Vertex models and the subset case.
 fn curated_listing(
     provider_slug: &str,
     current_model: &str,
@@ -669,6 +708,15 @@ fn curated_listing(
                     .collect(),
             ),
             None,
+        ),
+        "vertex" | "google-vertex" | "vertex-ai" | "gcp-vertex" | "vertexai" => (
+            ModelSource::Curated,
+            vertex_curated_models(current_model),
+            Some(
+                "Curated Vertex models (no live model-list endpoint). Availability depends on \
+                 the configured project and region. Type /model <name> for any other Vertex model."
+                    .to_owned(),
+            ),
         ),
         "openai-codex" | "codex" => (
             ModelSource::BuiltIn,
@@ -718,7 +766,7 @@ fn curated_listing(
 
 /// Bare model ids of the curated, offline inventory for one provider
 /// slug, in listing order: the built-in list for `openai`,
-/// `anthropic` and `openai-codex` (and their aliases), otherwise the
+/// `anthropic`, `vertex` and `openai-codex` (and their aliases), otherwise the
 /// caller's own `current_model` alone (the one id config names for a
 /// provider with no built-in catalog). Never performs I/O, so a
 /// caller that must stay offline (a dashboard picker for a provider
@@ -1159,7 +1207,7 @@ fn fetch_live_models_blocking_on_thread(
 /// List models for one provider slug. `base_url`/`api_key` are the
 /// caller's already-resolved values for that provider's wire
 /// (never printed); `current_model` is the effective bare model
-/// name used only by the no-live-catalog subset case. Live-capable
+/// name retained by the Vertex catalog and no-live-catalog subset case. Live-capable
 /// slugs with a key try the provider endpoint first and fall back
 /// fail-soft to the curated list with an honest notice.
 pub async fn list_provider_models(
@@ -1288,6 +1336,76 @@ mod tests {
                 .position(|id| *id == previous)
                 .expect(previous);
             assert!(current_position < previous_position, "{models:?}");
+        }
+    }
+
+    #[test]
+    fn helium_vertex_curated_catalog_is_honest_and_preserves_default() {
+        let listing = list_provider_models_blocking(
+            "vertex",
+            "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi",
+            None,
+            "google/gemini-3.8-flash",
+        );
+        assert_eq!(listing.source, ModelSource::Curated);
+        let models = ids(&listing);
+        assert_eq!(models.first().copied(), Some("google/gemini-3.8-flash"));
+        for model in [
+            "google/gemini-helium",
+            "google/gemini-4-neon",
+            "google/gemini-4-hydrogen",
+            "google/gemini-4-carbon",
+            "google/gemini-4-argon",
+        ] {
+            assert!(models.contains(&model), "{model}: {models:?}");
+        }
+        assert_eq!(
+            models
+                .iter()
+                .filter(|id| **id == "google/gemini-helium")
+                .count(),
+            1
+        );
+        assert_eq!(
+            curated_model_ids("vertex", "google/gemini-3.8-flash"),
+            models.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn helium_vertex_catalog_retains_custom_current_and_excludes_generation_models() {
+        for provider in [
+            "vertex",
+            "google-vertex",
+            "vertex-ai",
+            "gcp-vertex",
+            "vertexai",
+        ] {
+            let listing = list_provider_models_blocking(
+                provider,
+                "https://aiplatform.googleapis.com",
+                None,
+                "  google/custom-tuned-model  ",
+            );
+            assert_eq!(listing.source, ModelSource::Curated);
+            assert_eq!(listing.models[0].id, "google/custom-tuned-model");
+            let notice = listing.notice.expect("curated availability notice");
+            assert!(notice.contains("no live model-list endpoint"), "{notice}");
+            assert!(notice.contains("project and region"), "{notice}");
+            let known_current = curated_model_ids(provider, "google/gemini-helium");
+            assert_eq!(
+                known_current
+                    .iter()
+                    .filter(|id| id.as_str() == "google/gemini-helium")
+                    .count(),
+                1
+            );
+            let generation = curated_model_ids(provider, "google/image-generation");
+            assert!(!generation.iter().any(|id| id == "google/image-generation"));
+            assert_eq!(
+                generation.first().map(String::as_str),
+                Some("google/gemini-3.8-flash")
+            );
         }
     }
 

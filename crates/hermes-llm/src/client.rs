@@ -221,10 +221,14 @@ impl OpenAiChatTransport {
         stream: bool,
     ) -> Result<Value, TransportError> {
         let requested_model = self.resolve_model(req)?;
-        let model = normalize_model_for_provider(
+        let google_route = GoogleChatRoute::from_base_url(&self.config.base_url);
+        let mut model = normalize_model_for_provider(
             &requested_model,
             chat_provider_for_host(&hostname_of(&self.config.base_url)),
         );
+        if let Some(route) = google_route {
+            model = std::borrow::Cow::Owned(route.model_id(&model));
+        }
         let mut messages = chat_messages(
             &req.messages,
             requires_mistral_tool_ids(&self.config.base_url, &model),
@@ -255,11 +259,19 @@ impl OpenAiChatTransport {
             body["tools"] = Value::Array(req.tools.clone());
         }
         if let Some(effort) = &req.reasoning_effort {
-            body["extra_body"] = if effort == "none" {
-                json!({"reasoning": {"enabled": false}})
+            if google_route.is_some() {
+                if let Some(thinking) = google_compat_thinking_config(&model, effort) {
+                    // Google's compatibility API requires this one envelope in
+                    // raw JSON. There is no OpenAI SDK kwargs layer here.
+                    body["extra_body"] = json!({"google": {"thinking_config": thinking}});
+                }
             } else {
-                json!({"reasoning": {"enabled": true, "effort": effort}})
-            };
+                body["extra_body"] = if effort == "none" {
+                    json!({"reasoning": {"enabled": false}})
+                } else {
+                    json!({"reasoning": {"enabled": true, "effort": effort}})
+                };
+            }
         }
         if let Some(tier) = &req.service_tier
             && !tier.is_empty()
@@ -362,18 +374,171 @@ impl OpenAiChatTransport {
     }
 }
 
-/// Whether the endpoint speaks Gemini's native REST wire rather than
-/// the OpenAI-compatible one. Mirrors Python
-/// `agent/gemini_urls.is_native_gemini_base_url`: a base ending in
-/// `/openai` is the compatibility shim and stays off this list, as
-/// does a Vertex OpenAI-compat (`/endpoints/…`) base.
+/// The explicitly configured Google endpoints that accept Chat Completions.
+/// Native generateContent endpoints require a separate transport.
+#[derive(Clone, Copy)]
+enum GoogleChatRoute {
+    AiStudio,
+    Vertex,
+}
+
+impl GoogleChatRoute {
+    fn from_base_url(base_url: &str) -> Option<Self> {
+        let url = reqwest::Url::parse(base_url.trim()).ok()?;
+        let host = hostname_of(base_url);
+        let path = url.path().trim_end_matches('/');
+        let path = path.strip_suffix("/chat/completions").unwrap_or(path);
+        if host == "generativelanguage.googleapis.com" && path.ends_with("/openai") {
+            Some(Self::AiStudio)
+        } else if is_google_vertex_host(&host) && path.ends_with("/endpoints/openapi") {
+            Some(Self::Vertex)
+        } else {
+            None
+        }
+    }
+
+    fn model_id(self, model: &str) -> String {
+        let bare = bare_google_model_id(model);
+        match self {
+            Self::AiStudio => bare.to_owned(),
+            Self::Vertex
+                if bare.to_ascii_lowercase().starts_with("gemini")
+                    || bare.to_ascii_lowercase().starts_with("gemma") =>
+            {
+                format!("google/{bare}")
+            }
+            Self::Vertex => model.to_owned(),
+        }
+    }
+}
+
+fn is_google_vertex_host(host: &str) -> bool {
+    host == "aiplatform.googleapis.com" || host.ends_with("-aiplatform.googleapis.com")
+}
+
+fn bare_google_model_id(model: &str) -> &str {
+    let model = model.trim();
+    match model.split_once('/') {
+        Some((prefix, bare))
+            if prefix.eq_ignore_ascii_case("google") || prefix.eq_ignore_ascii_case("gemini") =>
+        {
+            bare.trim()
+        }
+        _ => model,
+    }
+}
+
+/// Family matching accepts dated/routing suffixes without treating similarly
+/// named models (for example helium2) as this family's wire contract.
+fn gemini_family_matches(model: &str, family: &str) -> bool {
+    model
+        .strip_prefix(family)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', '.', '_', ':']))
+}
+
+/// Gemini 4 families with controls beyond the common low/medium/high levels.
+const GEMINI_MINIMAL_FLOOR_MODELS: &[&str] = &["gemini-helium", "gemini-4-helium"];
+const GEMINI_XHIGH_MODELS: &[&str] = &[
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-helium",
+    "gemini-4-helium",
+];
+const GEMINI_ABOVE_HIGH_EFFORTS: &[&str] = &["xhigh", "max", "ultra", "persistent"];
+
+fn gemini_version(model: &str) -> (u32, u32) {
+    if gemini_family_matches(model, "gemini-helium") {
+        return (4, 0);
+    }
+    let Some(version) = model
+        .strip_prefix("gemini-")
+        .and_then(|name| name.split('-').next())
+    else {
+        return (0, 0);
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    match (major.parse(), minor.parse()) {
+        (Ok(major), Ok(minor)) => (major, minor),
+        _ => (0, 0),
+    }
+}
+
+/// Google's Chat Completions thinking extension, with the same family floors
+/// and upper levels as upstream's gemini_model_family/reasoning_effort helpers.
+fn google_compat_thinking_config(model: &str, effort: &str) -> Option<Value> {
+    let model = bare_google_model_id(model).to_ascii_lowercase();
+    if !model.starts_with("gemini") {
+        return None;
+    }
+    let effort = effort.trim().to_ascii_lowercase();
+    let hidden = effort == "none";
+    let version = gemini_version(&model);
+    let mut thinking = json!({"include_thoughts": !hidden});
+    if version >= (4, 0) {
+        let floor = if GEMINI_MINIMAL_FLOOR_MODELS
+            .iter()
+            .any(|family| gemini_family_matches(&model, family))
+        {
+            "minimal"
+        } else {
+            "low"
+        };
+        let level = match effort.as_str() {
+            "none" | "minimal" => floor,
+            "low" => "low",
+            "high" => "high",
+            effort if GEMINI_ABOVE_HIGH_EFFORTS.contains(&effort) => {
+                if GEMINI_XHIGH_MODELS
+                    .iter()
+                    .any(|family| gemini_family_matches(&model, family))
+                {
+                    "xhigh"
+                } else {
+                    "high"
+                }
+            }
+            _ => "medium",
+        };
+        thinking["thinking_level"] = json!(level);
+    } else if model.starts_with("gemini-2.5-") {
+        if hidden {
+            // Gemini 2.5 Pro requires at least 128 tokens even with thoughts hidden.
+            let budget = if gemini_family_matches(&model, "gemini-2.5-pro") {
+                128
+            } else {
+                0
+            };
+            thinking["thinking_budget"] = json!(budget);
+        }
+    } else if version >= (3, 0) || model.ends_with("-latest") {
+        let high = effort == "high" || GEMINI_ABOVE_HIGH_EFFORTS.contains(&effort.as_str());
+        let level = if hidden || effort == "minimal" || effort == "low" {
+            "low"
+        } else if high {
+            "high"
+        } else if model.contains("pro") {
+            "low"
+        } else {
+            "medium"
+        };
+        thinking["thinking_level"] = json!(level);
+    }
+    Some(thinking)
+}
+
+/// Native Google REST endpoints must not receive Chat Completions stream options.
+/// Match parsed hosts and paths so an explicit compatibility endpoint stays on
+/// the compatibility wire, including its full /chat/completions URL.
 fn is_native_gemini_base_url(base_url: &str) -> bool {
-    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    if normalized.ends_with("/openai") {
+    if GoogleChatRoute::from_base_url(base_url).is_some() {
         return false;
     }
-    normalized.contains("generativelanguage.googleapis.com")
-        || (normalized.contains("aiplatform.googleapis.com") && !normalized.contains("/endpoints/"))
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let host = hostname_of(base_url);
+    host == "generativelanguage.googleapis.com"
+        || (is_google_vertex_host(&host) && !url.path().contains("/endpoints/"))
 }
 
 /// Whether a sanitized error detail proves the provider rejected the
@@ -1367,6 +1532,207 @@ mod tests {
         assert_eq!(wire[1]["content"], text);
         assert_eq!(wire[2]["content"], image.to_string());
         assert_eq!(wire[3]["content"], "[]");
+    }
+
+    #[test]
+    fn helium_google_compat_posts_the_raw_google_thinking_envelope() {
+        let routes = [
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi",
+            "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/p/locations/us-central1/endpoints/openapi",
+        ];
+        let efforts = [
+            ("none", false, "minimal"),
+            ("minimal", true, "minimal"),
+            ("low", true, "low"),
+            ("medium", true, "medium"),
+            ("high", true, "high"),
+            ("xhigh", true, "xhigh"),
+            ("max", true, "xhigh"),
+            ("ultra", true, "xhigh"),
+            ("persistent", true, "xhigh"),
+        ];
+        for base_url in routes {
+            let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(base_url, None, None));
+            for model in [
+                "gemini-helium",
+                "gemini-4-helium",
+                "google/gemini-helium",
+                "gemini/gemini-4-helium",
+            ] {
+                for (effort, shown, level) in efforts {
+                    let request = NormalizedRequest::new(
+                        model,
+                        vec![json!({"role": "user", "content": "hi"})],
+                    )
+                    .with_reasoning_effort(Some(effort.to_owned()));
+                    let body = transport.build_body(&request, true).unwrap();
+                    // Inspect reqwest's actual JSON bytes: there is no SDK to
+                    // remove a Python kwargs-only extra_body envelope for us.
+                    let http = transport.post(body).build().unwrap();
+                    let wire: Value = serde_json::from_slice(
+                        http.body().and_then(reqwest::Body::as_bytes).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        wire["extra_body"],
+                        json!({"google": {"thinking_config": {
+                            "include_thoughts": shown,
+                            "thinking_level": level,
+                        }}}),
+                        "{base_url} / {model} / {effort}: {wire}"
+                    );
+                    assert_eq!(wire["stream_options"], json!({"include_usage": true}));
+                    for native_key in [
+                        "generationConfig",
+                        "thinkingConfig",
+                        "thinking_config",
+                        "max_output_tokens",
+                    ] {
+                        assert!(wire.get(native_key).is_none(), "{native_key}: {wire}");
+                    }
+                    // Existing chat routes have no request deadline. A stale
+                    // timeout floor must not become a new 600s total cap.
+                    assert!(http.timeout().is_none(), "{base_url}: {http:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn helium_google_compat_uses_each_endpoints_model_namespace() {
+        let routes = [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-helium",
+            ),
+            (
+                "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi",
+                "google/gemini-helium",
+            ),
+        ];
+        for (base_url, expected) in routes {
+            let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(base_url, None, None));
+            for spelling in [
+                "gemini-helium",
+                "google/gemini-helium",
+                "gemini/gemini-helium",
+            ] {
+                let request = NormalizedRequest::new(spelling, vec![]);
+                let wire = transport
+                    .post(transport.build_body(&request, false).unwrap())
+                    .build()
+                    .unwrap();
+                let body: Value =
+                    serde_json::from_slice(wire.body().unwrap().as_bytes().unwrap()).unwrap();
+                assert_eq!(body["model"], expected, "{base_url} / {spelling}");
+                assert_eq!(request.model, spelling, "the caller's request is immutable");
+            }
+        }
+        let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(
+            "https://relay.example/v1",
+            None,
+            None,
+        ));
+        let request = NormalizedRequest::new("google/gemini-helium", vec![]);
+        assert_eq!(
+            transport.build_body(&request, false).unwrap()["model"],
+            request.model
+        );
+    }
+
+    #[test]
+    fn google_compat_disabled_thinking_respects_the_pro_budget_floor() {
+        let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            None,
+            None,
+        ));
+        for (model, budget) in [
+            ("gemini-2.5-pro", 128),
+            ("google/gemini-2.5-pro-preview-06-05", 128),
+            ("gemini-2.5-flash", 0),
+            ("gemini-2.5-flash-lite", 0),
+        ] {
+            let request = NormalizedRequest::new(model, vec![])
+                .with_reasoning_effort(Some("none".to_owned()));
+            let body = transport.build_body(&request, false).unwrap();
+            assert_eq!(
+                body["extra_body"]["google"]["thinking_config"],
+                json!({"include_thoughts":false,"thinking_budget":budget}),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn helium_google_compat_respects_other_gemini_family_floors() {
+        let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(
+            "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi",
+            None,
+            None,
+        ));
+        for (model, effort, shown, level) in [
+            ("gemini-4-argon", "none", false, "low"),
+            ("gemini-4-argon", "minimal", true, "low"),
+            ("gemini-4-argon", "xhigh", true, "high"),
+            ("google/gemini-4-carbon", "max", true, "high"),
+            ("google/gemini-4-hydrogen", "minimal", true, "low"),
+            ("google/gemini-4-hydrogen", "max", true, "xhigh"),
+            ("google/gemini-4-neon", "none", false, "low"),
+            ("google/gemini-4-neon", "ultra", true, "xhigh"),
+            ("gemini-3.8-flash", "xhigh", true, "high"),
+            ("gemini-3.1-pro", "medium", true, "low"),
+        ] {
+            let request = NormalizedRequest::new(model, vec![])
+                .with_reasoning_effort(Some(effort.to_owned()));
+            let body = transport.build_body(&request, false).unwrap();
+            assert_eq!(
+                body["extra_body"]["google"]["thinking_config"],
+                json!({"include_thoughts": shown, "thinking_level": level}),
+                "{model} / {effort}: {body}"
+            );
+        }
+        let without_effort = NormalizedRequest::new("gemini-helium", vec![]);
+        assert!(
+            transport
+                .build_body(&without_effort, false)
+                .unwrap()
+                .get("extra_body")
+                .is_none()
+        );
+        for non_gemini in ["gemma-3-27b-it", "gpt-4o"] {
+            let request = NormalizedRequest::new(non_gemini, vec![])
+                .with_reasoning_effort(Some("none".to_owned()));
+            let body = transport.build_body(&request, false).unwrap();
+            assert!(body.get("extra_body").is_none(), "{non_gemini}: {body}");
+        }
+    }
+
+    #[test]
+    fn helium_does_not_apply_google_compat_fields_to_other_routes() {
+        for base_url in [
+            "https://openrouter.ai/api/v1",
+            "https://inference-api.nousresearch.com/v1",
+            "https://relay.example/v1",
+            "https://generativelanguage.googleapis.com.evil.example/v1beta/openai",
+            "https://generativelanguage.googleapis.com@relay.example/v1beta/openai",
+            "https://aiplatform.googleapis.com.evil.example/v1beta1/projects/p/locations/global/endpoints/openapi",
+            "https://relay.example/v1beta1/projects/p/locations/global/endpoints/openapi",
+        ] {
+            let transport = OpenAiChatTransport::new(OpenAiChatConfig::new(base_url, None, None));
+            let request = NormalizedRequest::new("google/gemini-helium", vec![])
+                .with_reasoning_effort(Some("xhigh".to_owned()));
+            let body = transport.build_body(&request, false).unwrap();
+            assert_eq!(
+                body["extra_body"],
+                json!({"reasoning": {"enabled": true, "effort": "xhigh"}}),
+                "{base_url}: {body}"
+            );
+            assert!(transport.post(body).build().unwrap().timeout().is_none());
+        }
     }
 
     #[test]

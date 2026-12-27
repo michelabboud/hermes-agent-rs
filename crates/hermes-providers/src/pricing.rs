@@ -1196,6 +1196,49 @@ mod tests {
     // Vectors derived from Python tests/agent/test_usage_pricing.py.
 
     #[test]
+    fn helium_aliases_bill_uncached_output_and_cached_input_on_google_routes() {
+        let tokens = usage(1_000_000, 1_000_000, 1_000_000, 0);
+        for alias in ["gemini-helium", "gemini-4-helium"] {
+            for (model, provider) in [
+                (alias.to_owned(), "gemini"),
+                (alias.to_owned(), "google-ai-studio"),
+                (format!("google/{alias}"), "vertex"),
+                (format!("google/{alias}"), "google-vertex"),
+            ] {
+                let cost = estimate_usage_cost(
+                    &model,
+                    &tokens,
+                    Some(provider),
+                    None,
+                    ServedTier::Standard,
+                );
+                assert_eq!(cost.status, CostStatus::Estimated, "{provider}/{model}");
+                assert_eq!(cost.source, CostSource::OfficialDocsSnapshot);
+                assert_eq!(
+                    cost.amount_usd,
+                    Some(dec_str("9.075")),
+                    "{provider}/{model}"
+                );
+                assert_eq!(
+                    amount(&model, &usage(1_000_000, 0, 0, 0), provider),
+                    Some(dec_str("1.50")),
+                    "{provider}/{model} input"
+                );
+                assert_eq!(
+                    amount(&model, &usage(0, 1_000_000, 0, 0), provider),
+                    Some(dec_str("7.50")),
+                    "{provider}/{model} output"
+                );
+                assert_eq!(
+                    amount(&model, &usage(0, 0, 1_000_000, 0), provider),
+                    Some(dec_str("0.075")),
+                    "{provider}/{model} cache read"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn gemini_31_pro_tier_threshold_boundary() {
         // At threshold still base rates ("> 200k" bills higher).
         assert_eq!(
@@ -1497,7 +1540,7 @@ mod tests {
     #[test]
     fn snapshot_row_count_matches_python_tables() {
         // Guards against accidental row loss when the data file is regenerated.
-        assert_eq!(official_docs_pricing().len(), 108);
+        assert_eq!(official_docs_pricing().len(), 110);
         assert_eq!(ultrafast_pricing().len(), 2);
         assert_eq!(anthropic_fast_pricing().len(), 5);
         assert!(has_known_pricing("gpt-4o", Some("openai"), None));
