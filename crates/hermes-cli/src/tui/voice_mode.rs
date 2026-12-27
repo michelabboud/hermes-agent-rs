@@ -36,16 +36,18 @@ pub(super) const UNAVAILABLE_MESSAGE: &str =
 /// Configured push-to-talk record key (`voice.record_key`).
 /// Reconstruction of upstream `ui-tui/src/lib/platform.ts::
 /// parseVoiceRecordKey` (absent in this checkout): accepts
-/// `ctrl+<char>`, `alt+<char>`, `ctrl+alt+<char>`, and `space`
-/// (optionally with those modifiers), case-insensitively;
-/// anything else is malformed and the caller falls back to the
-/// [`RecordKey::DEFAULT`] binding.
+/// `ctrl+<char>`, `alt+<char>`, `ctrl+alt+<char>`, `space`
+/// (optionally with those modifiers), and modified `esc`/`escape`
+/// (`alt+esc`, `ctrl+esc`, `ctrl+alt+esc`, never bare `esc`),
+/// case-insensitively; anything else is malformed and the caller
+/// falls back to the [`RecordKey::DEFAULT`] binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecordKey {
     Ctrl(char),
     Alt(char),
     CtrlAlt(char),
     Space { ctrl: bool, alt: bool },
+    Esc { ctrl: bool, alt: bool },
 }
 
 impl RecordKey {
@@ -69,6 +71,12 @@ impl RecordKey {
                 (false, true) => "Alt+Space".to_owned(),
                 (false, false) => "Space".to_owned(),
             },
+            RecordKey::Esc { ctrl, alt } => match (ctrl, alt) {
+                (true, true) => "Ctrl+Alt+Esc".to_owned(),
+                (true, false) => "Ctrl+Esc".to_owned(),
+                (false, true) => "Alt+Esc".to_owned(),
+                (false, false) => "Esc".to_owned(),
+            },
         }
     }
 
@@ -86,9 +94,16 @@ impl RecordKey {
             RecordKey::Alt(ch) => (false, true, KeyCode::Char(*ch)),
             RecordKey::CtrlAlt(ch) => (true, true, KeyCode::Char(*ch)),
             RecordKey::Space { ctrl: c, alt: a } => (*c, *a, KeyCode::Char(' ')),
+            RecordKey::Esc { ctrl: c, alt: a } => {
+                if !(*c || *a) {
+                    return false;
+                }
+                (*c, *a, KeyCode::Esc)
+            }
         };
         let code_matches = match (want_code, key.code) {
             (KeyCode::Char(want), KeyCode::Char(got)) => got.eq_ignore_ascii_case(&want),
+            (KeyCode::Esc, KeyCode::Esc) => true,
             _ => false,
         };
         code_matches && ctrl == want_ctrl && alt == want_alt
@@ -116,6 +131,9 @@ pub(super) fn parse_voice_record_key(raw: &str) -> Option<RecordKey> {
     let token = key_token.first().copied()?;
     if token == "space" {
         return Some(RecordKey::Space { ctrl, alt });
+    }
+    if matches!(token, "esc" | "escape") {
+        return (ctrl || alt).then_some(RecordKey::Esc { ctrl, alt });
     }
     let mut chars = token.chars();
     let ch = chars.next()?;
@@ -3360,5 +3378,51 @@ mod tests {
             "Voice is unavailable in this build. Rebuild with the voice feature."
         );
         assert!(!voice.is_enabled());
+    }
+
+    #[test]
+    fn voice_record_key_modified_esc_variants() {
+        let cases = [
+            ("alt+esc", "Alt+Esc", KeyModifiers::ALT),
+            ("Alt+Escape", "Alt+Esc", KeyModifiers::ALT),
+            ("ctrl+esc", "Ctrl+Esc", KeyModifiers::CONTROL),
+            ("CONTROL+ESCAPE", "Ctrl+Esc", KeyModifiers::CONTROL),
+            (
+                "ctrl+alt+esc",
+                "Ctrl+Alt+Esc",
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            (
+                "Alt+Ctrl+Escape",
+                "Ctrl+Alt+Esc",
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+        ];
+        for (raw, expected_label, mods) in cases {
+            let parsed = parse_voice_record_key(raw)
+                .unwrap_or_else(|| panic!("expected modified Esc to parse: {raw}"));
+            assert_eq!(parsed.label(), expected_label, "label for {raw}");
+            assert!(!parsed.is_space());
+            let press = KeyEvent::new(KeyCode::Esc, mods);
+            assert!(parsed.matches(&press), "press should match for {raw}");
+            let mut repeat = press;
+            repeat.kind = KeyEventKind::Repeat;
+            assert!(!parsed.matches(&repeat), "repeat must not match for {raw}");
+            let mut release = press;
+            release.kind = KeyEventKind::Release;
+            assert!(
+                !parsed.matches(&release),
+                "release must not match for {raw}"
+            );
+            assert!(
+                !parsed.matches(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                "bare Esc must never match {raw}"
+            );
+        }
+        // Bare Esc / Escape and duplicate modifiers remain rejected.
+        assert_eq!(parse_voice_record_key("esc"), None);
+        assert_eq!(parse_voice_record_key("escape"), None);
+        assert_eq!(parse_voice_record_key("ESC"), None);
+        assert_eq!(parse_voice_record_key("alt+alt+esc"), None);
     }
 }

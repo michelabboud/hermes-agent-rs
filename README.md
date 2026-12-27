@@ -94,6 +94,7 @@ UNVERIFIED-429 pending re-verification; the [troll](https://github.com/michelabb
 6. [Completeness critics](docs/03-completeness-critic.md) and [unresolved gaps](docs/04-unresolved-gaps.md).
 7. [Crate matrix](docs/05-crate-matrix.md) and [crate reports](docs/crates/41-crates-foundation.md) - latest-stable picks per need.
 8. [Rust swarm port plan](docs/06-rust-swarm-port-plan.md) - waves, work packages, contracts, and swarm operating rules.
+9. [Terminal voice input](docs/guides/terminal-voice-input.md) - shortcuts, draft insertion and queued speech.
 
 ## Status note
 

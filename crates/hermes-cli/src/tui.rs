@@ -357,6 +357,50 @@ struct SelectionView {
 type ClipboardWriter = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 type ClipboardReader = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
 
+/// One submission keeps its origin through queue edits and deferred sends.
+/// Spoken text remains literal even if voice mode changes before dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
+    text: String,
+    voice_origin: bool,
+}
+
+impl From<String> for Submission {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            voice_origin: false,
+        }
+    }
+}
+
+impl Submission {
+    fn voice(text: String) -> Self {
+        Self {
+            text,
+            voice_origin: true,
+        }
+    }
+
+    fn is_command(&self) -> bool {
+        !self.voice_origin && self.text.trim_start().starts_with('/')
+    }
+}
+
+impl std::ops::Deref for Submission {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for Submission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.text, formatter)
+    }
+}
+
 /// What [`App::handle_key`] decided a key press means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -364,6 +408,8 @@ pub enum Action {
     None,
     /// Submit this (non-empty, non-whitespace) input as a chat turn.
     Submit(String),
+    /// Dispatch a queued voice prompt through the normal literal-text drain.
+    SubmitVoice(Submission),
     /// Quit the TUI.
     Quit,
     /// Interrupt a running turn or pending cron claim (Ctrl-C/Esc, `/stop`).
@@ -378,7 +424,7 @@ pub enum Action {
     ToggleYolo,
     /// Ctrl-K: force-send the front queued draft now (upstream
     /// Ink `dequeue(true)` + immediate dispatch).
-    ForceSend(String),
+    ForceSend(Submission),
     /// Second plain Esc within `DOUBLE_ESC_MS` while idle and
     /// empty: open the existing rewind browse (the runner runs
     /// the `/rewind` picker body; nothing mutates until a target
@@ -1537,7 +1583,7 @@ pub struct App {
     show_timestamps: bool,
     /// Drafts submitted with Enter while a turn runs, drained one
     /// per turn completion by the runner (`/queue` lists them).
-    queue: VecDeque<String>,
+    queue: VecDeque<Submission>,
     /// Paste-chip spans bound to byte ranges in the current
     /// draft (folded ranges render as their label; the draft
     /// bytes themselves are the exact model input).
@@ -1699,11 +1745,6 @@ pub struct App {
     /// Recording/processing/chained-loop state fed by voice
     /// events (live state, never the spinner).
     voice_ui: voice_mode::VoiceUiState,
-    /// A direct-mode transcript waits in the runner's
-    /// `pending_submit`/queue with voice origin (set by
-    /// `apply_voice_event`, consumed by the loop-top drain; the
-    /// drain also refuses slash dispatch for voice-origin text).
-    voice_origin_pending: bool,
     /// The in-flight turn began as a voice transcript (the S20b
     /// playback trigger; cleared when its result lands).
     voice_origin_in_flight: bool,
@@ -2514,7 +2555,6 @@ impl App {
             voice: voice_mode::TuiVoice::new(),
             voice_config: voice_mode::VoiceConfig::default(),
             voice_ui: voice_mode::VoiceUiState::default(),
-            voice_origin_pending: false,
             voice_origin_in_flight: false,
             barge_turn_generation: None,
             logo_cache: RefCell::new(None),
@@ -3274,7 +3314,12 @@ impl App {
 
     /// Pop the oldest queued draft (the runner drains one per
     /// completed turn).
+    #[cfg(test)]
     pub fn dequeue_queued(&mut self) -> Option<String> {
+        self.dequeue_submission().map(|submission| submission.text)
+    }
+
+    fn dequeue_submission(&mut self) -> Option<Submission> {
         self.queue.pop_front()
     }
 
@@ -3453,7 +3498,7 @@ impl App {
         if text.trim().is_empty() {
             return false;
         }
-        self.queue.push_back(text.to_owned());
+        self.queue.push_back(text.to_owned().into());
         true
     }
 
@@ -3463,7 +3508,7 @@ impl App {
         let Some(slot) = self.queue.get_mut(index) else {
             return false;
         };
-        *slot = text.to_owned();
+        slot.text = text.to_owned();
         if self.queue_edit == Some(index) {
             self.input = text.to_owned();
             self.cursor = self.input.len();
@@ -3525,7 +3570,7 @@ impl App {
             Some(edit) => (edit as i64 + delta).rem_euclid(len),
         } as usize;
         self.queue_edit = Some(next);
-        self.input = self.queue[next].clone();
+        self.input = self.queue[next].text.clone();
         self.cursor = self.input.len();
         let text = self.input.clone();
         self.draft_pastes = self.take_staged_pastes(&text).unwrap_or_default();
@@ -5075,8 +5120,9 @@ impl App {
         self.sync_selection_owner();
         self.sync_completion();
         // Plain Esc is Esc without Ctrl/Alt (Shift state is
-        // ignored). Non-plain Esc reaches no general action
-        // (voice owns it once G10 exists).
+        // ignored). Modified Esc (Ctrl/Alt+Esc) passes through
+        // non-modal Esc owners below to reach the voice record key
+        // binding (and reaches no general action when unbound).
         let plain_esc = key.code == KeyCode::Esc
             && !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
@@ -5195,33 +5241,16 @@ impl App {
                 _ => {}
             }
         }
-        if key.code == KeyCode::Esc && !self.is_busy() && self.detail_focus.is_some() {
+        if plain_esc && !self.is_busy() && self.detail_focus.is_some() {
             self.detail_focus = None;
             return Action::None;
-        }
-        // Ctrl-K force-sends the front queued draft immediately
-        // (the runner cancels a pending claim or interrupts a live
-        // turn first). With an empty queue it is swallowed.
-        if matches!(key.code, KeyCode::Char('k' | 'K'))
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
-            return match self.queue.pop_front() {
-                Some(front) => {
-                    self.queue_edit = None;
-                    self.input.clear();
-                    self.cursor = 0;
-                    self.last_empty_enter = None;
-                    Action::ForceSend(front)
-                }
-                None => Action::None,
-            };
         }
         // Queue editing owns Esc/Ctrl-X/Up/Down/Enter while a
         // queued draft is loaded; other keys fall through to
         // normal composer editing below.
         if self.queue_edit.is_some() {
             match key.code {
-                KeyCode::Esc => {
+                KeyCode::Esc if plain_esc => {
                     self.cancel_queue_edit();
                     return Action::None;
                 }
@@ -5244,9 +5273,13 @@ impl App {
                         self.cancel_queue_edit();
                         return Action::None;
                     }
+                    let submission = Submission {
+                        text: text.clone(),
+                        voice_origin: self.queue.get(index).is_some_and(|item| item.voice_origin),
+                    };
                     self.queue_remove(index);
                     self.queue_edit = None;
-                    if !text.trim_start().starts_with('/') {
+                    if !submission.is_command() {
                         self.stage_draft_pastes(&text);
                     }
                     self.input.clear();
@@ -5256,13 +5289,14 @@ impl App {
                         // Only turnless passthrough slashes dispatch
                         // mid-turn (same set as the busy Enter arm);
                         // other edited drafts requeue at the front.
-                        if text.trim_start().starts_with('/')
-                            && busy_passthrough_name(&slash_name_of(&text))
-                        {
+                        if submission.is_command() && busy_passthrough_name(&slash_name_of(&text)) {
                             return Action::Submit(text);
                         }
-                        self.queue.push_front(text);
+                        self.queue.push_front(submission);
                         return Action::None;
+                    }
+                    if submission.voice_origin {
+                        return Action::SubmitVoice(submission);
                     }
                     if text.trim_start().starts_with('/') {
                         return Action::Submit(text);
@@ -5324,6 +5358,23 @@ impl App {
                 self.push_system(&[voice_off_notice()]);
                 return Action::None;
             }
+        }
+        // Ctrl-K force-sends the front queued draft immediately
+        // (the runner cancels a pending claim or interrupts a live
+        // turn first). With an empty queue it is swallowed.
+        if matches!(key.code, KeyCode::Char('k' | 'K'))
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return match self.queue.pop_front() {
+                Some(front) => {
+                    self.queue_edit = None;
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.last_empty_enter = None;
+                    Action::ForceSend(front)
+                }
+                None => Action::None,
+            };
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -5455,7 +5506,7 @@ impl App {
                     if passthrough {
                         return Action::Submit(draft);
                     }
-                    self.queue.push_back(draft);
+                    self.queue.push_back(draft.into());
                     return Action::None;
                 }
                 if self.input.trim().is_empty() && self.attached_images.is_empty() {
@@ -5469,14 +5520,17 @@ impl App {
                         self.last_empty_enter = None;
                         self.queue_edit = None;
                         let front = self.queue.pop_front().expect("non-empty checked");
+                        if front.voice_origin {
+                            return Action::SubmitVoice(front);
+                        }
                         if front.trim_start().starts_with('/') {
-                            return Action::Submit(front);
+                            return Action::Submit(front.text);
                         }
                         let images = self.attached_images.clone();
                         if self.pending_rewind.is_none() || front.starts_with('!') {
                             self.begin_turn_with_images(&front, &images);
                         }
-                        return Action::Submit(front);
+                        return Action::Submit(front.text);
                     }
                     return Action::None;
                 }
@@ -10394,9 +10448,9 @@ fn apply_pending_rewind(
 
 fn defer_busy_force_send(
     app: &mut App,
-    text: String,
-    pending_submit: &mut Option<String>,
-    force_pending: &mut Option<String>,
+    text: Submission,
+    pending_submit: &mut Option<Submission>,
+    force_pending: &mut Option<Submission>,
 ) {
     if let Some((_, cancelled)) = &mut app.cron_starting {
         *cancelled = true;
@@ -10417,10 +10471,10 @@ fn force_resubmit_text(
     app: &mut App,
     ctx: &ChatContext,
     session_override: &Option<String>,
-    text: &str,
+    text: &Submission,
 ) -> String {
-    if text.trim_start().starts_with('/') {
-        return text.to_owned();
+    if text.is_command() {
+        return text.text.clone();
     }
     let original = app.last_user_text.clone();
     if !original.is_empty() {
@@ -10445,7 +10499,7 @@ fn force_resubmit_text(
         }
         app.trim_last_exchange(&original);
     }
-    text.to_owned()
+    text.text.clone()
 }
 
 /// Fresh session id for `/new` (time-derived, no registry needed).
@@ -16037,14 +16091,11 @@ fn consume_once_after_turn(
 
 /// Whether a real (non-slash) user message is already waiting
 /// — driver continuations never jump ahead of one.
-fn queue_has_real_message(app: &App, pending_submit: &Option<String>) -> bool {
+fn queue_has_real_message(app: &App, pending_submit: &Option<Submission>) -> bool {
     pending_submit
         .as_ref()
-        .is_some_and(|text| !text.trim_start().starts_with('/'))
-        || app
-            .queue
-            .iter()
-            .any(|text| !text.trim_start().starts_with('/'))
+        .is_some_and(|text| !text.is_command())
+        || app.queue.iter().any(|text| !text.is_command())
 }
 
 /// Record a completed turn on the loop row (best-effort:
@@ -25610,17 +25661,17 @@ enum WakeApply {
 
 fn apply_wake_transcript(
     app: &mut App,
-    pending_submit: &mut Option<String>,
+    pending_submit: &mut Option<Submission>,
     text: String,
 ) -> WakeApply {
     if app.is_busy() {
         return WakeApply::IgnoredBusy;
     }
     if pending_submit.is_none() {
-        *pending_submit = Some(text);
+        *pending_submit = Some(text.into());
         WakeApply::SubmitQueued
     } else {
-        app.queue.push_back(text);
+        app.queue.push_back(text.into());
         WakeApply::QueuedBehindPending
     }
 }
@@ -25664,25 +25715,23 @@ fn voice_off_notice() -> String {
 }
 
 /// Full voice shutdown (S20): flags off, capture cancelled and
-/// joined, pending voice origin and chained state cleared. Used
+/// joined, playback and chained state cleared. Used
 /// by `/voice off`, the stop phrase, and TUI quit.
 fn disable_voice(app: &mut App) {
     app.voice.stop_playback();
     app.voice.disable();
     app.voice_ui.clear();
-    app.voice_origin_pending = false;
     app.voice_origin_in_flight = false;
     app.barge_turn_generation = None;
 }
 
 /// Abort voice for a session/profile switch (S20): the capture
 /// is cancelled (generation fence makes late events stale) and
-/// pending voice origin clears, but the enabled/TTS policy
+/// playback stops, but the enabled/TTS policy
 /// survives into the new session.
 fn abort_voice(app: &mut App) {
     app.voice.cancel();
     app.voice_ui.clear();
-    app.voice_origin_pending = false;
     app.voice_origin_in_flight = false;
     app.barge_turn_generation = None;
 }
@@ -25760,7 +25809,6 @@ fn voice_command(app: &mut App, ctx: &ChatContext, arg: &str) {
                     app.voice_config = parsed;
                     app.voice.set_tts_enabled(app.voice_config.auto_tts);
                     app.voice_ui.clear();
-                    app.voice_origin_pending = false;
                     app.voice_origin_in_flight = false;
                     app.barge_turn_generation = None;
                     let mut lines = vec![format!(
@@ -25905,24 +25953,21 @@ fn toggle_voice_capture(app: &mut App) {
 /// Append one draft-mode transcript at the cursor with exactly
 /// one separating space (none on an empty or space-ended draft).
 fn append_voice_draft(app: &mut App, text: &str) {
-    let before = if app.draft_pastes.is_empty() {
-        None
-    } else {
-        Some(app.input.clone())
-    };
+    let insert_at = clamp_to_boundary(&app.input, app.cursor);
     let insert = if app.input.is_empty()
-        || app.cursor == 0
-        || app.input[..app.cursor].ends_with(char::is_whitespace)
+        || insert_at == 0
+        || app.input[..insert_at].ends_with(char::is_whitespace)
     {
         text.to_owned()
     } else {
         format!(" {text}")
     };
-    app.input.insert_str(app.cursor, &insert);
-    app.cursor += insert.len();
-    if let Some(prev) = before {
-        paste::shift_spans(&prev, &app.input, &mut app.draft_pastes);
+    if app.selection_domain == SelectionDomain::Composer {
+        app.clear_selection();
     }
+    app.input.insert_str(insert_at, &insert);
+    app.cursor = insert_at + insert.len();
+    paste::shift_for_insert(&mut app.draft_pastes, insert_at, insert.len());
     app.sync_completion();
 }
 
@@ -25949,7 +25994,7 @@ fn note_voice_silence(app: &mut App) -> VoiceApply {
 /// slash dispatch for voice-origin text.
 fn apply_voice_event(
     app: &mut App,
-    pending_submit: &mut Option<String>,
+    pending_submit: &mut Option<Submission>,
     event: voice_mode::VoiceEvent,
 ) -> VoiceApply {
     use voice_mode::VoiceEvent;
@@ -26055,12 +26100,11 @@ fn apply_voice_event(
                 voice_text::VoiceText::Submit(spoken) => {
                     app.voice_ui.note_speech();
                     app.voice_ui.begin_chained();
-                    app.voice_origin_pending = true;
                     if !app.is_busy() && pending_submit.is_none() {
-                        *pending_submit = Some(spoken);
+                        *pending_submit = Some(Submission::voice(spoken));
                         VoiceApply::SubmitScheduled
                     } else {
-                        app.queue.push_back(spoken);
+                        app.queue.push_back(Submission::voice(spoken));
                         VoiceApply::Queued
                     }
                 }
@@ -26232,8 +26276,8 @@ async fn run_loop<W: Write>(
     // Ctrl-K force-send text waiting for the cancelled turn's
     // result to arrive (its reply is suppressed, then the
     // drain resubmits this text).
-    let mut force_pending: Option<String> = None;
-    let mut pending_submit: Option<String> = None;
+    let mut force_pending: Option<Submission> = None;
+    let mut pending_submit: Option<Submission> = None;
     // `--once` model armed for the in-flight turn (set at spawn
     // sites; consumed when that turn's result lands).
     let mut turn_used_once = false;
@@ -26279,23 +26323,20 @@ async fn run_loop<W: Write>(
                 break;
             }
             if let Some(steer) = pending_steer.take() {
-                pending_submit = Some(resolve_steer(&mut app, ctx, &session_override, steer));
-                // The steer text replaces any voice-origin pending
-                // submit; its origin flag must not misattribute.
-                app.voice_origin_pending = false;
+                pending_submit =
+                    Some(resolve_steer(&mut app, ctx, &session_override, steer).into());
             }
             if pending_submit.is_none()
                 && let Some(forced) = force_pending.take()
             {
-                pending_submit = Some(force_resubmit_text(
-                    &mut app,
-                    ctx,
-                    &session_override,
-                    &forced,
-                ));
+                let text = force_resubmit_text(&mut app, ctx, &session_override, &forced);
+                pending_submit = Some(Submission {
+                    text,
+                    voice_origin: forced.voice_origin,
+                });
             }
             if pending_submit.is_none() {
-                pending_submit = app.dequeue_queued();
+                pending_submit = app.dequeue_submission();
             }
             let Some(text) = pending_submit.take() else {
                 break;
@@ -26303,7 +26344,7 @@ async fn run_loop<W: Write>(
             let trimmed = text.trim();
             // Voice-origin text is a prompt even when it starts
             // with '/': transcripts are never slash commands (S20).
-            if trimmed.starts_with('/') && !app.voice_origin_pending {
+            if text.is_command() {
                 match dispatch_slash(
                     terminal,
                     &mut app,
@@ -26335,12 +26376,10 @@ async fn run_loop<W: Write>(
                 let images = app.take_attached_images();
                 match apply_pending_rewind(&mut app, ctx, &session_override, &text) {
                     RewindOutcome::Handled => {
-                        app.voice_origin_pending = false;
                         break;
                     }
                     RewindOutcome::Started | RewindOutcome::NotPending => {
-                        if app.voice_origin_pending {
-                            app.voice_origin_pending = false;
+                        if text.voice_origin {
                             app.voice_origin_in_flight = true;
                             arm_voice_barge_monitor(&mut app);
                         }
@@ -26534,7 +26573,9 @@ async fn run_loop<W: Write>(
                                         token.cancel();
                                     }
                                     app.push_system(&["[force-sending queued prompt]".to_owned()]);
-                                } else if text.trim_start().starts_with('/') {
+                                } else if text.voice_origin {
+                                    pending_submit = Some(text);
+                                } else if text.is_command() {
                                     match dispatch_slash(
                                         terminal,
                                         &mut app,
@@ -26584,6 +26625,9 @@ async fn run_loop<W: Write>(
                                     ));
                                     app.yolo = ctx.approvals.effective_yolo();
                                 }
+                            }
+                            Action::SubmitVoice(text) => {
+                                pending_submit = Some(text);
                             }
                             Action::Submit(text) => {
                                 let trimmed = text.trim();
@@ -26771,7 +26815,7 @@ async fn run_loop<W: Write>(
                     if let Some(prompt) = effect.enqueue
                         && pending_submit.is_none()
                     {
-                        pending_submit = Some(prompt);
+                        pending_submit = Some(prompt.into());
                     }
                 } else {
                     pending_loop_slash_complete = false;
@@ -26812,7 +26856,7 @@ async fn run_loop<W: Write>(
                             if let Some(prompt) = effect.enqueue
                                 && pending_submit.is_none()
                             {
-                                pending_submit = Some(prompt);
+                                pending_submit = Some(prompt.into());
                             }
                         }
                     }
@@ -27079,7 +27123,7 @@ async fn run_loop<W: Write>(
                                 app.push_system(&[
                                     "▶ Goal barrier lifted — resuming.".to_owned()
                                 ]);
-                                pending_submit = Some(prompt);
+                                pending_submit = Some(prompt.into());
                             }
                         }
                         if pending_submit.is_none() {
@@ -27095,7 +27139,7 @@ async fn run_loop<W: Write>(
                             ) {
                                 Some(LoopFireEffect::Fire { wakeup, claim }) => {
                                     active_tick_claim = Some(claim);
-                                    pending_submit = Some(wakeup);
+                                    pending_submit = Some(wakeup.into());
                                 }
                                 Some(LoopFireEffect::Slash { wakeup, claim }) => {
                                     match dispatch_slash(
@@ -27141,7 +27185,7 @@ async fn run_loop<W: Write>(
                                             if let Some(prompt) = effect.enqueue
                                                 && pending_submit.is_none()
                                             {
-                                                pending_submit = Some(prompt);
+                                                pending_submit = Some(prompt.into());
                                             }
                                         }
                                         SlashDispatch::Quit => break 'outer,
@@ -27333,7 +27377,7 @@ mod tests {
         // Fake wake source seam: transcripts arrive on the wake
         // channel exactly as the real listener sends them.
         let mut app = App::new("default");
-        let mut pending: Option<String> = None;
+        let mut pending: Option<Submission> = None;
         assert_eq!(
             apply_wake_transcript(&mut app, &mut pending, "book a flight".to_owned()),
             WakeApply::SubmitQueued
@@ -27348,7 +27392,7 @@ mod tests {
         // Busy turns ignore wake transcripts entirely.
         let mut busy = App::new("default");
         busy.begin_turn("in flight");
-        let mut pending_busy: Option<String> = None;
+        let mut pending_busy: Option<Submission> = None;
         assert_eq!(
             apply_wake_transcript(&mut busy, &mut pending_busy, "ignored".to_owned()),
             WakeApply::IgnoredBusy
@@ -27545,7 +27589,7 @@ mod tests {
         install_fake_voice(&mut app, dir.path());
         enable_fake_voice(&mut app, dir.path(), &ctx);
         let generation = app.voice.current_generation();
-        let mut pending: Option<String> = None;
+        let mut pending: Option<Submission> = None;
         assert_eq!(
             apply_voice_event(
                 &mut app,
@@ -27565,7 +27609,10 @@ mod tests {
             VoiceApply::SubmitScheduled
         );
         assert_eq!(pending.as_deref(), Some("/voice off please"));
-        assert!(app.voice_origin_pending, "voice-origin flag for S20b");
+        assert!(
+            pending.as_ref().is_some_and(|item| item.voice_origin),
+            "voice-origin flag for S20b"
+        );
         assert!(app.voice_ui.chained_active);
         // Two silent takes, then speech resets the counter; the
         // occupied submit slot queues the next spoken turn.
@@ -27624,7 +27671,7 @@ mod tests {
         install_fake_voice(&mut busy_app, dir.path());
         enable_fake_voice(&mut busy_app, dir.path(), &ctx);
         let busy_gen = busy_app.voice.current_generation();
-        let mut busy_pending: Option<String> = None;
+        let mut busy_pending: Option<Submission> = None;
         apply_voice_event(
             &mut busy_app,
             &mut busy_pending,
@@ -27648,7 +27695,7 @@ mod tests {
             &serde_json::json!({"voice": {"submit_mode": "draft"}}),
         );
         let draft_gen = draft_app.voice.current_generation();
-        let mut draft_pending: Option<String> = None;
+        let mut draft_pending: Option<Submission> = None;
         draft_app.input = "hello".to_owned();
         draft_app.cursor = 5;
         assert_eq!(
@@ -27674,7 +27721,7 @@ mod tests {
         install_fake_voice(&mut stop_app, dir.path());
         enable_fake_voice(&mut stop_app, dir.path(), &ctx);
         let stop_gen = stop_app.voice.current_generation();
-        let mut stop_pending: Option<String> = None;
+        let mut stop_pending: Option<Submission> = None;
         stop_app.input = "keep me".to_owned();
         stop_app.cursor = stop_app.input.len();
         assert_eq!(
@@ -27688,7 +27735,7 @@ mod tests {
         assert!(!stop_app.voice.is_enabled());
         assert_eq!(stop_pending, None);
         assert_eq!(stop_app.input(), "keep me");
-        assert!(!stop_app.voice_origin_pending);
+        assert!(stop_app.queue.is_empty());
     }
 
     #[test]
@@ -27699,7 +27746,7 @@ mod tests {
         install_fake_voice(&mut app, dir.path());
         enable_fake_voice(&mut app, dir.path(), &ctx);
         let generation = app.voice.current_generation();
-        let mut pending: Option<String> = None;
+        let mut pending: Option<Submission> = None;
 
         // No barge episode armed (typed-only turn / voice off
         // gate): the event is ignored and no token is touched.
@@ -27869,7 +27916,7 @@ mod tests {
         run_cmd(&mut app, &ctx, "/voice off");
         assert!(!app.voice.is_enabled());
         assert!(!app.voice.is_tts_enabled());
-        assert!(!app.voice_origin_pending && !app.voice_origin_in_flight);
+        assert!(!app.voice_origin_in_flight);
         assert!(joined(&app).contains("Voice mode off"));
     }
 
@@ -28030,9 +28077,9 @@ mod tests {
     /// seam until `pred` holds (15 s ceiling, like the S20 tests).
     fn s21_pump_until(
         app: &mut App,
-        pending: &mut Option<String>,
+        pending: &mut Option<Submission>,
         what: &str,
-        pred: impl Fn(&App, &Option<String>) -> bool,
+        pred: impl Fn(&App, &Option<Submission>) -> bool,
     ) {
         let deadline = Instant::now() + std::time::Duration::from_secs(15);
         while !pred(app, pending) {
@@ -28108,7 +28155,7 @@ mod tests {
         );
 
         // Ctrl+B starts the take; a second Ctrl+B stops it.
-        let mut pending: Option<String> = None;
+        let mut pending: Option<Submission> = None;
         assert_eq!(app.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
         toggle_voice_capture(&mut app);
         s21_pump_until(&mut app, &mut pending, "recording", |a, _| {
@@ -28125,13 +28172,15 @@ mod tests {
         gate.1.notify_all();
         s21_pump_until(&mut app, &mut pending, "transcript", |_, p| p.is_some());
         assert_eq!(pending.as_deref(), Some("spoken words"));
-        assert!(app.voice_origin_pending, "voice-origin flag for the turn");
+        assert!(
+            pending.as_ref().is_some_and(|item| item.voice_origin),
+            "voice-origin flag for the turn"
+        );
 
         // The transcript enters the normal prompt path (the
         // loop-top drain's voice-origin hand-off, then begin_turn).
         let text = pending.take().expect("scheduled transcript");
-        if app.voice_origin_pending {
-            app.voice_origin_pending = false;
+        if text.voice_origin {
             app.voice_origin_in_flight = true;
         }
         app.begin_turn(&text);
@@ -28221,7 +28270,7 @@ mod tests {
                 (*ctx.secrets).clone(),
             )
             .expect("fake voice probe");
-        let mut pending2: Option<String> = None;
+        let mut pending2: Option<Submission> = None;
         assert_eq!(app2.handle_key(ctrl('b')), Action::ToggleVoiceCapture);
         toggle_voice_capture(&mut app2);
         s21_pump_until(&mut app2, &mut pending2, "transcription entered", |a, _| {
@@ -28261,6 +28310,505 @@ mod tests {
             VoiceApply::IgnoredStale
         );
         assert_eq!(pending2, None);
+    }
+
+    #[test]
+    fn voice_bound_escape_beats_native_backtrack() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "voice:\n  record_key: alt+esc\n  beep_enabled: false\n",
+        )
+        .expect("seed voice alt+esc config");
+        let ctx = test_ctx(dir.path());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let fed = Arc::new(AtomicUsize::new(0));
+
+        let mut app = App::new("default");
+        app.voice = voice_mode::TuiVoice::with_seams(
+            s21_gated_factory(Arc::clone(&gate), Arc::clone(&fed)),
+            Arc::new(FakeVoiceSttDriver),
+            hermes_voice::VadConfig::default(),
+            dir.path().join("voice-takes"),
+        );
+        run_cmd(&mut app, &ctx, "/voice on");
+        assert!(app.voice.is_enabled());
+        assert_eq!(app.voice_config.record_key.label(), "Alt+Esc");
+        run_cmd(&mut app, &ctx, "/voice status");
+        assert!(joined(&app).contains("Alt+Esc"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/help");
+        assert!(joined(&app).contains("Alt+Esc"), "{}", joined(&app));
+
+        let alt_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT);
+        let plain_esc = key(KeyCode::Esc);
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        // Idle empty composer: Alt+Esc twice within DOUBLE_ESC_MS triggers
+        // voice capture instead of rewinding/double-Esc backtracking.
+        assert_eq!(
+            app.handle_key_at(alt_esc, at(0)),
+            Action::ToggleVoiceCapture
+        );
+        let mut pending: Option<Submission> = None;
+        toggle_voice_capture(&mut app);
+        s21_pump_until(&mut app, &mut pending, "alt+esc recording", |a, _| {
+            a.voice_ui.recording
+        });
+        s21_pump_until(&mut app, &mut pending, "frames fed", |_, _| {
+            fed.load(Ordering::SeqCst) >= 10
+        });
+        assert_eq!(
+            app.handle_key_at(alt_esc, at(100)),
+            Action::ToggleVoiceCapture
+        );
+        toggle_voice_capture(&mut app);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        s21_pump_until(&mut app, &mut pending, "transcript", |_, p| p.is_some());
+        assert_eq!(pending.as_deref(), Some("spoken words"));
+
+        // Plain Esc still behaves normally (double-Esc browses rewind).
+        assert_eq!(app.handle_key_at(plain_esc, at(200)), Action::None);
+        assert_eq!(app.handle_key_at(plain_esc, at(350)), Action::BrowseRewind);
+        // Plain Esc followed by Alt+Esc resets the double-Esc window.
+        assert_eq!(app.handle_key_at(plain_esc, at(500)), Action::None);
+        assert_eq!(
+            app.handle_key_at(alt_esc, at(600)),
+            Action::ToggleVoiceCapture
+        );
+        assert_eq!(app.handle_key_at(plain_esc, at(700)), Action::None);
+
+        // Busy turn: Alt+Esc twice toggles voice and never interrupts.
+        app.begin_turn("busy prompt");
+        assert!(app.is_busy());
+        assert_eq!(
+            app.handle_key_at(alt_esc, at(1000)),
+            Action::ToggleVoiceCapture
+        );
+        assert_eq!(
+            app.handle_key_at(alt_esc, at(1100)),
+            Action::ToggleVoiceCapture
+        );
+        assert!(app.is_busy(), "Alt+Esc must not interrupt a busy turn");
+        // Plain Esc twice while busy still interrupts.
+        assert_eq!(app.handle_key_at(plain_esc, at(1200)), Action::None);
+        assert_eq!(app.handle_key_at(plain_esc, at(1300)), Action::Interrupt);
+        app.append_reply("done");
+        assert!(!app.is_busy());
+
+        // Idle detail_focus does not swallow Alt+Esc; plain Esc still clears it.
+        app.detail_focus = Some(DetailRowId::Stored(0));
+        assert_eq!(
+            app.handle_key_at(alt_esc, at(1500)),
+            Action::ToggleVoiceCapture
+        );
+        assert_eq!(
+            app.detail_focus,
+            Some(DetailRowId::Stored(0)),
+            "Alt+Esc must not be swallowed by detail_focus"
+        );
+        assert_eq!(app.handle_key_at(plain_esc, at(1600)), Action::None);
+        assert_eq!(
+            app.detail_focus, None,
+            "plain Esc still clears detail_focus"
+        );
+
+        // queue_edit does not swallow Alt+Esc; plain Esc still cancels it.
+        app.queue.push_back("queued draft".to_owned().into());
+        app.cycle_queue_edit(-1);
+        assert_eq!(app.queue_edit, Some(0));
+        assert_eq!(app.input(), "queued draft");
+        assert_eq!(
+            app.handle_key_at(alt_esc, at(1700)),
+            Action::ToggleVoiceCapture
+        );
+        assert_eq!(
+            app.queue_edit,
+            Some(0),
+            "Alt+Esc must not be swallowed by queue_edit"
+        );
+        assert_eq!(app.input(), "queued draft");
+        assert_eq!(app.handle_key_at(plain_esc, at(1800)), Action::None);
+        assert_eq!(app.queue_edit, None, "plain Esc still cancels queue_edit");
+
+        // Modal owners (overlay, approval card) still win ahead of Alt+Esc.
+        app.overlay = Some(Overlay {
+            kind: OverlayKind::Model,
+            title: "picker".to_owned(),
+            items: vec![("a".to_owned(), "A".to_owned())],
+            selected: 0,
+            filter: String::new(),
+        });
+        assert_ne!(
+            app.handle_key_at(alt_esc, at(1900)),
+            Action::ToggleVoiceCapture
+        );
+        app.overlay = None;
+        let (mut card_app, mut rx) = app_with_card();
+        install_fake_voice(&mut card_app, dir.path());
+        card_app.voice_config = voice_mode::voice_config_from_config(
+            &serde_json::json!({"voice": {"record_key": "alt+esc"}}),
+        );
+        enable_fake_voice(&mut card_app, dir.path(), &ctx);
+        assert_ne!(
+            card_app.handle_key_at(alt_esc, at(1950)),
+            Action::ToggleVoiceCapture
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(ApprovalChoice::Deny(None))),
+            "approval modal owns Esc ahead of voice"
+        );
+
+        // Shift+Tab and Ctrl+O follow their normal rules when unbound.
+        assert_eq!(app.handle_key_at(shift_tab, at(2000)), Action::ToggleYolo);
+        assert_eq!(
+            app.handle_key_at(ctrl('o'), at(2100)),
+            Action::OpenModelPicker
+        );
+
+        // Reload re-binds and advertises the updated key.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "voice:\n  record_key: ctrl+alt+escape\n",
+        )
+        .expect("rewrite voice record_key");
+        run_cmd(&mut app, &ctx, "/reload");
+        assert_eq!(app.voice_config.record_key.label(), "Ctrl+Alt+Esc");
+        assert_ne!(
+            app.handle_key_at(alt_esc, at(2200)),
+            Action::ToggleVoiceCapture
+        );
+        let ctrl_alt_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert_eq!(
+            app.handle_key_at(ctrl_alt_esc, at(2300)),
+            Action::ToggleVoiceCapture
+        );
+        run_cmd(&mut app, &ctx, "/voice status");
+        assert!(joined(&app).contains("Ctrl+Alt+Esc"), "{}", joined(&app));
+        run_cmd(&mut app, &ctx, "/help");
+        assert!(joined(&app).contains("Ctrl+Alt+Esc"), "{}", joined(&app));
+
+        app.voice_config.record_key = voice_mode::RecordKey::Ctrl('k');
+        app.queue_enqueue("keep queued");
+        assert_eq!(
+            app.handle_key_at(ctrl('k'), at(2400)),
+            Action::ToggleVoiceCapture,
+            "a configured voice chord precedes the force-send shortcut"
+        );
+        assert_eq!(app.queue_len(), 2, "voice key must not pop a queued draft");
+    }
+
+    #[test]
+    fn voice_draft_preserves_paste_metadata() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = test_ctx(dir.path());
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let sink_shared = Arc::new(S21SinkShared {
+            fake: Mutex::new(hermes_voice::FakeSink::new()),
+            released: AtomicBool::new(false),
+        });
+        let samples: Vec<i16> = (0..480 * 2).map(|i| ((i % 7) as i16) * 100 - 300).collect();
+
+        let mut app = App::new("default");
+        install_fake_voice(&mut app, dir.path());
+        app.voice_config = voice_mode::voice_config_from_config(&serde_json::json!({
+            "voice": {
+                "submit_mode": "draft",
+                "auto_tts": true,
+                "auto_tts_mode": "voice_only",
+                "beep_enabled": false,
+            }
+        }));
+        app.voice
+            .enable(
+                dir.path().to_path_buf(),
+                serde_json::json!({
+                    "voice": {
+                        "submit_mode": "draft",
+                        "auto_tts": true,
+                        "auto_tts_mode": "voice_only",
+                        "beep_enabled": false,
+                    }
+                }),
+                (*ctx.secrets).clone(),
+            )
+            .expect("fake voice probe");
+        app.voice.set_tts_enabled(true);
+        app.voice.set_playback_seams(
+            Arc::new(S21TerminalTts {
+                calls: Arc::clone(&tts_calls),
+                samples,
+            }),
+            {
+                let shared = Arc::clone(&sink_shared);
+                Arc::new(move || {
+                    Ok(Box::new(S21SharedSink {
+                        shared: Arc::clone(&shared),
+                    })
+                        as Box<dyn hermes_voice::Playback + Send>)
+                }) as voice_mode::SinkFactory
+            },
+        );
+
+        // Insert a collapsible 5-line paste span into the composer.
+        let paste = "alpha-head-1\nbeta-line-2\ngamma-mid-3\ndelta-line-4\nomega-tail-5";
+        handle_paste_text(&mut app, paste);
+        assert_eq!(app.draft_pastes.len(), 1);
+        let orig_label = app.draft_pastes[0].label.clone();
+        assert_eq!(app.draft_pastes[0].range, 0..paste.len());
+        assert!(!app.draft_pastes[0].expanded);
+
+        // Position cursor at 0 with an active composer selection and insert a
+        // voice draft whose text matches the paste's exact leading boundary
+        // characters ("alpha-head-1"). Exact-offset shifting must preserve the
+        // folded span without absorbing the voice text or opening the chip,
+        // and must clear the composer selection.
+        app.cursor = 0;
+        app.selection_domain = SelectionDomain::Composer;
+        app.selection = Some(TextSelection { anchor: 0, head: 5 });
+        let generation = app.voice.current_generation();
+        let mut pending: Option<Submission> = None;
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "alpha-head-1".to_owned()),
+            ),
+            VoiceApply::Draft
+        );
+        assert!(
+            app.selection.is_none(),
+            "composer selection cleared on voice draft insert"
+        );
+        let expected_after_prefix = format!("alpha-head-1{paste}");
+        assert_eq!(app.input(), expected_after_prefix);
+        assert_eq!(app.draft_pastes.len(), 1);
+        let prefix_len = "alpha-head-1".len();
+        assert_eq!(
+            app.draft_pastes[0].range,
+            prefix_len..prefix_len + paste.len(),
+            "paste span must shift cleanly past leading voice draft"
+        );
+        assert!(
+            !app.draft_pastes[0].expanded,
+            "folded paste chip must stay folded"
+        );
+        assert_eq!(app.draft_pastes[0].label, orig_label);
+        assert_eq!(&app.input()[app.draft_pastes[0].range.clone()], paste);
+
+        // Now append a voice draft at the end of the folded paste overlapping
+        // its trailing boundary characters ("omega-tail-5"), while a transcript
+        // selection is active (transcript selection must not be disturbed).
+        app.cursor = app.input.len();
+        app.selection_domain = SelectionDomain::Transcript;
+        app.selection = Some(TextSelection { anchor: 0, head: 3 });
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "omega-tail-5".to_owned()),
+            ),
+            VoiceApply::Draft
+        );
+        assert!(
+            app.selection.is_some(),
+            "transcript selection untouched by draft insert"
+        );
+        assert_eq!(app.input(), format!("alpha-head-1{paste} omega-tail-5"));
+        assert_eq!(app.draft_pastes.len(), 1);
+        assert_eq!(
+            app.draft_pastes[0].range,
+            prefix_len..prefix_len + paste.len()
+        );
+        assert!(!app.draft_pastes[0].expanded);
+        assert_eq!(&app.input()[app.draft_pastes[0].range.clone()], paste);
+
+        // Direct-mode voice transcript starting with `/help` cannot invoke a
+        // slash command: it schedules as voice-origin prompt text and the
+        // loop-top slash guard rejects slash dispatch.
+        app.voice_config.submit_mode_draft = false;
+        let transcript_len_before = app.transcript().len();
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "/help".to_owned()),
+            ),
+            VoiceApply::SubmitScheduled
+        );
+        assert_eq!(pending.as_deref(), Some("/help"));
+        assert!(pending.as_ref().is_some_and(|item| item.voice_origin));
+        let would_dispatch_slash = pending.as_ref().is_some_and(Submission::is_command);
+        assert!(
+            !would_dispatch_slash,
+            "direct-mode voice transcript starting with /help must never dispatch as slash"
+        );
+        assert_eq!(app.transcript().len(), transcript_len_before);
+
+        // Queue a voice result from the active session, switch UI session,
+        // then deliver the stale result: it neither inserts nor speaks.
+        pending = None;
+        app.input.clear();
+        app.cursor = 0;
+        app.draft_pastes.clear();
+        app.voice_config.submit_mode_draft = true;
+        let stale_gen = app.voice.current_generation();
+        let queued_draft_event = voice_mode::VoiceEvent::Transcript(
+            stale_gen,
+            "stale draft from old session".to_owned(),
+        );
+        let queued_direct_event =
+            voice_mode::VoiceEvent::Transcript(stale_gen, "stale turn from old session".to_owned());
+
+        let mut session_override = None;
+        switch_ui_session(&mut app, &mut session_override, "next-session");
+        assert!(
+            app.voice.current_generation() > stale_gen,
+            "session switch bumps voice generation"
+        );
+        assert!(pending.is_none());
+        assert!(!app.voice_origin_in_flight);
+
+        assert_eq!(
+            apply_voice_event(&mut app, &mut pending, queued_draft_event),
+            VoiceApply::IgnoredStale
+        );
+        assert_eq!(
+            app.input(),
+            "",
+            "stale result must not insert into composer"
+        );
+        app.voice_config.submit_mode_draft = false;
+        assert_eq!(
+            apply_voice_event(&mut app, &mut pending, queued_direct_event),
+            VoiceApply::IgnoredStale
+        );
+        assert_eq!(pending, None, "stale result must not schedule a turn");
+        assert_eq!(app.queue_len(), 0);
+        assert!(
+            !app.voice
+                .speak_reply(Some("old answer"), app.voice_origin_in_flight, false),
+            "stale session must not speak a reply"
+        );
+        assert_eq!(
+            tts_calls.load(Ordering::SeqCst),
+            0,
+            "stale result must never synthesize TTS"
+        );
+    }
+
+    #[test]
+    fn voice_queue_origin_follows_each_occurrence() {
+        let mut app = App::new("default");
+        app.begin_turn("current turn");
+        assert!(app.queue_enqueue("/help"));
+        let generation = app.voice.current_generation();
+        let mut pending = None;
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "/help".to_owned()),
+            ),
+            VoiceApply::Queued
+        );
+        assert!(
+            app.queue.front().is_some_and(Submission::is_command),
+            "a queued transcript must not relabel an earlier typed submission"
+        );
+        app.append_reply("done");
+        let typed = app.dequeue_submission().expect("typed submission");
+        assert_eq!(&*typed, "/help");
+        assert!(typed.is_command(), "typed slash text remains a command");
+        assert!(!typed.voice_origin, "typed command keeps its origin");
+        let spoken = app.dequeue_submission().expect("spoken submission");
+        assert_eq!(&*spoken, "/help");
+        assert!(!spoken.is_command(), "spoken slash text stays literal");
+        assert!(spoken.voice_origin, "spoken command stays literal text");
+
+        assert!(app.queue_enqueue("typed first"));
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "/voice off".to_owned()),
+            ),
+            VoiceApply::SubmitScheduled
+        );
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "/help".to_owned()),
+            ),
+            VoiceApply::Queued
+        );
+        assert!(app.queue_enqueue("typed last"));
+        assert!(app.queue_move(1, 0));
+        assert!(app.queue_remove(1));
+        let moved = app.dequeue_submission().expect("moved voice input");
+        assert_eq!(&*moved, "/help");
+        assert!(moved.voice_origin, "moving a take preserves its origin");
+        let last = app.dequeue_submission().expect("remaining typed input");
+        assert_eq!(&*last, "typed last");
+        assert!(!last.voice_origin, "removing a row leaves no stale origin");
+    }
+
+    #[test]
+    fn voice_submission_survives_force_send_and_mode_changes() {
+        let mut app = App::new("default");
+        app.begin_turn("current turn");
+        let generation = app.voice.current_generation();
+        let mut pending = Some("typed pending".to_owned().into());
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "/help".to_owned()),
+            ),
+            VoiceApply::Queued
+        );
+        let Action::ForceSend(forced) = app.handle_key(ctrl('k')) else {
+            panic!("Ctrl+K force-sends the queued take");
+        };
+        let mut force_pending = None;
+        defer_busy_force_send(&mut app, forced, &mut pending, &mut force_pending);
+        assert_eq!(pending.as_deref(), Some("typed pending"));
+        disable_voice(&mut app);
+        let forced = force_pending.expect("force-send waits for interrupted turn");
+        assert!(
+            !forced.is_command(),
+            "voice off cannot turn speech into a command"
+        );
+        assert!(queue_has_real_message(&app, &Some(forced.clone())));
+
+        app.append_reply("done");
+        app.queue.push_back(forced.clone());
+        assert!(app.queue_replace(0, "/help"));
+        assert!(app.cycle_queue_edit(-1));
+        let Action::SubmitVoice(edited) = app.handle_key(key(KeyCode::Enter)) else {
+            panic!("submitting an edited take keeps its voice origin");
+        };
+        assert!(!edited.is_command());
+        assert!(!app.is_busy(), "the loop drain starts the voice turn");
+
+        app.queue.push_back(forced);
+        let now = Instant::now();
+        assert_eq!(app.handle_key_at(key(KeyCode::Enter), now), Action::None);
+        let Action::SubmitVoice(submitted) =
+            app.handle_key_at(key(KeyCode::Enter), now + Duration::from_millis(100))
+        else {
+            panic!("double Enter keeps a queued take literal");
+        };
+        assert!(!submitted.is_command());
     }
 
     #[test]
@@ -28755,7 +29303,7 @@ mod tests {
         let Action::ForceSend(text) = app.handle_key(ctrl('k')) else {
             panic!("Ctrl+K must force-send the queued draft");
         };
-        let mut pending_submit = Some("already pending".to_owned());
+        let mut pending_submit = Some("already pending".to_owned().into());
         let mut force_pending = None;
         defer_busy_force_send(&mut app, text, &mut pending_submit, &mut force_pending);
 
@@ -35053,7 +35601,7 @@ mod tests {
         // Foreground composer and queue stay intact across
         // admission and delivery.
         app.input = "draft in progress".to_owned();
-        app.queue.push_back("queued prompt".to_owned());
+        app.queue.push_back("queued prompt".to_owned().into());
         let task_id =
             admit_bg_prompt(&mut app, &ctx, "test-session", "do the thing").expect("admit");
         assert_eq!(task_id, "bg1");
@@ -35986,16 +36534,16 @@ mod tests {
         // queued draft first so the front is unambiguous).
         assert!(matches!(
             app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
-            Action::ForceSend(ref text) if text == "/model gpt-4o"
+            Action::ForceSend(ref text) if text.text == "/model gpt-4o"
         ));
-        app.queue.push_back("front draft".to_owned());
+        app.queue.push_back("front draft".to_owned().into());
         assert!(matches!(
             app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
-            Action::ForceSend(ref text) if text == "front draft"
+            Action::ForceSend(ref text) if text.text == "front draft"
         ));
         // Idle double-Enter dispatches the queued front draft.
         let mut idle = App::new("default");
-        idle.queue.push_back("queued one".to_owned());
+        idle.queue.push_back("queued one".to_owned().into());
         assert!(matches!(
             idle.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             Action::None
@@ -36011,7 +36559,7 @@ mod tests {
     fn queue_preview_window_math() {
         let mut app = App::new("default");
         for i in 1..=5 {
-            app.queue.push_back(format!("draft {i}"));
+            app.queue.push_back(format!("draft {i}").into());
         }
         app.queue_edit = Some(0);
         let lines = queue_preview_lines(&app, 80);
