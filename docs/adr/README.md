@@ -10,5 +10,6 @@
 | [0006](0006-bind-bridge-proof-to-the-connection.md) | Bind WhatsApp proof and authentication to one connection | Accepted 2026-12-27 |
 | [0007](0007-persistent-reasoning.md) | Resolve persistent reasoning at the Responses endpoint | Accepted 2026-12-27 |
 | [0008](0008-usage-window-and-voice.md) | Keep billing choices with the profile and voice credential | Accepted 2026-12-28 |
+| [0009](0009-profile-provider-health.md) | Bind provider health to the served profile | Accepted 2026-12-28 |
 
 Numbered, never edited after acceptance; a later decision supersedes an earlier one.

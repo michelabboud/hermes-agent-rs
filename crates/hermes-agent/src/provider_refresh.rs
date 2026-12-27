@@ -646,6 +646,12 @@ fn abandoned_error(provider: Provider) -> TransportError {
     ))
 }
 
+fn xai_login_changed() -> TransportError {
+    TransportError::Provider(
+        "xAI OAuth login changed during renewal. Retry the turn with the current login.".to_owned(),
+    )
+}
+
 fn absent_error(provider: Provider) -> TransportError {
     TransportError::Transport(format!(
         "{} OAuth login is not connected",
@@ -805,6 +811,11 @@ where
     let forced = rejected
         .as_deref()
         .is_some_and(|token| token == snapshot.access);
+    // A different opaque xAI login cannot be attributed to the account
+    // which sent the rejected request. Never spend or return its grant.
+    if provider == Provider::Xai && rejected.is_some() && !forced {
+        return Err(xai_login_changed());
+    }
     if !forced && !refresh_due(provider, &snapshot.row, &snapshot.access, now) {
         return Ok(serve(&snapshot, provider));
     }
@@ -853,7 +864,17 @@ where
                     )
                 }
                 .map_err(|_| busy_error(provider))?;
-                install(
+                let mut access_drifted = false;
+                if provider == Provider::Xai && forced {
+                    let latest = load(&install_home, None, provider)
+                        .map_err(|error| disk_error(provider, &error))?
+                        .ok_or_else(|| absent_error(provider))?;
+                    access_drifted = latest.access != snapshot.access;
+                    if latest.grant != snapshot.grant {
+                        return Err(xai_login_changed());
+                    }
+                }
+                let installed = install(
                     &install_home,
                     install_qwen.as_deref(),
                     provider,
@@ -861,7 +882,13 @@ where
                     reply,
                     install_now,
                 )
-                .map_err(|error| disk_error(provider, &error))
+                .map_err(|error| disk_error(provider, &error))?;
+                // Keep a rotated single-use grant on the same login, but
+                // never replay this request after an opaque access change.
+                if access_drifted {
+                    return Err(xai_login_changed());
+                }
+                Ok(installed)
             })
             .await
             .map_err(|_| abandoned_error(provider))??;
@@ -1771,6 +1798,107 @@ mod tests {
             "q",
             NOW
         ));
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_xai_refuses_a_replaced_login_before_or_during_exchange() {
+        for during in [false, true] {
+            let temp = tempfile::tempdir().expect("profile");
+            let mut replacement = roundtrip_fixture();
+            replacement["providers"]["xai-oauth"]["tokens"] = serde_json::json!({
+                "access_token": "other-opaque-login", "refresh_token": "other-grant"
+            });
+            write_auth(temp.path(), &roundtrip_fixture());
+            if !during {
+                write_auth(temp.path(), &replacement);
+            }
+            let home = temp.path().to_owned();
+            let changed = replacement.clone();
+            let result = current_with(
+                temp.path(),
+                None,
+                Provider::Xai,
+                Some("xai-access-old"),
+                move |_| async move {
+                    assert!(during, "a changed login must not be refreshed");
+                    write_auth(&home, &changed);
+                    Ok(roundtrip_reply(
+                        "rotated-access",
+                        Some("rotated-grant"),
+                        serde_json::json!({}),
+                    ))
+                },
+            )
+            .await;
+            assert!(
+                matches!(result,Err(TransportError::Provider(ref msg)) if msg.contains("login changed") && !msg.contains("opaque")),
+                "must refuse the other account"
+            );
+            assert_eq!(
+                read_auth_file(temp.path()).expect("read"),
+                Some(replacement)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_xai_keeps_same_grant_rotation_without_replaying_changed_access() {
+        let temp = tempfile::tempdir().expect("profile");
+        write_auth(temp.path(), &roundtrip_fixture());
+        let home = temp.path().to_owned();
+        let result = current_with(
+            temp.path(),
+            None,
+            Provider::Xai,
+            Some("xai-access-old"),
+            move |_| async move {
+                let mut updated = roundtrip_fixture();
+                updated["providers"]["xai-oauth"]["tokens"]["access_token"] =
+                    serde_json::json!("other-access");
+                write_auth(&home, &updated);
+                Ok(roundtrip_reply(
+                    "rotated-access",
+                    Some("rotated-grant"),
+                    serde_json::json!({}),
+                ))
+            },
+        )
+        .await;
+        assert!(
+            matches!(result,Err(TransportError::Provider(ref msg)) if msg.contains("login changed"))
+        );
+        let saved = load(temp.path(), None, Provider::Xai)
+            .expect("load")
+            .expect("login");
+        assert_eq!(saved.grant.as_deref(), Some("rotated-grant"));
+        assert_eq!(saved.access, "other-access");
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_xai_opaque_matching_login_rotates_once() {
+        let temp = tempfile::tempdir().expect("profile");
+        write_auth(temp.path(), &roundtrip_fixture());
+        let result = current_with(
+            temp.path(),
+            None,
+            Provider::Xai,
+            Some("xai-access-old"),
+            move |input| async move {
+                assert_eq!(input.grant, "xai-grant-old");
+                Ok(roundtrip_reply(
+                    "rotated-access",
+                    Some("rotated-grant"),
+                    serde_json::json!({}),
+                ))
+            },
+        )
+        .await
+        .expect("matching login");
+        assert_eq!(result.access, "rotated-access");
+        let saved = load(temp.path(), None, Provider::Xai)
+            .expect("load")
+            .expect("login");
+        assert_eq!(saved.grant.as_deref(), Some("rotated-grant"));
     }
 
     #[tokio::test]

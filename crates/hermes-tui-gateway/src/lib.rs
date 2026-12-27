@@ -3,7 +3,7 @@
 //!
 //! The crate owns the JSON-RPC surface only: a dispatch table keyed by
 //! method name covering the full upstream inventory (59 canonical
-//! `hermes-gateway-v1` methods plus 268 legacy methods, extracted from
+//! `hermes-gateway-v1` methods plus 270 legacy methods, extracted from
 //! `~/projects/hermes-agent/tui_gateway/contracts/` — see
 //! [`inventory`]), [`AppState`] session/prompt state, the server-request
 //! (SRQ) modal queue, and bounded per-session replay rings with
@@ -15,7 +15,9 @@
 //! in production), cancel/interrupt,
 //! SRQ answering (`request.answer`, `clarify.lock`/`respond`,
 //! `approval.respond`, and `srq-*` response frames), and replay fetch
-//! (`session.events.since` / `session.events.stats`). Every other
+//! (`session.events.since` / `session.events.stats`), and profile-bound
+//! `provider.auth.status` / `provider.auth.refresh` with requester-only
+//! `provider.auth.changed` notifications. Every other
 //! inventoried method answers `-32601` with `data.not_implemented`.
 //!
 //! Hard constraints honored: this crate opens no database file — all
@@ -35,6 +37,7 @@ pub use inventory::{
     resolve_alias,
 };
 pub use server::{ServeError, bind_addr_from_env, router, serve};
+pub use state::provider_auth::ProviderAuthBackend;
 pub use state::{
     AppState, ClosureResponder, Config, EchoResponder, ReplayPage, Responder, RpcError,
     SessionState,

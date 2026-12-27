@@ -21836,6 +21836,37 @@ fn tui_gateway_profile_meta(profile_home: &Path) -> (String, String, Vec<String>
     (description, display_name, previous_names)
 }
 
+/// The gateway invokes these synchronous callbacks from blocking workers.
+/// Reuse the server runtime so an in-flight rotation can finish on disconnect.
+struct GatewayProviderHealth {
+    runtime: tokio::runtime::Handle,
+    monitor: hermes_agent::auth_health::ProviderAuthMonitor,
+}
+
+impl hermes_tui_gateway::ProviderAuthBackend for GatewayProviderHealth {
+    fn snapshot(&self) -> Result<Vec<serde_json::Value>, String> {
+        self.runtime.block_on(self.monitor.snapshot())
+    }
+
+    fn refresh(&self, provider: &str) -> Result<serde_json::Value, String> {
+        self.runtime.block_on(self.monitor.refresh(provider))
+    }
+}
+
+fn bind_provider_health(
+    state: hermes_tui_gateway::AppState,
+    home: PathBuf,
+    profile: String,
+) -> hermes_tui_gateway::AppState {
+    let backend = GatewayProviderHealth {
+        runtime: tokio::runtime::Handle::current(),
+        monitor: hermes_agent::auth_health::ProviderAuthMonitor::new(home, profile.clone()),
+    };
+    state
+        .with_profile(profile)
+        .with_provider_auth_backend(Arc::new(backend))
+}
+
 /// Verified profile descriptor served by `tui-gateway`'s
 /// `profiles.list`. Omits `install_id` because daemon `/api/status`
 /// does not publish one today.
@@ -24748,7 +24779,11 @@ async fn main() -> ExitCode {
                 .with_desktop(move |io, session_id, prompt| desktop.run(io, session_id, prompt))
                 .with_session_end(move |session_id| ended_hosts.expire(session_id))
                 .with_served_profile(served_profile);
-                Ok(hermes_tui_gateway::AppState::new(Arc::new(responder)).with_profile(profile))
+                Ok(bind_provider_health(
+                    hermes_tui_gateway::AppState::new(Arc::new(responder)),
+                    paths.profile_home.clone(),
+                    profile,
+                ))
             })();
             match startup {
                 Err(error) => {
@@ -25609,6 +25644,35 @@ async fn serve_acp_stdio(server: hermes_acp::AcpServer) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_auth_gateway_reports_only_the_bound_profile() {
+        let home = tempfile::tempdir().expect("isolated profile");
+        let state = bind_provider_health(
+            hermes_tui_gateway::AppState::with_echo(),
+            home.path().to_owned(),
+            "work".to_owned(),
+        );
+        let reply = tokio::task::spawn_blocking(move || {
+            let request = |profile| {
+                serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "method":"provider.auth.status",
+                    "params":{"profile":profile}
+                })
+            };
+            let denied =
+                hermes_tui_gateway::dispatch_value(&state, &request("other")).expect("error");
+            assert_eq!(denied["error"]["code"], -32602);
+            hermes_tui_gateway::dispatch_value(&state, &request("work")).expect("reply")
+        })
+        .await
+        .expect("worker");
+        let providers = reply["result"]["providers"]
+            .as_array()
+            .expect("health snapshot");
+        assert!(providers.is_empty(), "absent logins must not appear");
+        assert!(!home.path().join("auth.json").exists());
+    }
 
     pub(super) fn seed_config_recovery(home: &Path, previous: &str, interrupted: Option<&str>) {
         std::fs::write(home.join("config.yaml.hermes-bak"), previous).expect("previous config");

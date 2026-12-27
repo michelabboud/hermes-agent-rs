@@ -1873,6 +1873,13 @@ impl CodexRefreshingTransport {
         model: String,
         native_web_search: bool,
     ) -> Self {
+        let inner = crate::provider_refresh_transport::watch_login(
+            inner,
+            &profile_home,
+            "openai-codex",
+            &access_token,
+        );
+        let owner = profile_home.clone();
         let refresh: CodexRefreshFn = Arc::new(move || {
             let home = profile_home.clone();
             Box::pin(async move { refresh_codex_judge_key(&home).await })
@@ -1884,14 +1891,19 @@ impl CodexRefreshingTransport {
             model,
             refresh,
             rebuild: Arc::new(move |base_url, key, model| {
-                Arc::new(CodexTransport::with_profile_oauth(
-                    CodexConfig::new(
-                        base_url.to_owned(),
-                        Some(key.to_owned().into()),
-                        Some(model.to_owned()),
-                    )
-                    .with_native_web_search(native_web_search),
-                )) as Arc<dyn Transport>
+                crate::provider_refresh_transport::watch_login(
+                    Arc::new(CodexTransport::with_profile_oauth(
+                        CodexConfig::new(
+                            base_url.to_owned(),
+                            Some(key.to_owned().into()),
+                            Some(model.to_owned()),
+                        )
+                        .with_native_web_search(native_web_search),
+                    )) as Arc<dyn Transport>,
+                    &owner,
+                    "openai-codex",
+                    key,
+                )
             }),
             attempted: std::sync::atomic::AtomicBool::new(false),
         }
@@ -4080,7 +4092,12 @@ fn append_fallback_rungs(
                     candidate.secret.clone(),
                     &entry.model,
                 ) {
-                    Ok(transport) => Arc::new(transport) as Arc<dyn Transport>,
+                    Ok(transport) => crate::provider_refresh_transport::watch_login(
+                        Arc::new(transport),
+                        profile_home,
+                        "anthropic",
+                        &candidate.secret,
+                    ),
                     Err(_) => {
                         skipped.push(format!(
                             "{}/{}: Anthropic OAuth credential requires the \
@@ -4717,7 +4734,12 @@ pub fn make_transport_with_provider(
                         credential.secret.clone(),
                         model,
                     ) {
-                        Ok(transport) => Arc::new(transport),
+                        Ok(transport) => crate::provider_refresh_transport::watch_login(
+                            Arc::new(transport),
+                            profile_home,
+                            "anthropic",
+                            &credential.secret,
+                        ),
                         Err(_) => continue,
                     }
                 } else {

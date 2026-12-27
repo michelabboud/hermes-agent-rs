@@ -37,7 +37,7 @@ fn create_session(state: &AppState) -> String {
 #[test]
 fn inventory_counts_match_upstream() {
     assert_eq!(CANONICAL_METHODS.len(), 59);
-    assert_eq!(LEGACY_METHODS.len(), 268);
+    assert_eq!(LEGACY_METHODS.len(), 270);
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn every_inventoried_method_gets_a_well_formed_response() {
         .chain(LEGACY_METHODS.iter())
         .copied()
         .collect();
-    assert_eq!(methods.len(), 302);
+    assert_eq!(methods.len(), 304);
     for method in &methods {
         let reply = call(&state, json!(7), method, json!({}));
         assert_eq!(reply["jsonrpc"], "2.0", "{method}");

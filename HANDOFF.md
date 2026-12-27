@@ -1,8 +1,8 @@
 # Current handoff — 2026-12-28
 
 See [Plan 12 progress](docs/handoffs/2026-12-27-plan12.md).
-Plan 12A and 12B-1 through 12B-5 are checkpointed.
-Continue with 12B-6. The older instructions below are historical.
+Plan 12A and 12B-1 through 12B-6 are checkpointed.
+Continue with 12C-1. The older instructions below are historical.
 
 ---
 

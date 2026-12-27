@@ -207,6 +207,14 @@ fn dispatch_method(
         "client.hello" => client_hello(method, params, state),
         "runtime.describe" => runtime_describe(method, params, state),
         "profiles.list" => profiles_list(method, params, state),
+        "provider.auth.status" => {
+            reject_extra(method, params, &["profile"])?;
+            state.provider_auth_status(caller, params)
+        }
+        "provider.auth.refresh" => {
+            reject_extra(method, params, &["provider", "profile"])?;
+            state.provider_auth_refresh(caller, params)
+        }
         "session.create" => session_create(method, params, state, caller),
         "session.list" => session_list(method, params, state),
         "session.resume" => session_resume(method, params, state, caller),
@@ -1158,7 +1166,7 @@ mod tests {
     #[test]
     fn counts_match_upstream_registry() {
         assert_eq!(CANONICAL_METHODS.len(), 59);
-        assert_eq!(LEGACY_METHODS.len(), 268);
+        assert_eq!(LEGACY_METHODS.len(), 270);
         assert_eq!(SERVER_REQUEST_METHODS.len(), 20);
         for (alias, target) in METHOD_ALIASES {
             assert!(

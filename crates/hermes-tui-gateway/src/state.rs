@@ -9,6 +9,7 @@
 //! owns no database file; all state is in memory (hard constraint 1).
 
 pub mod connection_ops;
+pub mod provider_auth;
 pub mod vault;
 
 use crate::inventory::SERVER_REQUEST_METHODS;
@@ -709,6 +710,9 @@ struct PeerEntry {
     /// opted into live turn event delivery. Keeps synchronous
     /// in-process unit tests quiet on the peer channel.
     stream_events: bool,
+    /// Only native loopback peers or ticket-authenticated desktop peers may
+    /// access provider-auth RPCs; browser Origin peers stay on other methods.
+    provider_auth_allowed: bool,
     outbound: mpsc::Sender<String>,
     /// Set to `true` when `outbound` overflows so the socket writer
     /// closes cleanly and lets the client reconnect and replay.
@@ -823,6 +827,8 @@ pub struct AppState {
     epoch: String,
     profile: Option<String>,
     vault: Option<Arc<dyn vault::VaultRpcBackend>>,
+    pub(crate) provider_auth_slots: Arc<tokio::sync::Semaphore>,
+    provider_auth: Option<Arc<provider_auth::ProviderAuthRuntime>>,
 }
 
 fn now_epoch_seconds() -> f64 {
@@ -849,6 +855,8 @@ impl AppState {
             epoch: uuid::Uuid::new_v4().simple().to_string(),
             profile: None,
             vault: None,
+            provider_auth_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            provider_auth: None,
         }
     }
 
@@ -1996,7 +2004,7 @@ impl AppState {
     /// authenticated. Only an authenticated desktop upgrade may pass
     /// [`PeerKind::DesktopOperator`].
     pub fn register_peer_as(&self, kind: PeerKind) -> (PeerId, mpsc::Receiver<String>) {
-        let (peer, frames, _overflow_rx) = self.register_peer_streaming(kind, false);
+        let (peer, frames, _overflow_rx) = self.register_peer_streaming(kind, false, true);
         (peer, frames)
     }
 
@@ -2006,6 +2014,7 @@ impl AppState {
         &self,
         kind: PeerKind,
         stream_events: bool,
+        provider_auth_allowed: bool,
     ) -> (PeerId, mpsc::Receiver<String>, watch::Receiver<bool>) {
         let (outbound, frames) = mpsc::channel(PEER_OUTBOUND_CAPACITY);
         let (overflow, overflow_rx) = watch::channel(false);
@@ -2017,6 +2026,7 @@ impl AppState {
             PeerEntry {
                 kind,
                 stream_events,
+                provider_auth_allowed,
                 outbound,
                 overflow,
                 server_requests: HashSet::new(),
@@ -2053,6 +2063,7 @@ impl AppState {
             connection_ops::cancel_peer_ops_locked(&mut inner, peer);
             ended
         };
+        self.forget_provider_auth_peer(peer);
         // Outside the lock: the responder may tear down hosts.
         for session_id in ended {
             self.responder.desktop_session_ended(&session_id);
@@ -2841,7 +2852,7 @@ mod tests {
         assert_eq!(PEER_OUTBOUND_CAPACITY, 128);
         let state = AppState::with_echo();
         let (peer, _frames, overflow_rx) =
-            state.register_peer_streaming(PeerKind::DesktopOperator, true);
+            state.register_peer_streaming(PeerKind::DesktopOperator, true, true);
         for index in 0..PEER_OUTBOUND_CAPACITY {
             assert!(
                 state.emit_to_peer(peer, &json!({"n": index})),

@@ -3,6 +3,10 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.510 — 2026-12-28
+
+Scope OAuth health events to the served profile and bind xAI renewal to the rejected request.
+
 ## 0.19.509 — 2026-12-28
 
 Resolve voice models by credential, migrate schema 61 and retired xAI slots, and require opt-in for usage-window fallback.

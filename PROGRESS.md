@@ -1,10 +1,10 @@
 # Progress
 
-Last updated: 2026-12-28, version 0.19.509.
+Last updated: 2026-12-28, version 0.19.510.
 
 | Area | State |
 |---|---|
-| Plan 12 | 12A and 12B-1 through 12B-5 checkpointed. [Linux checks](docs/reviews/2026-12-28-plan12-checks.md). Next is 12B-6. |
+| Plan 12 | 12A and 12B checkpointed. [Linux checks](docs/reviews/2026-12-28-plan12-checks.md). Next is 12C-1. |
 | Port waves 0–12a | Done; per-wave record in the [README](README.md) |
 | Hardening pass after wave 12a | Done in 0.19.36; [review record](docs/reviews/2026-12-13-hardening-0.19.36.md) |
 | Fixes from the first live use | Done in 0.19.37; [review record](docs/reviews/2026-12-13-fixes-0.19.37.md) |

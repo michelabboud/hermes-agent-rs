@@ -181,6 +181,14 @@ pub fn router_with_bridge<C: Clock + 'static>(
     state: AppState,
     verifier: Option<Arc<TicketVerifier<C>>>,
 ) -> Router {
+    router_with_bridge_scope(state, verifier, false)
+}
+
+fn router_with_bridge_scope<C: Clock + 'static>(
+    state: AppState,
+    verifier: Option<Arc<TicketVerifier<C>>>,
+    local_listener: bool,
+) -> Router {
     let bridge = verifier.map(|verifier| -> Arc<BridgeVerifyFn> {
         Arc::new(move |token: &str| verify_desktop_ticket(&verifier, token))
     });
@@ -189,6 +197,7 @@ pub fn router_with_bridge<C: Clock + 'static>(
         .with_state(ServerState {
             app: Arc::new(state),
             bridge,
+            local_listener,
         })
 }
 
@@ -199,6 +208,7 @@ type BridgeVerifyFn = dyn Fn(&str) -> bool + Send + Sync;
 struct ServerState {
     app: SharedState,
     bridge: Option<Arc<BridgeVerifyFn>>,
+    local_listener: bool,
 }
 
 fn desktop_claims_allowed(claims: &TicketClaims) -> bool {
@@ -253,8 +263,10 @@ async fn ws_handler(
         Ok(kind) => kind,
         Err(status) => return status.into_response(),
     };
+    let provider_auth_allowed = peer_kind == PeerKind::DesktopOperator
+        || (server.local_listener && !headers.contains_key(axum::http::header::ORIGIN));
     let state = Arc::clone(&server.app);
-    ws.on_upgrade(move |socket| handle_socket(state, socket, peer_kind))
+    ws.on_upgrade(move |socket| handle_socket(state, socket, peer_kind, provider_auth_allowed))
 }
 
 /// Unregisters a connection however its handler exits, so desktop
@@ -274,11 +286,16 @@ impl Drop for PeerRegistration {
 /// outbound queue, replies to control requests without blocking on a
 /// running turn worker, and closes cleanly on outbound queue overflow
 /// so the client can reconnect and replay.
-async fn handle_socket(state: SharedState, socket: WebSocket, peer_kind: PeerKind) {
+async fn handle_socket(
+    state: SharedState,
+    socket: WebSocket,
+    peer_kind: PeerKind,
+    provider_auth_allowed: bool,
+) {
     let (mut sender, mut receiver) = socket.split();
     let stream_events = peer_kind == PeerKind::DesktopOperator;
     let (peer, mut outbound, mut overflow_rx) =
-        state.register_peer_streaming(peer_kind, stream_events);
+        state.register_peer_streaming(peer_kind, stream_events, provider_auth_allowed);
     let registration = PeerRegistration {
         state: Arc::clone(&state),
         peer,
@@ -398,6 +415,15 @@ fn ready_frame(peer_kind: PeerKind, replay_epoch: &str) -> Value {
 }
 
 fn handle_text_frame(state: &SharedState, peer: PeerId, peer_kind: PeerKind, text: &str) -> bool {
+    if let Ok(request) = serde_json::from_str::<Value>(text)
+        && matches!(
+            request.get("method").and_then(Value::as_str),
+            Some("provider.auth.status" | "provider.auth.refresh")
+        )
+    {
+        offload_provider_auth(state, peer, text.to_owned(), request.get("id").cloned());
+        return true;
+    }
     if peer_kind == PeerKind::DesktopOperator {
         let req = match serde_json::from_str::<Value>(text) {
             Ok(req) => req,
@@ -432,6 +458,51 @@ fn handle_text_frame(state: &SharedState, peer: PeerId, peer_kind: PeerKind, tex
         return true;
     };
     state.send_to_peer(peer, reply)
+}
+
+/// Status and refresh may perform network or file I/O. Offload the entire
+/// synchronous dispatcher so later frames on the same socket keep moving.
+fn offload_provider_auth(state: &SharedState, peer: PeerId, text: String, id: Option<Value>) {
+    // Bound work before spawning. A refresh can block on a provider while
+    // the other requests wait for the same profile's serialized operation.
+    let Ok(permit) = state.provider_auth_slots.clone().try_acquire_owned() else {
+        if let Some(id) = id {
+            state.send_to_peer(
+                peer,
+                err(id, &RpcError::new(5410, "provider health queue is full")).to_string(),
+            );
+        }
+        return;
+    };
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        let worker = Arc::clone(&state);
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            dispatch_raw_from(&worker, Some(peer), &text)
+        })
+        .await
+        {
+            Ok(reply) => {
+                if let Some(reply) = reply {
+                    state.send_to_peer(peer, reply);
+                }
+                state.start_provider_auth_monitor();
+            }
+            Err(_) => {
+                if let Some(id) = id {
+                    state.send_to_peer(
+                        peer,
+                        err(
+                            id,
+                            &RpcError::new(5410, "provider authentication health unavailable"),
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn handle_desktop_prompt_submit(
@@ -548,7 +619,7 @@ pub async fn serve_with_bridge<C: Clock + 'static>(
     if verifier.is_some() && !local_addr.ip().is_loopback() {
         return Err(ServeError::NonLoopbackBridge { addr: local_addr });
     }
-    let app = router_with_bridge(state, verifier);
+    let app = router_with_bridge_scope(state, verifier, local_addr.ip().is_loopback());
     let handle = tokio::spawn(async move {
         match axum::serve(listener, app).await {
             Ok(()) => Ok(()),

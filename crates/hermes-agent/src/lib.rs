@@ -29,6 +29,7 @@
 //! preserved as a marked assistant row before any retry/fail decision.
 
 pub mod agent;
+pub mod auth_health;
 pub mod budget;
 pub mod classify;
 pub mod compact;
