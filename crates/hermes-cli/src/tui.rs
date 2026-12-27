@@ -10458,7 +10458,14 @@ fn defer_busy_force_send(
     // Only a running turn has an exchange for the drain to undo.
     if app.busy {
         *force_pending = Some(text);
-    } else if let Some(previous) = pending_submit.replace(text) {
+    } else {
+        prioritize_submission(app, pending_submit, text);
+    }
+}
+
+// The queue drain can be paused while another producer fills the pending slot.
+fn prioritize_submission(app: &mut App, pending_submit: &mut Option<Submission>, text: Submission) {
+    if let Some(previous) = pending_submit.replace(text) {
         app.queue.push_front(previous);
     }
 }
@@ -26100,7 +26107,7 @@ fn apply_voice_event(
                 voice_text::VoiceText::Submit(spoken) => {
                     app.voice_ui.note_speech();
                     app.voice_ui.begin_chained();
-                    if !app.is_busy() && pending_submit.is_none() {
+                    if !app.is_busy() && !app.is_editing_queue() && pending_submit.is_none() {
                         *pending_submit = Some(Submission::voice(spoken));
                         VoiceApply::SubmitScheduled
                     } else {
@@ -26323,8 +26330,8 @@ async fn run_loop<W: Write>(
                 break;
             }
             if let Some(steer) = pending_steer.take() {
-                pending_submit =
-                    Some(resolve_steer(&mut app, ctx, &session_override, steer).into());
+                let resolved = resolve_steer(&mut app, ctx, &session_override, steer);
+                prioritize_submission(&mut app, &mut pending_submit, resolved.into());
             }
             if pending_submit.is_none()
                 && let Some(forced) = force_pending.take()
@@ -26574,7 +26581,7 @@ async fn run_loop<W: Write>(
                                     }
                                     app.push_system(&["[force-sending queued prompt]".to_owned()]);
                                 } else if text.voice_origin {
-                                    pending_submit = Some(text);
+                                    prioritize_submission(&mut app, &mut pending_submit, text);
                                 } else if text.is_command() {
                                     match dispatch_slash(
                                         terminal,
@@ -26627,7 +26634,7 @@ async fn run_loop<W: Write>(
                                 }
                             }
                             Action::SubmitVoice(text) => {
-                                pending_submit = Some(text);
+                                prioritize_submission(&mut app, &mut pending_submit, text);
                             }
                             Action::Submit(text) => {
                                 let trimmed = text.trim();
@@ -28760,6 +28767,32 @@ mod tests {
         let last = app.dequeue_submission().expect("remaining typed input");
         assert_eq!(&*last, "typed last");
         assert!(!last.voice_origin, "removing a row leaves no stale origin");
+    }
+
+    #[test]
+    fn voice_take_during_queue_edit_survives_enter() {
+        let mut app = App::new("default");
+        app.queue.push_back(Submission::voice("/first".to_owned()));
+        assert!(app.cycle_queue_edit(-1));
+        let generation = app.voice.current_generation();
+        let mut pending = None;
+        assert_eq!(
+            apply_voice_event(
+                &mut app,
+                &mut pending,
+                voice_mode::VoiceEvent::Transcript(generation, "/second".to_owned()),
+            ),
+            VoiceApply::Queued
+        );
+        assert!(pending.is_none());
+        let Action::SubmitVoice(first) = app.handle_key(key(KeyCode::Enter)) else {
+            panic!("edited take submits first");
+        };
+        assert_eq!(&*first, "/first");
+        let second = app.dequeue_submission().expect("new take retained");
+        assert_eq!(&*second, "/second");
+        assert!(!second.is_command());
+        assert!(app.queue.is_empty());
     }
 
     #[test]
