@@ -47,7 +47,7 @@ use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Platform id for this adapter (upstream plugin name).
 pub const PLATFORM: &str = "whatsapp";
@@ -215,6 +215,7 @@ fn bridge_url(base_url: &reqwest::Url, path: &str) -> String {
 }
 
 const BRIDGE_PROOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const BRIDGE_FOLLOWUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// WhatsApp bridge client configuration. The base URL and per-session
 /// bridge token arrive here from the integration stage; nothing is
@@ -694,6 +695,8 @@ impl WhatsAppAdapter {
     /// reconnect). If the peer fails verification or closes the
     /// connection after `/auth-proof`, this fails closed immediately
     /// without re-dialing and without sending the bearer token.
+    /// Address attempts share the proof budget; a verified listener
+    /// gets a separate follow-up budget on that same connection.
     async fn prove_and_send(
         &self,
         method: &'static str,
@@ -728,14 +731,15 @@ impl WhatsAppAdapter {
                 .header("X-Hermes-Bridge-Challenge", &challenge)
                 .pinned(vec![addr]);
 
-            let proof_verified = Arc::new(AtomicBool::new(false));
-            let proof_verified_cb = proof_verified.clone();
+            let followup_deadline = Arc::new(OnceLock::new());
+            let followup_deadline_cb = followup_deadline.clone();
             let followup_url_cb = followup_url.clone();
             let token_cb = token.clone();
             let body_cb = json_body.cloned();
             let build_followup: FollowupBuilder = Box::new(move |resp| {
                 let proof = verify_proof_response(resp, &token_cb, &challenge)?;
-                proof_verified_cb.store(true, Ordering::SeqCst);
+                followup_deadline_cb
+                    .get_or_init(|| tokio::time::Instant::now() + BRIDGE_FOLLOWUP_TIMEOUT);
                 let mut req = HttpRequest::new(method, followup_url_cb)
                     .header("Authorization", bearer_header(&token_cb))
                     .header(PROOF_HEADER, &proof)
@@ -747,19 +751,27 @@ impl WhatsAppAdapter {
             });
 
             let attempt_deadline = deadline - (remaining - attempt);
-            match tokio::time::timeout_at(
-                attempt_deadline,
-                self.transport.send_proved_pair(proof_req, build_followup),
-            )
-            .await
-            {
+            let exchange = self.transport.send_proved_pair(proof_req, build_followup);
+            tokio::pin!(exchange);
+            let result = tokio::time::timeout_at(attempt_deadline, &mut exchange).await;
+            // Timeout drops only the borrow of this pinned exchange. If the
+            // listener was verified, keep polling its original socket until
+            // the follow-up deadline; never rebuild or restart the exchange.
+            let result = match result {
+                Err(err) => match followup_deadline.get() {
+                    Some(deadline) => tokio::time::timeout_at(*deadline, &mut exchange).await,
+                    None => Err(err),
+                },
+                result => result,
+            };
+            match result {
                 Ok(Ok(resp)) => return Ok(resp),
                 Ok(Err(PairedRequestError::ProofTransport(TransportError::Network(_))))
-                    if addrs.len() > 0 =>
+                    if addrs.len() > 0 && followup_deadline.get().is_none() =>
                 {
                     continue;
                 }
-                Err(_) if addrs.len() > 0 && !proof_verified.load(Ordering::SeqCst) => {
+                Err(_) if addrs.len() > 0 && followup_deadline.get().is_none() => {
                     continue;
                 }
                 Ok(Err(PairedRequestError::ProofTransport(err)))
@@ -769,7 +781,7 @@ impl WhatsAppAdapter {
                 Ok(Err(PairedRequestError::VerifierRejected(err))) => {
                     return Err(self.scrub_adapter_error(err));
                 }
-                Err(_) if proof_verified.load(Ordering::SeqCst) => {
+                Err(_) if followup_deadline.get().is_some() => {
                     return Err(self.tx_err(&TransportError::Network("timeout".to_owned())));
                 }
                 Err(_) => return Err(timed_out()),
@@ -2035,6 +2047,121 @@ mod tests {
     #[tokio::test]
     async fn proof_can_try_another_address_after_a_timeout() {
         assert_proof_tries_second_address(true).await;
+    }
+
+    #[tokio::test]
+    async fn authenticated_response_keeps_its_full_timeout_with_two_candidate_addresses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("listener address");
+        let other = std::net::SocketAddr::from(([127, 0, 0, 2], addr.port()));
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("one bridge connection");
+            let (proof_head, _) = read_http_request(&mut stream).await;
+            assert!(header_value(&proof_head, "authorization").is_empty());
+            let challenge = header_value(&proof_head, "x-hermes-bridge-challenge");
+            let proof = sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+            let body = json!({"authProof": proof}).to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("proof response");
+            let (followup_head, _) = read_http_request(&mut stream).await;
+            assert_eq!(
+                header_value(&followup_head, "authorization"),
+                format!("Bearer {TOKEN}")
+            );
+            assert_eq!(header_value(&followup_head, PROOF_HEADER), proof);
+            // The two-address proof share is 15s; authenticated replies retain 30s.
+            tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+            let body = json!({"status": "ready"}).to_string();
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("delayed authenticated response");
+        });
+        let adapter = WhatsAppAdapter::with_resolver(
+            Arc::new(ReqwestTransport::new().expect("transport")),
+            WhatsAppConfig {
+                bridge_url: Some(format!("http://localhost:{}", addr.port())),
+                ..cfg()
+            },
+            Arc::new(move |_, _| Ok(vec![addr, other])),
+        );
+
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(22), adapter.verify_bridge())
+                .await
+                .expect("fixture finishes before full follow-up deadline")
+                .expect("authenticated response may take longer than its proof address share");
+        assert_eq!(response["status"], "ready");
+        server.await.expect("bridge fixture");
+    }
+
+    #[tokio::test]
+    async fn verified_network_failure_never_retries_another_address() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingAfterVerification(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl HttpTransport for FailingAfterVerification {
+            async fn request(&self, _: HttpRequest) -> Result<HttpResponse, TransportError> {
+                panic!("the authenticated request must use the paired exchange")
+            }
+
+            async fn send_proved_pair(
+                &self,
+                proof_req: HttpRequest,
+                build_followup: FollowupBuilder,
+            ) -> Result<HttpResponse, PairedRequestError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let response = correct_proof_response(&proof_req);
+                let followup =
+                    build_followup(response).map_err(PairedRequestError::VerifierRejected)?;
+                assert_eq!(followup.method, "POST");
+                assert!(followup.header_value("authorization").is_some());
+                // Even a transport that labels this error as proof-stage must
+                // not cause a replay once the verifier built the follow-up.
+                Err(PairedRequestError::ProofTransport(TransportError::Network(
+                    "fixture connection closed after verification".into(),
+                )))
+            }
+        }
+
+        let transport = Arc::new(FailingAfterVerification(AtomicUsize::new(0)));
+        let adapter = WhatsAppAdapter::with_resolver(
+            transport.clone(),
+            WhatsAppConfig {
+                bridge_url: Some("http://localhost:3000".into()),
+                ..cfg()
+            },
+            Arc::new(|_, port| {
+                Ok(vec![
+                    ([127, 0, 0, 1], port).into(),
+                    ([127, 0, 0, 2], port).into(),
+                ])
+            }),
+        );
+
+        adapter
+            .send(&outbound("1555", "send exactly once", None))
+            .await
+            .expect_err("a verified connection failure must surface");
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
     }
 
     async fn assert_proof_tries_second_address(first_hangs: bool) {

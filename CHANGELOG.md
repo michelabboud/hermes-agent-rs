@@ -3,6 +3,10 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.502 — 2026-12-27
+
+Keep a separate reply deadline after WhatsApp proof and never replay a verified send.
+
 ## 0.19.501 — 2026-12-27
 
 Bind WhatsApp bridge proof and authentication to one connection.
