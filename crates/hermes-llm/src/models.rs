@@ -658,16 +658,34 @@ fn percent_encode_query(value: &str) -> String {
     out
 }
 
-/// Keep an existing custom Vertex model pickable alongside the curated list.
-fn vertex_curated_models(current_model: &str) -> Vec<ListedModel> {
+const MINIMAX_MODELS: &[&str] = &[
+    "MiniMax-M4",
+    "MiniMax-M3",
+    "MiniMax-M3.1-Flash",
+    "DeepSeek-Flash",
+    "MiniMax-M2.7",
+    "MiniMax-M2.5",
+    "MiniMax-M2.1",
+    "MiniMax-M2",
+];
+const MINIMAX_OAUTH_MODELS: &[&str] = &[
+    "MiniMax-M4",
+    "MiniMax-M3",
+    "MiniMax-M3.1-Flash",
+    "DeepSeek-Flash",
+    "MiniMax-M2.7",
+    "MiniMax-M2.7-highspeed",
+];
+
+/// Keep an existing custom model pickable alongside the curated list.
+fn curated_with_current(catalog: &[&str], current_model: &str) -> Vec<ListedModel> {
     let current = current_model.trim();
-    let custom_current = (!current.is_empty()
-        && !model_id_is_non_chat_id(current)
-        && !VERTEX_CURATED_MODELS.contains(&current))
-    .then_some(current);
+    let custom_current =
+        (!current.is_empty() && !model_id_is_non_chat_id(current) && !catalog.contains(&current))
+            .then_some(current);
     custom_current
         .into_iter()
-        .chain(VERTEX_CURATED_MODELS.iter().copied())
+        .chain(catalog.iter().copied())
         .map(|id| ListedModel {
             id: id.to_owned(),
             context_length: None,
@@ -677,7 +695,7 @@ fn vertex_curated_models(current_model: &str) -> Vec<ListedModel> {
 
 /// The curated fallback (or built-in/subset listing) for a slug,
 /// with its honest notice. `current_model` is the caller's
-/// effective model name, retained for custom Vertex models and the subset case.
+/// effective model name, retained for custom Vertex and MiniMax models and the subset case.
 fn curated_listing(
     provider_slug: &str,
     current_model: &str,
@@ -709,9 +727,20 @@ fn curated_listing(
             ),
             None,
         ),
+        "minimax" | "mini-max" | "minimax-cn" | "minimax-china" | "minimax_cn" => (
+            ModelSource::Curated,
+            curated_with_current(MINIMAX_MODELS, current_model),
+            None,
+        ),
+        "minimax-oauth" | "minimax_oauth" | "minimax-portal" | "minimax-global"
+        | "minimax-oauth-io" => (
+            ModelSource::Curated,
+            curated_with_current(MINIMAX_OAUTH_MODELS, current_model),
+            None,
+        ),
         "vertex" | "google-vertex" | "vertex-ai" | "gcp-vertex" | "vertexai" => (
             ModelSource::Curated,
-            vertex_curated_models(current_model),
+            curated_with_current(VERTEX_CURATED_MODELS, current_model),
             Some(
                 "Curated Vertex models (no live model-list endpoint). Availability depends on \
                  the configured project and region. Type /model <name> for any other Vertex model."
@@ -766,7 +795,7 @@ fn curated_listing(
 
 /// Bare model ids of the curated, offline inventory for one provider
 /// slug, in listing order: the built-in list for `openai`,
-/// `anthropic`, `vertex` and `openai-codex` (and their aliases), otherwise the
+/// `anthropic`, `minimax`, `vertex` and `openai-codex` (and their aliases), otherwise the
 /// caller's own `current_model` alone (the one id config names for a
 /// provider with no built-in catalog). Never performs I/O, so a
 /// caller that must stay offline (a dashboard picker for a provider
@@ -1207,7 +1236,7 @@ fn fetch_live_models_blocking_on_thread(
 /// List models for one provider slug. `base_url`/`api_key` are the
 /// caller's already-resolved values for that provider's wire
 /// (never printed); `current_model` is the effective bare model
-/// name retained by the Vertex catalog and no-live-catalog subset case. Live-capable
+/// name retained by the Vertex and MiniMax catalogs and no-live-catalog subset case. Live-capable
 /// slugs with a key try the provider endpoint first and fall back
 /// fail-soft to the curated list with an honest notice.
 pub async fn list_provider_models(

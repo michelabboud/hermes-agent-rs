@@ -1084,6 +1084,9 @@ fn thinking_route(base_url: &str, host: &str, model: &str) -> ThinkingRoute {
         .any(|prefix| model.starts_with(prefix))
     {
         ThinkingRoute::Kimi
+    } else if on_host(&["minimax.io", "minimaxi.com"]) && base_url.contains("/anthropic") {
+        // MiniMax signs its own DeepSeek-Flash blocks. The issuer check still applies.
+        ThinkingRoute::MiniMax
     } else if !native
         && (on_host(&["api.deepseek.com"])
             || [
@@ -1101,8 +1104,6 @@ fn thinking_route(base_url: &str, host: &str, model: &str) -> ThinkingRoute {
         ThinkingRoute::Unsigned
     } else if native {
         ThinkingRoute::Native
-    } else if on_host(&["minimax.io", "minimaxi.com"]) && base_url.contains("/anthropic") {
-        ThinkingRoute::MiniMax
     } else {
         ThinkingRoute::Other
     }

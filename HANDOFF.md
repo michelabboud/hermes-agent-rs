@@ -1,8 +1,8 @@
 # Current handoff — 2026-12-27
 
 See [Plan 12 progress](docs/handoffs/2026-12-27-plan12.md).
-The six 12A source tasks and Claude 5.6 support are checkpointed.
-Resume with 12B-2 after checking build capacity. The older instructions below are historical.
+Plan 12A and 12B-1 through 12B-3 are checkpointed.
+Continue with 12B-4. The older instructions below are historical.
 
 ---
 

@@ -483,6 +483,7 @@ pub fn bundled_profiles() -> Vec<ProviderProfile> {
             p.api_mode = ApiMode::AnthropicMessages;
             p.aliases = vec!["mini-max".to_owned()];
             p.base_url = "https://api.minimax.io/anthropic".to_owned();
+            p.fallback_models = hermes_llm::models::curated_model_ids(&p.name, "");
             p.default_aux_model = "MiniMax-M3".to_owned();
             p.auth_type = AuthType::from_python("api_key");
             p.env_vars = vec!["MINIMAX_API_KEY".to_owned()];
@@ -493,6 +494,7 @@ pub fn bundled_profiles() -> Vec<ProviderProfile> {
             p.api_mode = ApiMode::AnthropicMessages;
             p.aliases = vec!["minimax-china".to_owned(), "minimax_cn".to_owned()];
             p.base_url = "https://api.minimaxi.com/anthropic".to_owned();
+            p.fallback_models = hermes_llm::models::curated_model_ids(&p.name, "");
             p.default_aux_model = "MiniMax-M3".to_owned();
             p.auth_type = AuthType::from_python("api_key");
             p.env_vars = vec!["MINIMAX_CN_API_KEY".to_owned()];
@@ -511,6 +513,7 @@ pub fn bundled_profiles() -> Vec<ProviderProfile> {
             p.description = "MiniMax via OAuth browser flow — no API key required".to_owned();
             p.signup_url = "https://api.minimax.io/".to_owned();
             p.base_url = "https://api.minimax.io/anthropic".to_owned();
+            p.fallback_models = hermes_llm::models::curated_model_ids(&p.name, "");
             p.default_aux_model = "MiniMax-M2.7".to_owned();
             p.auth_type = AuthType::from_python("oauth_external");
             p
