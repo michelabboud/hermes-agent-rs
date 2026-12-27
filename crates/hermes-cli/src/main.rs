@@ -131,10 +131,10 @@ pub(crate) use hermes_agent::turn_factory::{
 /// the CLI calls these exact functions — no forked copies.
 pub(crate) use hermes_agent::turn_factory::{
     JudgeWire, MAX_CRON_SKILL_CHARS, ProfileSecrets, VALID_REASONING_EFFORTS, chat_wire_for,
-    config_max_turns_at, config_model_at, config_model_provider_at, config_reasoning_effort_at,
-    config_service_tier_at, config_terminal_backend_at, judge_wire_for,
-    make_transport_with_provider, resolve_chat_model, resolve_judge_base, resolve_judge_key,
-    terminal_disabled, terminal_tool_allowed, tool_search_config_at,
+    config_max_turns_at, config_model_at, config_model_provider_at, config_service_tier_at,
+    config_terminal_backend_at, judge_wire_for, make_transport_with_provider, resolve_chat_model,
+    resolve_judge_base, resolve_judge_key, saved_reasoning_effort_at, terminal_disabled,
+    terminal_tool_allowed, tool_search_config_at,
 };
 
 use legacy_tools::ToolsetFilters;
@@ -1324,7 +1324,26 @@ fn create_titled_session(
 /// Apply resolved chat overrides onto a built context (model,
 /// reasoning, max-turns, yolo, session — the fields the turn
 /// paths already read).
-fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &ResolvedChatFlags) {
+fn apply_chat_overrides(
+    ctx: &mut ChatContext,
+    raw: &RawChatFlags,
+    resolved: &ResolvedChatFlags,
+) -> Result<(), String> {
+    let selected_model = resolved.model_override.as_deref().unwrap_or(&ctx.model);
+    if raw
+        .reasoning
+        .as_deref()
+        .is_some_and(|effort| effort.eq_ignore_ascii_case("persistent"))
+        && chat_reasoning_effort(
+            ctx,
+            selected_model,
+            raw.reasoning.as_deref(),
+            resolved.provider.as_deref(),
+        )
+        .is_none()
+    {
+        return Err(persistent_reasoning_unavailable(selected_model));
+    }
     ctx.workspace_selected = resolved.in_dir.is_some();
     if let Some(model) = &resolved.model_override {
         ctx.model = model.clone();
@@ -1341,15 +1360,17 @@ fn apply_chat_overrides(ctx: &mut ChatContext, raw: &RawChatFlags, resolved: &Re
     if let Some(session_id) = &resolved.session_id {
         ctx.session_id = session_id.clone();
     }
+    Ok(())
 }
 
 fn apply_tui_chat_overrides(
     ctx: &mut ChatContext,
     raw: &RawChatFlags,
     resolved: &ResolvedChatFlags,
-) {
-    apply_chat_overrides(ctx, raw, resolved);
+) -> Result<(), String> {
+    apply_chat_overrides(ctx, raw, resolved)?;
     ctx.provider_override.clone_from(&resolved.provider);
+    Ok(())
 }
 
 /// Run one git command in `cwd`, returning trimmed stdout or a
@@ -1922,7 +1943,7 @@ struct Cli {
         long = "reasoning",
         value_name = "LEVEL",
         value_parser = parse_reasoning_level,
-        help = "reasoning effort for this run (none, minimal, low, medium, high, xhigh, max, ultra)"
+        help = "reasoning effort for this run (none, minimal, low, medium, high, xhigh, max, ultra; persistent on direct GPT-6.3 Astra Responses routes)"
     )]
     reasoning: Option<String>,
     /// Comma-separated toolsets to enable for this invocation
@@ -4265,7 +4286,7 @@ struct ChatArgs {
         long = "reasoning",
         value_name = "LEVEL",
         value_parser = parse_reasoning_level,
-        help = "reasoning effort for this run (none, minimal, low, medium, high, xhigh, max, ultra)"
+        help = "reasoning effort for this run (none, minimal, low, medium, high, xhigh, max, ultra; persistent on direct GPT-6.3 Astra Responses routes)"
     )]
     reasoning: Option<String>,
     /// Comma-separated toolsets to enable (upstream `-t/--toolsets`).
@@ -6757,7 +6778,7 @@ fn build_prepared_chat_context(
         skills_roots,
         approvals: Arc::new(approval::ApprovalState::from_env()),
         max_turns: config_max_turns_at(&paths.profile_home),
-        reasoning_effort: config_reasoning_effort_at(&paths.profile_home),
+        reasoning_effort: saved_reasoning_effort_at(&paths.profile_home),
         service_tier: config_service_tier_at(&paths.profile_home),
         runtime_footer_enabled: config_runtime_footer_at(&paths.profile_home),
         smart_judge,
@@ -6882,6 +6903,28 @@ fn config_aux_approval_at(home: &Path) -> AuxApprovalConfig {
     }
 }
 
+/// Validate an auxiliary effort against its own resolved route, rather
+/// than inheriting a capability from the main chat model.
+fn auxiliary_reasoning_effort(
+    wire: JudgeWire,
+    model: &str,
+    base_url: &str,
+    raw: &str,
+) -> Option<String> {
+    let word = raw.trim().to_lowercase();
+    if !VALID_REASONING_EFFORTS.contains(&word.as_str()) {
+        return None;
+    }
+    if word == "persistent"
+        && !hermes_agent::turn_factory::persistent_reasoning_supported_on_route(
+            wire, model, base_url,
+        )
+    {
+        return None;
+    }
+    Some(word)
+}
+
 /// Build the smart guardian judge from `auxiliary.approval`.
 /// Returns `(None, None)` — never an error — when no usable judge
 /// exists: an unknown provider warns once naming the provider,
@@ -6913,6 +6956,10 @@ fn make_smart_judge(
         return (None, None);
     };
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
+    // The one-word verdict defaults to reasoning off.
+    let reasoning_effort =
+        auxiliary_reasoning_effort(wire, &model, &base_url, &cfg.reasoning_effort)
+            .or_else(|| Some("none".to_owned()));
     let Some(transport) = hermes_agent::turn_factory::make_aux_judge_transport(
         wire,
         base_url,
@@ -6922,14 +6969,6 @@ fn make_smart_judge(
         secrets,
     ) else {
         return (None, None);
-    };
-    // Reasoning off for the one-word verdict unless the operator
-    // configured an effort (mirrors upstream `_verdict_reasoning`).
-    let effort_word = cfg.reasoning_effort.trim().to_lowercase();
-    let reasoning_effort = if VALID_REASONING_EFFORTS.contains(&effort_word.as_str()) {
-        Some(effort_word)
-    } else {
-        Some("none".to_owned())
     };
     let label = format!("{model} via {}", wire.label());
     (
@@ -7064,10 +7103,8 @@ fn make_goal_judge(
         return None;
     };
     let base_url = resolve_judge_base(wire, &cfg.base_url, profile_home, secrets);
-    let effort_word = cfg.reasoning_effort.trim().to_lowercase();
-    let reasoning_effort = VALID_REASONING_EFFORTS
-        .contains(&effort_word.as_str())
-        .then(|| effort_word.clone());
+    let reasoning_effort =
+        auxiliary_reasoning_effort(wire, &model, &base_url, &cfg.reasoning_effort);
     let transport = hermes_agent::turn_factory::make_aux_judge_transport(
         wire,
         base_url,
@@ -7114,6 +7151,31 @@ fn config_compression_threshold_at(home: &Path) -> Option<f64> {
     Some(threshold)
 }
 
+fn persistent_reasoning_unavailable(model: &str) -> String {
+    format!(
+        "Persistent reasoning is only available for GPT-6.3 Astra on direct OpenAI or ChatGPT/Codex Responses routes (current model: {model})."
+    )
+}
+
+/// Apply the same explicit-provider precedence as `chat_transport_for`.
+fn chat_reasoning_effort(
+    ctx: &ChatContext,
+    model: &str,
+    effort: Option<&str>,
+    provider_override: Option<&str>,
+) -> Option<String> {
+    let mut secrets = ctx.secrets.as_ref().clone();
+    if let Some(provider) = provider_override.or(ctx.provider_override.as_deref()) {
+        secrets = secrets.with_provider_pin(Some(provider));
+    }
+    hermes_agent::turn_factory::reasoning_effort_for_chat_route(
+        model,
+        &ctx.profile_home,
+        &secrets,
+        effort,
+    )
+}
+
 /// Chat-path agent config: the model plus the configured
 /// `agent.max_turns` cap when the profile sets one, and the
 /// profile's `tools.tool_search` deferral settings.
@@ -7123,7 +7185,8 @@ fn chat_agent_config(ctx: &ChatContext) -> AgentConfig {
         config.max_iterations = max_turns;
     }
     config.tool_search = tool_search_config_at(&ctx.profile_home);
-    config.reasoning_effort = ctx.reasoning_effort.clone();
+    config.reasoning_effort =
+        chat_reasoning_effort(ctx, &ctx.model, ctx.reasoning_effort.as_deref(), None);
     config.service_tier = ctx.service_tier.clone();
     config
 }
@@ -15900,7 +15963,17 @@ async fn run_legacy(profile: &str, request: LegacyRequest) -> ExitCode {
         }
     };
     if let Some(reasoning) = &request.reasoning {
-        agent_cfg.reasoning_effort = Some(reasoning.clone());
+        let effort = auxiliary_reasoning_effort(
+            JudgeWire::OpenAi,
+            &agent_cfg.model,
+            &transport_config.base_url,
+            reasoning,
+        );
+        if reasoning.eq_ignore_ascii_case("persistent") && effort.is_none() {
+            eprintln!("{}", persistent_reasoning_unavailable(&agent_cfg.model));
+            return ExitCode::FAILURE;
+        }
+        agent_cfg.reasoning_effort = effort;
     }
     let model_name = agent_cfg.model.clone();
 
@@ -20504,6 +20577,43 @@ fn config_apply_sets(
     }
 }
 
+/// Validate a pending config save without installing it or reading credentials.
+/// Codex ignores a previous provider's base unless its own relay key is configured,
+/// matching the route resolver used by turns.
+fn candidate_supports_persistent_reasoning(config: &serde_json::Value) -> bool {
+    let model_config = &config["model"];
+    if !hermes_agent::turn_factory::persistent_reasoning_mode_supported(model_config) {
+        return false;
+    }
+    let model = model_config
+        .as_str()
+        .or_else(|| model_config["default"].as_str())
+        .unwrap_or_default();
+    let provider = model_config["provider"].as_str();
+    let Ok(wire) = chat_wire_for(provider, model) else {
+        return false;
+    };
+    let configured_base = model_config["base_url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|base| !base.is_empty());
+    let codex_relay = provider.and_then(hermes_llm::native_provider_slug) == Some("openai-codex")
+        && model_config["api_key"]
+            .as_str()
+            .is_some_and(|key| !key.trim().is_empty());
+    let base = match wire {
+        JudgeWire::OpenAi => {
+            configured_base.unwrap_or(hermes_agent::turn_factory::JUDGE_OPENAI_BASE_URL)
+        }
+        JudgeWire::Codex if codex_relay => {
+            configured_base.unwrap_or(hermes_agent::turn_factory::JUDGE_CODEX_BASE_URL)
+        }
+        JudgeWire::Codex => hermes_agent::turn_factory::JUDGE_CODEX_BASE_URL,
+        JudgeWire::Anthropic => return false,
+    };
+    hermes_agent::turn_factory::persistent_reasoning_supported_on_route(wire, model, base)
+}
+
 /// Validate-then-write one or more `(segments, value)` sets
 /// through the locked atomic writer, all-or-nothing: EVERY
 /// entry is validated against the document re-read UNDER the
@@ -20522,6 +20632,28 @@ fn config_write_sets(
     ensure_config_attempt_unmanaged(&attempted)?;
     tui::try_update_profile_config(home, |root| {
         config_apply_sets(root, sets, force)?;
+        let writes_effort = sets.iter().any(|(segments, _)| {
+            matches!(segments.as_slice(), [section] if section == "agent")
+                || matches!(segments.as_slice(), [section, key] if section == "agent" && key == "reasoning_effort")
+        });
+        if writes_effort
+            && root["agent"]["reasoning_effort"]
+                .as_str()
+                .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("persistent"))
+        {
+            let merged = hermes_config::merge_with_defaults_under(root);
+            let effective = match config_read_scope() {
+                Some(scope) => scope.apply(&merged, &|name| std::env::var(name).ok()),
+                None => merged,
+            };
+            if !candidate_supports_persistent_reasoning(&effective) {
+                let model = effective["model"]
+                    .as_str()
+                    .or_else(|| effective["model"]["default"].as_str())
+                    .unwrap_or("unknown");
+                return Err(persistent_reasoning_unavailable(model));
+            }
+        }
         Ok(tui::ConfigEdit::Write(()))
     })
 }
@@ -23861,7 +23993,10 @@ async fn run_tui_subcommand(
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    apply_tui_chat_overrides(&mut ctx, raw, resolved);
+    if let Err(error) = apply_tui_chat_overrides(&mut ctx, raw, resolved) {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
     // Live-price warm-up: refresh the models.dev disk
     // cache in the background (TTL/backoff-gated inside);
     // the expensive-model guard reads the cache file
@@ -24391,7 +24526,10 @@ async fn main() -> ExitCode {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
                 }
-                apply_chat_overrides(&mut ctx, &raw_flags, &resolved_flags);
+                if let Err(error) = apply_chat_overrides(&mut ctx, &raw_flags, &resolved_flags) {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
                 let mut overrides = resolved_flags.overrides();
                 // Observer wiring: stream-json events win over the
                 // verbose previews; quiet (or stream-json's implied
@@ -28564,7 +28702,8 @@ mod tests {
             ..ResolvedChatFlags::default()
         };
         assert_eq!(resolved.model_override.as_deref(), Some("gpt-4o-mini"));
-        apply_tui_chat_overrides(&mut ctx, &RawChatFlags::default(), &resolved);
+        apply_tui_chat_overrides(&mut ctx, &RawChatFlags::default(), &resolved)
+            .expect("TUI overrides");
         tui::clone_context(&ctx)
     }
 
@@ -28805,6 +28944,175 @@ mod tests {
     }
 
     #[test]
+    fn persistent_goal_judge_effort_stays_off_ineligible_auxiliary_routes() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+            &str,
+            &str,
+        )>());
+        let secrets = ProfileSecrets::load(&env, home.path(), None);
+        for (provider, model, base, allowed) in [
+            ("openai", "gpt-6.3-astra", "https://api.openai.com/v1", true),
+            ("openai", "gpt-6.3-astra", "https://relay.example/v1", false),
+            (
+                "openai",
+                "gpt-6.2-astra",
+                "https://api.openai.com/v1",
+                false,
+            ),
+            (
+                "anthropic",
+                "claude-sonnet-5-6",
+                "https://api.anthropic.com/v1",
+                false,
+            ),
+        ] {
+            std::fs::write(home.path().join("config.yaml"), format!(
+                "auxiliary:\n  goal_judge:\n    provider: {provider}\n    model: {model}\n    base_url: {base}\n    api_key: synthetic-key\n    reasoning_effort: persistent\n"
+            )).expect("config");
+            let judge = make_goal_judge(home.path(), "gpt-4o-mini", &secrets)
+                .expect("configured goal judge");
+            assert_eq!(
+                judge.reasoning_effort.as_deref(),
+                allowed.then_some("persistent"),
+                "{provider}/{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_cli_effort_is_parsed_but_never_carried_to_an_ineligible_turn() {
+        assert_eq!(
+            parse_reasoning_level(" PERSISTENT ").as_deref(),
+            Ok("persistent")
+        );
+        let home = tempfile::tempdir().expect("tempdir");
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+            &str,
+            &str,
+        )>());
+        let mut ctx = seed_test_context(home.path());
+        ctx.secrets = Arc::new(ProfileSecrets::load(&env, home.path(), None));
+        ctx.reasoning_effort = Some("persistent".to_owned());
+        for (model, allowed) in [
+            ("openai/gpt-6.3-astra", true),
+            ("codex/gpt-6.3-astra-900k", true),
+            ("openai/gpt-6.2-astra", false),
+            ("anthropic/claude-sonnet-5-6", false),
+        ] {
+            ctx.model = model.to_owned();
+            assert_eq!(
+                chat_agent_config(&ctx).reasoning_effort.as_deref(),
+                allowed.then_some("persistent"),
+                "{model}"
+            );
+        }
+        ctx.model = "openai/gpt-6.3-astra".to_owned();
+        ctx.secrets = Arc::new(
+            ctx.secrets
+                .as_ref()
+                .clone()
+                .with_base_url_pin(Some("https://relay.example/v1")),
+        );
+        assert!(chat_agent_config(&ctx).reasoning_effort.is_none());
+        ctx.reasoning_effort = Some("high".to_owned());
+        assert_eq!(
+            chat_agent_config(&ctx).reasoning_effort.as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn persistent_config_writes_validate_the_final_candidate_and_preserve_failed_writes() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let path = home.path().join("config.yaml");
+        std::fs::write(&path, "model:\n  provider: openai\n  default: gpt-4o-mini\nagent:\n  reasoning_effort: high\n  max_turns: 3\n").expect("config");
+        let set = |key: &str, value: &str| {
+            (
+                key.split('.').map(str::to_owned).collect::<Vec<_>>(),
+                serde_json::json!(value),
+            )
+        };
+        let original = std::fs::read(&path).expect("original");
+        for force in [false, true] {
+            let error = config_write_sets(
+                home.path(),
+                &[set("agent.reasoning_effort", "persistent")],
+                force,
+            )
+            .expect_err("ineligible effort save");
+            assert!(error.contains("GPT-6.3 Astra"), "{error}");
+            assert_eq!(std::fs::read(&path).expect("unchanged"), original);
+        }
+        config_write_sets(
+            home.path(),
+            &[
+                set("model.default", "gpt-6.3-astra"),
+                set("agent.reasoning_effort", "persistent"),
+            ],
+            false,
+        )
+        .expect("compatible batched model and effort");
+        let accepted = std::fs::read(&path).expect("accepted config");
+        assert_eq!(
+            hermes_agent::turn_factory::config_reasoning_effort_at(home.path()).as_deref(),
+            Some("persistent")
+        );
+        for (key, value) in [
+            ("model.base_url", "https://relay.example/v1"),
+            ("model.api_mode", "chat_completions"),
+        ] {
+            config_write_sets(
+                home.path(),
+                &[set(key, value), set("agent.reasoning_effort", "persistent")],
+                false,
+            )
+            .expect_err("ineligible batch");
+            assert_eq!(std::fs::read(&path).expect("unchanged"), accepted);
+        }
+        config_write_sets(
+            home.path(),
+            &[(
+                vec!["agent".into(), "max_turns".into()],
+                serde_json::json!(4),
+            )],
+            false,
+        )
+        .expect("unrelated setting remains writable");
+        let saved = tui::read_profile_config(home.path()).expect("saved");
+        assert_eq!(saved["agent"]["max_turns"], 4);
+        assert_eq!(saved["agent"]["reasoning_effort"], "persistent");
+    }
+
+    #[test]
+    fn persistent_cli_flag_refuses_an_incompatible_model_before_changing_other_overrides() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let env = hermes_agent::turn_factory::ProcessEnvSnapshot::from_vars(std::iter::empty::<(
+            &str,
+            &str,
+        )>());
+        let mut ctx = seed_test_context(home.path());
+        ctx.secrets = Arc::new(ProfileSecrets::load(&env, home.path(), None));
+        ctx.model = "openai/gpt-6.3-astra".to_owned();
+        ctx.reasoning_effort = Some("high".to_owned());
+        let raw = RawChatFlags {
+            reasoning: Some("persistent".to_owned()),
+            max_turns: Some(2),
+            ..RawChatFlags::default()
+        };
+        let resolved = ResolvedChatFlags {
+            model_override: Some("openai/gpt-6.2-astra".to_owned()),
+            ..ResolvedChatFlags::default()
+        };
+        let error = apply_chat_overrides(&mut ctx, &raw, &resolved)
+            .expect_err("incompatible explicit effort");
+        assert!(error.contains("GPT-6.3 Astra"), "{error}");
+        assert_eq!(ctx.model, "openai/gpt-6.3-astra");
+        assert_eq!(ctx.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(ctx.max_turns, None);
+    }
+
+    #[test]
     fn config_readers_reasoning_tier_footer_backend() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path();
@@ -28813,7 +29121,10 @@ mod tests {
             "agent:\n  reasoning_effort: HIGH\n  service_tier: priority\nterminal:\n  backend: docker\ndisplay:\n  runtime_footer:\n    enabled: true\n",
         )
         .expect("config");
-        assert_eq!(config_reasoning_effort_at(home).as_deref(), Some("high"));
+        assert_eq!(
+            hermes_agent::turn_factory::config_reasoning_effort_at(home).as_deref(),
+            Some("high")
+        );
         assert_eq!(config_service_tier_at(home).as_deref(), Some("priority"));
         assert!(config_runtime_footer_at(home));
         assert_eq!(config_terminal_backend_at(home), "docker");
@@ -28824,7 +29135,10 @@ mod tests {
             "agent:\n  reasoning_effort: bogus\n  service_tier: bogus\n",
         )
         .expect("config2");
-        assert_eq!(config_reasoning_effort_at(home), None);
+        assert_eq!(
+            hermes_agent::turn_factory::config_reasoning_effort_at(home),
+            None
+        );
         assert_eq!(config_service_tier_at(home), None);
         assert!(!config_runtime_footer_at(home));
         assert_eq!(config_terminal_backend_at(home), "local");
@@ -36364,7 +36678,7 @@ mod tests {
             session_id: Some("sess-1".to_owned()),
             ..ResolvedChatFlags::default()
         };
-        apply_chat_overrides(&mut ctx, &raw, &resolved);
+        apply_chat_overrides(&mut ctx, &raw, &resolved).expect("chat overrides");
         assert_eq!(ctx.model, "anthropic/sonnet");
         assert_eq!(ctx.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(ctx.max_turns, Some(3));

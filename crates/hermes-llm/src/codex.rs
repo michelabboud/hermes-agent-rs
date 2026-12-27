@@ -189,6 +189,64 @@ pub fn is_official_codex_base_url(base_url: &str) -> bool {
     })
 }
 
+/// Bound by the agent for a single model call. A fallback can change the
+/// endpoint, so only the final Responses transport may apply the ledger.
+type Ledger = Box<dyn Fn(&mut Vec<Value>, &[Value], bool) -> Result<(), String> + Send + Sync>;
+
+tokio::task_local! {
+    static TURN_LEDGER: Ledger;
+}
+
+/// Scope profile-owned durable state to this call and its inline retries.
+pub async fn with_codex_turn_ledger<F: std::future::Future>(
+    ledger: impl Fn(&mut Vec<Value>, &[Value], bool) -> Result<(), String> + Send + Sync + 'static,
+    request: F,
+) -> F::Output {
+    TURN_LEDGER.scope(Box::new(ledger), request).await
+}
+
+fn is_public_openai_origin(base: &str) -> bool {
+    reqwest::Url::parse(base.trim()).is_ok_and(|url| {
+        url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some("api.openai.com" | "us.api.openai.com" | "eu.api.openai.com")
+            )
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn timing_item(item: &Value) -> Option<Value> {
+    let kind = item["type"].as_str()?;
+    let fields: &[&str] = match kind {
+        "reasoning_deadline" => &["deadline", "reason"],
+        "current_time_reminder" => &["current_time"],
+        "clock_call" => &["call_id", "status"],
+        "clock_call_output" => &["call_id", "status", "output"],
+        _ => return None,
+    };
+    let id = item["id"].as_str().filter(|id| !id.trim().is_empty())?;
+    if fields.contains(&"call_id") && item["call_id"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let mut wire = json!({"type":kind,"id":id});
+    for &field in fields {
+        if !item[field].is_null() {
+            wire[field] = item[field].clone();
+        }
+    }
+    Some(wire)
+}
+
+/// A provider label alone cannot opt a relay into either Persistent protocol.
+pub fn supports_persistent_reasoning(model: &str, base_url: &str) -> bool {
+    let bare = model.trim().rsplit('/').next().unwrap_or_default();
+    crate::strip_context_variant(bare).eq_ignore_ascii_case("gpt-6.3-astra")
+        && (is_public_openai_origin(base_url) || is_official_codex_base_url(base_url))
+}
+
 impl std::fmt::Debug for CodexTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CodexTransport")
@@ -277,10 +335,15 @@ impl CodexTransport {
             .reasoning_effort
             .as_deref()
             .filter(|_| accepts_reasoning);
-        let effort = if direct_openai || codex_backend {
-            effort.and_then(|effort| openai_responses_effort(&model, effort))
+        let eligible = supports_persistent_reasoning(&model, &self.config.base_url);
+        let persistent = effort.is_some_and(|word| word.trim().eq_ignore_ascii_case("persistent"));
+        let public_clock = persistent && eligible && direct_openai;
+        let effort = if persistent && eligible && codex_backend {
+            Some("disabled")
+        } else if direct_openai || codex_backend {
+            effort.and_then(|word| openai_responses_effort(&model, word))
         } else {
-            effort
+            effort.filter(|_| !persistent)
         };
 
         let (instructions, payload) = match req.messages.split_first() {
@@ -296,7 +359,7 @@ impl CodexTransport {
             instructions
         };
         let issuer = responses_issuer(&host).map(|issuer| (issuer, model.as_ref()));
-        let mut input = convert_messages(&normalize_tool_calls(payload), issuer)?;
+        let mut input = convert_messages(&normalize_tool_calls(payload), issuer, public_clock)?;
         let mut converted_tools = convert_tools(&req.tools);
         // Native web search (upstream `_alias_wire_tools` Codex
         // arm): with the `openai-native` pin on the official Codex
@@ -313,7 +376,11 @@ impl CodexTransport {
             converted_tools.retain(|t| t.get("name").and_then(Value::as_str) != Some("web_search"));
             converted_tools.push(json!({"type": "web_search"}));
         }
-        let (response_tools, aliases) = alias_wire_tools(converted_tools, &self.config.base_url);
+        let (mut response_tools, aliases) =
+            alias_wire_tools(converted_tools, &self.config.base_url, public_clock);
+        if public_clock {
+            response_tools.push(json!({"type":"clock"}));
+        }
         if !aliases.is_empty() {
             let wire_names: HashMap<&str, &str> = aliases
                 .iter()
@@ -342,7 +409,14 @@ impl CodexTransport {
                 body["instructions"] = json!(instructions);
             }
         }
-        body["input"] = json!(input);
+        if eligible
+            && codex_backend
+            && let Ok(result) =
+                TURN_LEDGER.try_with(|ledger| ledger(&mut input, &response_tools, persistent))
+        {
+            result.map_err(TransportError::InvalidResponse)?;
+        }
+        body["input"] = Value::Array(input);
         if !response_tools.is_empty() {
             body["tools"] = Value::Array(response_tools);
             body["tool_choice"] = json!("auto");
@@ -369,7 +443,10 @@ impl CodexTransport {
         {
             body["temperature"] = json!(temperature);
         }
-        if let Some(effort) = effort {
+        if public_clock {
+            body["reasoning"] =
+                json!({"experimental":{"persistent":{"deadline":"24h"}},"summary":"auto"});
+        } else if let Some(effort) = effort {
             body["reasoning"] = if effort == "none" {
                 json!({"effort": "none"})
             } else {
@@ -404,6 +481,15 @@ impl CodexTransport {
             items
                 .into_iter()
                 .filter_map(|(index, item)| {
+                    if is_public_openai_origin(&self.config.base_url)
+                        && model.eq_ignore_ascii_case("gpt-6.3-astra")
+                        && let Some(mut wire) = timing_item(&item)
+                    {
+                        wire["_issuer_kind"] = json!(issuer);
+                        wire["_issuer_model"] = json!(model);
+                        wire["_codex_output_index"] = json!(index);
+                        return Some(wire);
+                    }
                     let encrypted = item["encrypted_content"].as_str()?;
                     let id = item["id"].as_str().unwrap_or_default();
                     if item["type"] != "reasoning"
@@ -579,7 +665,7 @@ fn openai_responses_effort(model: &str, requested: &str) -> Option<&'static str>
         .to_ascii_lowercase();
     let mandatory = matches!(
         bare.as_str(),
-        "gpt-6-astra" | "gpt-6.2-astra" | "gpt-6.2-sol"
+        "gpt-6-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.3-astra"
     ) || bare.starts_with("gpt-6.1-sol");
     let accepts_max = mandatory
         || bare.contains("gpt-5.6")
@@ -587,6 +673,9 @@ fn openai_responses_effort(model: &str, requested: &str) -> Option<&'static str>
         || bare.starts_with("gpt-6-luna")
         || bare == "gpt-daybreak-blue-latest";
     let effort = requested.trim();
+    if effort.eq_ignore_ascii_case("persistent") {
+        return Some(if accepts_max { "max" } else { "xhigh" });
+    }
     if effort.eq_ignore_ascii_case("none") {
         return (!mandatory).then_some("none");
     }
@@ -626,9 +715,16 @@ const TOOL_SEARCH_RESERVED: [&str; 1] = ["tool_search"];
 /// Python `_alias_wire_tools` host arms (xAI native web-search swap
 /// excluded; the openai-native swap lives in `build_wire`). Returns
 /// `(tools, {alias: original})`.
-fn alias_wire_tools(tools: Vec<Value>, base_url: &str) -> (Vec<Value>, HashMap<String, String>) {
+fn alias_wire_tools(
+    tools: Vec<Value>,
+    base_url: &str,
+    public_clock: bool,
+) -> (Vec<Value>, HashMap<String, String>) {
     let host = hostname_of(base_url);
     let mut reserved: Vec<&str> = Vec::new();
+    if public_clock {
+        reserved.push("clock");
+    }
     if host == "opencode.ai" {
         reserved.extend(OPENCODE_RESERVED);
     }
@@ -1052,11 +1148,13 @@ fn responses_issuer(host: &str) -> Option<&str> {
 fn convert_messages(
     messages: &[Value],
     issuer: Option<(&str, &str)>,
+    public_clock: bool,
 ) -> Result<Vec<Value>, TransportError> {
     let mut items: Vec<Value> = Vec::new();
     let mut seen_item_ids: HashSet<String> = HashSet::new();
     let mut wire_ids = WireCallIds::default();
-    for msg in messages {
+    let latest_user = messages.iter().rposition(|msg| msg["role"] == "user");
+    for (position, msg) in messages.iter().enumerate() {
         if !msg.is_object() {
             continue;
         }
@@ -1104,6 +1202,20 @@ fn convert_messages(
                         && (model == stamped_model
                             || (kind == "codex_backend" && stamped_model.is_empty()))
                 }) {
+                    continue;
+                }
+                if public_clock
+                    && ri["_current_turn"]
+                        .as_bool()
+                        .unwrap_or_else(|| latest_user.is_some_and(|start| position > start))
+                    && let Some(wire) = timing_item(ri)
+                {
+                    if let Some(id) = wire["id"].as_str()
+                        && seen_item_ids.insert(id.to_owned())
+                    {
+                        replay.push((replay_position(ri, -1.0), seq, wire));
+                        seq += 1;
+                    }
                     continue;
                 }
                 let encrypted = ri
@@ -1313,6 +1425,7 @@ fn map_response_status(status: &str, incomplete_reason: Option<&str>) -> String 
     match status {
         "completed" => "stop".to_string(),
         "incomplete" => match incomplete_reason {
+            Some("reasoning_deadline_exceeded") => "reasoning_deadline_exceeded".to_string(),
             Some("content_filter") => "content_filter".to_string(),
             Some("max_output_tokens" | "length") => "length".to_string(),
             _ => "incomplete".to_string(),
@@ -1420,7 +1533,7 @@ pub(crate) fn parse_complete_body(
         }
         if matches!(
             response_finish.as_deref(),
-            Some("length" | "content_filter")
+            Some("length" | "content_filter" | "reasoning_deadline_exceeded")
         ) {
             return Ok(NormalizedResponse {
                 text: String::new(),
@@ -2088,7 +2201,7 @@ impl CodexStreamAccumulator {
             "response.output_item.done" => {
                 let item = payload.get("item").cloned().unwrap_or(Value::Null);
                 let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
-                if itype == "reasoning"
+                if (itype == "reasoning" || timing_item(&item).is_some())
                     && let Some(items) = &mut self.reasoning_items
                 {
                     let index = output_index
@@ -2119,10 +2232,12 @@ impl CodexStreamAccumulator {
                     && let Some(output) = resp["output"].as_array()
                 {
                     for (index, item) in output.iter().enumerate() {
-                        if item["type"] == "reasoning"
-                            && item["encrypted_content"].is_string()
-                            && !items.iter().any(|(prior, item)| {
-                                *prior == index && item["encrypted_content"].is_string()
+                        if ((item["type"] == "reasoning" && item["encrypted_content"].is_string())
+                            || timing_item(item).is_some())
+                            && !items.iter().any(|(prior, saved)| {
+                                *prior == index
+                                    && (saved["encrypted_content"].is_string()
+                                        || timing_item(saved).is_some())
                             })
                         {
                             items.push((index, item.clone()));
@@ -2409,6 +2524,184 @@ mod tests {
     }
 
     #[test]
+    fn astra_persistent_never_reaches_other_wires_as_a_literal_effort() {
+        let request = NormalizedRequest::new("gpt-6.3-astra", sample_messages())
+            .with_reasoning_effort(Some("persistent".into()));
+        let chat = crate::OpenAiChatTransport::new(crate::OpenAiChatConfig::new(
+            "https://relay.example/v1",
+            None,
+            None,
+        ));
+        let messages = crate::AnthropicTransport::new(crate::AnthropicConfig::new(
+            "https://relay.example/anthropic",
+            None,
+            None,
+        ));
+        for body in [
+            chat.build_body(&request, false).unwrap(),
+            messages.build_body(&request, false).unwrap(),
+        ] {
+            assert!(!body.to_string().contains("persistent"));
+        }
+    }
+
+    #[test]
+    fn astra_persistent_exhaustion_is_terminal_on_both_response_paths() {
+        let response = json!({"status":"incomplete","incomplete_details":{"reason":"reasoning_deadline_exceeded"},"output_text":"partial"});
+        let normal = parse_complete_body(&response, &HashMap::new()).unwrap();
+        let mut stream = CodexStreamAccumulator::new(HashMap::new());
+        feed_all(
+            &mut stream,
+            &format!(
+                "data: {}\n\n",
+                json!({"type":"response.incomplete","response":response})
+            ),
+        );
+        for reason in [normal.finish_reason, stream.finish_reason()] {
+            assert_eq!(reason.as_deref(), Some("reasoning_deadline_exceeded"));
+        }
+    }
+
+    #[test]
+    fn astra_persistent_is_scoped_to_the_model_and_responses_origin() {
+        for model in ["gpt-6.3-astra", "openai/gpt-6.3-astra-900k"] {
+            let mut req = NormalizedRequest::new(model, sample_messages())
+                .with_reasoning_effort(Some("persistent".into()));
+            req.tools = vec![
+                json!({"type":"function","function":{"name":"clock","parameters":{"type":"object"}}}),
+            ];
+            for url in [
+                "https://api.openai.com/v1",
+                "https://us.api.openai.com/v1",
+                "https://eu.api.openai.com/v1",
+                "https://chatgpt.com/backend-api/codex",
+                "https://chatgpt.com/other",
+                "https://relay.example/v1",
+            ] {
+                let transport = CodexTransport::new(CodexConfig::new(url, None, None));
+                for stream in [true, false] {
+                    let (body, aliases) = transport.build_wire(&req, stream).unwrap();
+                    let reasoning = &body["reasoning"];
+                    let tools = body["tools"].as_array().expect("tools");
+                    let clocks = tools.iter().filter(|t| t["type"] == "clock").count();
+                    if url.ends_with("openai.com/v1") {
+                        assert_eq!(
+                            reasoning["experimental"]["persistent"]["deadline"], "24h",
+                            "{url}"
+                        );
+                        assert!(reasoning.get("effort").is_none());
+                        assert_eq!(clocks, 1);
+                        let name = tools.iter().find(|t| t["type"] == "function").unwrap()["name"]
+                            .as_str()
+                            .unwrap();
+                        assert_ne!(name, "clock");
+                        assert_eq!(aliases.get(name).map(String::as_str), Some("clock"));
+                    } else {
+                        assert_eq!(clocks, 0);
+                        assert!(reasoning.get("experimental").is_none());
+                        if url.ends_with("/backend-api/codex") {
+                            assert_eq!(reasoning["effort"], "disabled");
+                        } else {
+                            assert_ne!(reasoning["effort"], "disabled");
+                            assert_ne!(reasoning["effort"], "persistent");
+                        }
+                    }
+                }
+            }
+        }
+        for model in ["gpt-6.3-astra-preview", "gpt-6.2-astra", "gpt-6.3-sol"] {
+            let req = NormalizedRequest::new(model, sample_messages())
+                .with_reasoning_effort(Some("persistent".into()));
+            let (body, _) = transport().build_wire(&req, false).unwrap();
+            assert!(body["reasoning"].get("experimental").is_none());
+            assert_ne!(body["reasoning"]["effort"], "disabled");
+            assert_ne!(body["reasoning"]["effort"], "persistent");
+        }
+    }
+
+    #[test]
+    fn astra_persistent_preserves_only_current_turn_timing_on_the_public_route() {
+        #[derive(Default)]
+        struct Observer(std::sync::Mutex<Vec<Value>>);
+        impl EventObserver for Observer {
+            fn on_event(&self, _: &NormalizedEvent) {}
+            fn on_response_metadata(&self, _: Option<&Value>, items: &[Value]) {
+                *self.0.lock().unwrap() = items.to_vec();
+            }
+        }
+        let model = "gpt-6.3-astra";
+        let observer = Observer::default();
+        let mut acc = CodexStreamAccumulator::new(HashMap::new());
+        acc.enable_reasoning_capture();
+        let deadline = json!({"type":"reasoning_deadline","id":"rd_1","deadline":1780000000,"reason":"task","ignored":"not on wire"});
+        let clock =
+            json!({"type":"clock_call","id":"ck_1","call_id":"call_1","status":"completed"});
+        let output = json!({"type":"clock_call_output","id":"co_1","call_id":"call_1","output":"time","status":"completed"});
+        let reminder =
+            json!({"type":"current_time_reminder","id":"tr_1","current_time":1779999900});
+        let frames = [
+            json!({"type":"response.output_item.done","output_index":0,"item":deadline}),
+            json!({"type":"response.completed","response":{"output":[deadline,clock,output,reminder]}}),
+        ];
+        let fixture: String = frames.iter().map(|v| format!("data: {v}\n\n")).collect();
+        feed_all(&mut acc, &fixture);
+        transport().publish_accumulated_metadata(&observer, model, &mut acc);
+        let meta = observer.0.into_inner().unwrap();
+        assert_eq!(meta.len(), 4);
+        let mut req=NormalizedRequest::new(model,vec![
+            json!({"role":"user","content":"task"}),
+            json!({"role":"assistant","content":"","codex_reasoning_items":meta,
+                "tool_calls":[{"id":"call_a","type":"function","function":{"name":"read","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call_a","content":"ok"}),
+        ]).with_reasoning_effort(Some("persistent".into()));
+        let body = transport().build_wire(&req, false).unwrap().0;
+        let ids: Vec<_> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["rd_1", "ck_1", "co_1", "tr_1"]);
+        assert!(!body.to_string().contains("not on wire"));
+        let has_deadline = |client: CodexTransport, r: &NormalizedRequest| {
+            client
+                .build_wire(r, false)
+                .unwrap()
+                .0
+                .to_string()
+                .contains("rd_1")
+        };
+        assert!(!has_deadline(
+            CodexTransport::new(CodexConfig::new("https://eu.api.openai.com/v1", None, None)),
+            &req
+        ));
+        assert!(!has_deadline(
+            transport(),
+            &req.clone().with_reasoning_effort(Some("high".into()))
+        ));
+        req.messages
+            .push(json!({"role":"user","content":"new task"}));
+        assert!(!has_deadline(transport(), &req));
+        // The same user-role boundary can be a steer during the root turn.
+        // Only the working copy of fresh timing metadata carries this marker.
+        for item in req.messages[1]["codex_reasoning_items"]
+            .as_array_mut()
+            .unwrap()
+        {
+            item["_current_turn"] = json!(true);
+        }
+        assert!(has_deadline(transport(), &req));
+        assert!(
+            !transport()
+                .build_wire(&req, false)
+                .unwrap()
+                .0
+                .to_string()
+                .contains("_current_turn")
+        );
+    }
+
+    #[test]
     fn direct_openai_reasoning_efforts_respect_model_generation() {
         for (model, requested, expected) in [
             ("gpt-6-luna", "none", Some("none")),
@@ -2603,7 +2896,8 @@ mod tests {
             json!({"type": "function", "name": "web_search", "description": "", "strict": false, "parameters": {}}),
             json!({"type": "function", "name": "tool_search", "description": "", "strict": false, "parameters": {}}),
         ];
-        let (rewritten, aliases) = alias_wire_tools(tools.clone(), "https://opencode.ai/zen/v1");
+        let (rewritten, aliases) =
+            alias_wire_tools(tools.clone(), "https://opencode.ai/zen/v1", false);
         assert_eq!(rewritten[0]["name"], "hermes_web_search");
         assert_eq!(
             aliases.get("hermes_web_search").map(String::as_str),
@@ -2614,7 +2908,7 @@ mod tests {
             "opencode does not reserve tool_search"
         );
 
-        let (rewritten, aliases) = alias_wire_tools(tools, "https://api.openai.com/v1");
+        let (rewritten, aliases) = alias_wire_tools(tools, "https://api.openai.com/v1", false);
         assert_eq!(rewritten[0]["name"], "web_search");
         assert_eq!(rewritten[1]["name"], "hermes_tool_search");
         assert!(aliases.contains_key("hermes_tool_search"));

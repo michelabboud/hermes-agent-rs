@@ -21359,22 +21359,40 @@ fn handle_tui_command(
         "reasoning" => {
             let (rest, global) = split_scope_flags(arg);
             let word = rest.trim().to_lowercase();
+            let model = app
+                .model_once
+                .as_deref()
+                .or(model_override.as_deref())
+                .unwrap_or(&ctx.model)
+                .to_owned();
+            let persistent_allowed =
+                super::chat_reasoning_effort(ctx, &model, Some("persistent"), None).is_some();
+            let levels = hermes_agent::turn_factory::VALID_REASONING_EFFORTS
+                .iter()
+                .copied()
+                .filter(|level| *level != "persistent" || persistent_allowed)
+                .collect::<Vec<_>>()
+                .join("|");
             let current = app
                 .reasoning_override
                 .clone()
                 .unwrap_or_else(|| ctx.reasoning_effort.clone());
+            let current = super::chat_reasoning_effort(ctx, &model, current.as_deref(), None);
             match word.as_str() {
                 "" | "status" => {
-                    app.push_system(&[format!(
-                        "Reasoning effort: {} (display {}, recap {}).",
-                        current.as_deref().unwrap_or("(unset)"),
-                        if app.verbose { "on" } else { "off" },
-                        if app.reasoning_full {
-                            "full"
-                        } else {
-                            "clamped"
-                        }
-                    )]);
+                    app.push_system(&[
+                        format!(
+                            "Reasoning effort: {} (display {}, recap {}).",
+                            current.as_deref().unwrap_or("(unset)"),
+                            if app.verbose { "on" } else { "off" },
+                            if app.reasoning_full {
+                                "full"
+                            } else {
+                                "clamped"
+                            }
+                        ),
+                        format!("Usage: /reasoning [{levels}|show|hide] [--global|--session]"),
+                    ]);
                 }
                 "show" | "on" => {
                     app.verbose = true;
@@ -21407,7 +21425,11 @@ fn handle_tui_command(
                         )]),
                     }
                 }
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => {
+                level if hermes_agent::turn_factory::VALID_REASONING_EFFORTS.contains(&level) => {
+                    if word == "persistent" && !persistent_allowed {
+                        app.push_system(&[super::persistent_reasoning_unavailable(&model)]);
+                        return SlashOutcome::Handled;
+                    }
                     let value = if word == "none" {
                         Some(None)
                     } else {
@@ -21443,7 +21465,9 @@ fn handle_tui_command(
                     }
                 }
                 _ => {
-                    app.push_system(&["Usage: /reasoning [none|minimal|low|medium|high|xhigh|max|ultra|show|hide] [--global|--session]".to_owned()]);
+                    app.push_system(&[format!(
+                        "Usage: /reasoning [{levels}|show|hide] [--global|--session]"
+                    )]);
                 }
             }
         }
@@ -35515,6 +35539,96 @@ mod tests {
         ] {
             assert!(text.contains(needle), "{needle} missing from help:\n{text}");
         }
+    }
+
+    #[test]
+    fn persistent_tui_effort_refuses_ineligible_saves_without_changing_settings() {
+        for (provider, base, model, allowed) in [
+            ("openai", "https://api.openai.com/v1", "gpt-6.3-astra", true),
+            (
+                "openai-codex",
+                "https://chatgpt.com/backend-api/codex",
+                "gpt-6.3-astra-900k",
+                true,
+            ),
+            ("openai", "https://relay.example/v1", "gpt-6.3-astra", false),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "gpt-6.2-astra",
+                false,
+            ),
+            (
+                "anthropic",
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-5-6",
+                false,
+            ),
+        ] {
+            let home = tempfile::tempdir().expect("tempdir");
+            let yaml = format!(
+                "model:\n  provider: {provider}\n  base_url: {base}\n  api_key: synthetic-key\n  default: {model}\nagent:\n  reasoning_effort: high\n  service_tier: priority\n"
+            );
+            std::fs::write(home.path().join("config.yaml"), &yaml).expect("config");
+            let ctx = offline_ctx(home.path(), model);
+            let mut app = App::new("default");
+            run_cmd(&mut app, &ctx, "/reasoning high");
+            run_cmd(&mut app, &ctx, "/reasoning persistent --global");
+            let expected = if allowed { "persistent" } else { "high" };
+            assert_eq!(
+                app.reasoning_override,
+                Some(Some(expected.to_owned())),
+                "{provider}/{model}"
+            );
+            if allowed {
+                assert_eq!(
+                    hermes_agent::turn_factory::config_reasoning_effort_at(home.path()).as_deref(),
+                    Some("persistent")
+                );
+                let config = read_profile_config_value(home.path()).expect("saved config");
+                assert_eq!(config["agent"]["service_tier"], "priority");
+            } else {
+                assert!(joined(&app).contains("GPT-6.3 Astra"), "{}", joined(&app));
+                assert_eq!(
+                    std::fs::read_to_string(home.path().join("config.yaml"))
+                        .expect("unchanged config"),
+                    yaml
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_tui_effort_uses_the_interactively_switched_model() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let ctx = offline_ctx(home.path(), "openai/gpt-6.3-astra");
+        let mut app = App::new("default");
+        let mut session_override = None;
+        let mut model_override = None;
+        handle_tui_command(
+            &mut app,
+            &ctx,
+            "/reasoning high",
+            &mut session_override,
+            &mut model_override,
+        );
+        handle_tui_command(
+            &mut app,
+            &ctx,
+            "/model openai/gpt-6.2-astra",
+            &mut session_override,
+            &mut model_override,
+        );
+        handle_tui_command(
+            &mut app,
+            &ctx,
+            "/reasoning persistent",
+            &mut session_override,
+            &mut model_override,
+        );
+        assert_eq!(model_override.as_deref(), Some("openai/gpt-6.2-astra"));
+        assert_eq!(app.reasoning_override, Some(Some("high".to_owned())));
+        assert!(joined(&app).contains("GPT-6.3 Astra"), "{}", joined(&app));
     }
 
     #[test]

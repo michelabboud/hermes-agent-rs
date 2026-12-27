@@ -364,7 +364,13 @@ impl ObserverAdapter {
         let mut tool_call_positions: HashMap<String, i64> = HashMap::new();
         for item in metadata.replay_items {
             match item["type"].as_str() {
-                Some("reasoning") => encrypted.push(item),
+                Some(
+                    "reasoning"
+                    | "reasoning_deadline"
+                    | "clock_call"
+                    | "clock_call_output"
+                    | "current_time_reminder",
+                ) => encrypted.push(item),
                 Some("codex.tool_call_position") => {
                     let call_id = item["call_id"].as_str().unwrap_or_default();
                     if !call_id.trim().is_empty()
@@ -786,7 +792,10 @@ impl Agent {
         // building belongs to hermes-context.
         let mut messages: Vec<serde_json::Value> =
             match self.session.load_messages_with_reasoning(session_id).await {
-                Ok(records) if !records.is_empty() => records.iter().map(replay_to_json).collect(),
+                Ok(records) if !records.is_empty() => records
+                    .iter()
+                    .map(|row| replay_to_json(row, false))
+                    .collect(),
                 _ => vec![user_json(&persisted_text)],
             };
         if !images.is_empty()
@@ -802,6 +811,13 @@ impl Agent {
             last["content"] = parts;
         }
 
+        // Steers and continuation nudges add user-role rows inside the turn.
+        // Keep the root identity stable across those rows and model retries.
+        let root_turn = format!(
+            "{}:{}",
+            messages.len(),
+            hermes_cron::delegate::sha256_hex(persisted_text.as_bytes())
+        );
         let mut api_calls = 0usize;
         let mut outer_errors = 0usize;
         let mut last_assistant_text: Option<String> = None;
@@ -941,7 +957,23 @@ impl Agent {
                     temperature: None,
                     max_tokens: None,
                 };
-                match self.call_model(&req, &visible_prefix).await {
+                let request = self.call_model(&req, &visible_prefix);
+                let outcome = if let Some(store) = self.usage_store.clone() {
+                    let session = session_id.as_str().to_owned();
+                    let root = root_turn.clone();
+                    hermes_llm::with_codex_turn_ledger(
+                        move |input, tools, active| {
+                            crate::persistent_turn::apply(
+                                &store, &session, input, tools, active, &root,
+                            )
+                        },
+                        request,
+                    )
+                    .await
+                } else {
+                    request.await
+                };
+                match outcome {
                     ModelOutcome::Ok {
                         model,
                         was_stream,
@@ -1105,6 +1137,7 @@ impl Agent {
                 .finish_reason
                 .as_deref()
                 .map(|reason| reason.to_ascii_lowercase());
+            let expired = finish.as_deref() == Some("reasoning_deadline_exceeded");
             let is_unfinished = matches!(finish.as_deref(), Some("length" | "incomplete"));
             let unconfirmed_tools = !response.tool_calls.is_empty()
                 && (finish.as_deref() != Some("tool_calls")
@@ -1133,7 +1166,7 @@ impl Agent {
                 ));
             }
 
-            if unconfirmed_tools {
+            if unconfirmed_tools && !expired {
                 // A tool preview can arrive before the provider commits the round.
                 if length_continuations < self.config.max_length_continuations {
                     length_continuations += 1;
@@ -1151,11 +1184,11 @@ impl Agent {
             // dispatch, length continuation, or completion): the
             // next attempt shows its own text from scratch.
             visible_prefix.clear();
-            if is_unfinished || is_stub_finish {
+            if expired || is_unfinished || is_stub_finish {
                 if !response.text.is_empty() {
                     fragments.push((response.text.clone(), is_stub_finish));
                 }
-                if length_continuations < self.config.max_length_continuations {
+                if !expired && length_continuations < self.config.max_length_continuations {
                     length_continuations += 1;
                     retry.arm_length_continuation();
                     debug_assert!(retry.take_length_continuation());
@@ -1195,7 +1228,12 @@ impl Agent {
                     completed: false,
                     failed: false,
                     interrupted: false,
-                    turn_exit_reason: REASON_TRUNCATED.to_owned(),
+                    turn_exit_reason: if expired {
+                        "reasoning_deadline_exceeded"
+                    } else {
+                        REASON_TRUNCATED
+                    }
+                    .to_owned(),
                     messages_len: messages.len(),
                 });
             }
@@ -1710,7 +1748,7 @@ impl Agent {
         reasoning: MessageReasoning,
     ) -> Result<(), hermes_contracts::ContractsError> {
         let message = ReplayMessage { record, reasoning };
-        messages.push(replay_to_json(&message));
+        messages.push(replay_to_json(&message, true));
         self.session
             .append_message_with_reasoning(session_id, message)
             .await
@@ -2017,7 +2055,7 @@ fn assistant_tool_calls_record(
 }
 
 /// Restore both the ordinary row and provider metadata in the working transcript.
-fn replay_to_json(message: &ReplayMessage) -> serde_json::Value {
+fn replay_to_json(message: &ReplayMessage, current_turn: bool) -> serde_json::Value {
     let record = &message.record;
     let mut obj = serde_json::Map::new();
     obj.insert("role".to_owned(), serde_json::json!(record.role));
@@ -2058,6 +2096,26 @@ fn replay_to_json(message: &ReplayMessage) -> serde_json::Value {
     ] {
         if let Some(value) = value {
             obj.insert(key.to_owned(), value);
+        }
+    }
+    // Internal user-role nudges and steers do not start a new task. Mark
+    // only the working copy, overwriting any stale imported marker on load.
+    if let Some(items) = obj
+        .get_mut("codex_reasoning_items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for item in items {
+            if matches!(
+                item["type"].as_str(),
+                Some(
+                    "reasoning_deadline"
+                        | "clock_call"
+                        | "clock_call_output"
+                        | "current_time_reminder"
+                )
+            ) {
+                item["_current_turn"] = serde_json::Value::Bool(current_turn);
+            }
         }
     }
     serde_json::Value::Object(obj)

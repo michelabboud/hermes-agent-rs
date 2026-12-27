@@ -48,7 +48,10 @@ pub use anthropic::{
 pub use client::{
     CodexRefreshTokens, OpenAiChatConfig, OpenAiChatTransport, post_codex_refresh_token,
 };
-pub use codex::{CodexConfig, CodexStreamAccumulator, CodexTransport, is_official_codex_base_url};
+pub use codex::{
+    CodexConfig, CodexStreamAccumulator, CodexTransport, is_official_codex_base_url,
+    supports_persistent_reasoning, with_codex_turn_ledger,
+};
 pub use fake::{FakeStep, FakeTransport};
 pub use model_route::{
     is_native_model_endpoint, native_provider_slug, normalize_model_for_provider,

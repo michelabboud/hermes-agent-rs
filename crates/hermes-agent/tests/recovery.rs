@@ -615,3 +615,32 @@ async fn stop_gate_fn_pointer_builder_holds_once() {
     assert!(result.completed, "{result:?}");
     assert_eq!(result.final_response.as_deref(), Some("attempt two"));
 }
+
+#[tokio::test]
+async fn astra_persistent_deadline_stops_without_renewing_or_losing_partial_text() {
+    for text in ["partial result", ""] {
+        let transport = Arc::new(FakeTransport::new());
+        transport.script_stream([
+            Ok(text_events(text, "reasoning_deadline_exceeded")),
+            Ok(text_events("unexpected retry", "stop")),
+        ]);
+        let session = Arc::new(FakeSessionPort::new());
+        let mut config = AgentConfig::new("gpt-6.3-astra");
+        config.reasoning_effort = Some("persistent".into());
+        let agent = make_agent(transport.clone(), session.clone(), config);
+        let result = agent
+            .run_conversation(&SessionId::new("astra-deadline"), "research")
+            .await
+            .unwrap();
+        assert!(!result.completed);
+        assert_eq!(result.turn_exit_reason, "reasoning_deadline_exceeded");
+        assert_eq!(
+            result.final_response.as_deref(),
+            (!text.is_empty()).then_some(text)
+        );
+        assert_eq!(transport.requests().len(), 1);
+        if !text.is_empty() {
+            assert_eq!(session.stored()[1].content.as_deref(), Some(text));
+        }
+    }
+}

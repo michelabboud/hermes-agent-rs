@@ -36,6 +36,7 @@ pub mod curator_fork;
 pub mod error;
 pub mod gates;
 pub mod partial;
+mod persistent_turn;
 pub mod policy;
 pub(crate) mod provider_refresh;
 pub(crate) mod provider_refresh_transport;

@@ -390,10 +390,30 @@ pub fn config_terminal_backend_at(home: &Path) -> String {
 /// Canonical reasoning-effort words (upstream `VALID_REASONING_EFFORTS`
 /// plus `none`); unknown config values read as unset.
 pub const VALID_REASONING_EFFORTS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
 ];
 
 pub fn config_reasoning_effort_at(home: &Path) -> Option<String> {
+    let word = saved_reasoning_effort_at(home)?;
+    if word == "persistent" {
+        let model = config_model_at(home)?;
+        reasoning_effort_for_chat_route(&model, home, &ProfileSecrets::default(), Some(&word))
+    } else {
+        Some(word)
+    }
+}
+
+/// Keep a preference until the final model override and endpoint are known.
+/// A caller preparing a turn must apply the route gate before sending it.
+pub fn saved_reasoning_effort_at(home: &Path) -> Option<String> {
     let values = profile_config_values_at(home)?;
     match values.merged.get("agent")?.get("reasoning_effort")? {
         serde_json::Value::Bool(false) => Some("none".to_owned()),
@@ -9184,6 +9204,80 @@ fn effective_provider_selector<'a>(
         .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("auto"))
 }
 
+/// Persistent is a direct Responses capability. The selected provider must
+/// match the destination; an OpenAI API-key route cannot borrow Codex semantics.
+pub fn persistent_reasoning_supported_on_route(
+    wire: JudgeWire,
+    model: &str,
+    base_url: &str,
+) -> bool {
+    hermes_llm::supports_persistent_reasoning(model, base_url)
+        && match wire {
+            JudgeWire::OpenAi => !is_official_codex_base_url(base_url),
+            JudgeWire::Codex => is_official_codex_base_url(base_url),
+            JudgeWire::Anthropic => false,
+        }
+}
+
+/// Configuration can explicitly select a different protocol/runtime. Only
+/// Responses modes implemented by this build can offer Persistent reasoning.
+pub fn persistent_reasoning_mode_supported(model_config: &serde_json::Value) -> bool {
+    for key in ["api_mode", "openai_runtime"] {
+        if let Some(value) = model_config.get(key).filter(|value| !value.is_null()) {
+            let Some(mode) = value.as_str() else {
+                return false;
+            };
+            if !matches!(
+                mode.trim().to_ascii_lowercase().as_str(),
+                "" | "auto" | "hermes" | "default" | "codex_responses"
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the effective chat provider, model, endpoint and configured mode
+/// offer Persistent reasoning. This inspects configuration without credentials
+/// or account-catalog I/O; the transport validates its final endpoint again.
+pub fn chat_persistent_reasoning_supported(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+) -> bool {
+    let config = profile_config_value_with_secrets_at(profile_home, secrets).unwrap_or_default();
+    if !persistent_reasoning_mode_supported(&config["model"]) {
+        return false;
+    }
+    let Ok(route) = chat_route_at(
+        model,
+        profile_home,
+        secrets,
+        secrets.provider_pin.as_deref(),
+    ) else {
+        return false;
+    };
+    persistent_reasoning_supported_on_route(route.wire, model, &route.base_url)
+}
+
+/// Keep unrelated effort settings intact while a model or endpoint switch
+/// makes a saved/session Persistent preference ineligible for this turn.
+pub fn reasoning_effort_for_chat_route(
+    model: &str,
+    profile_home: &Path,
+    secrets: &ProfileSecrets,
+    effort: Option<&str>,
+) -> Option<String> {
+    let effort = effort?;
+    if effort.trim().eq_ignore_ascii_case("persistent") {
+        chat_persistent_reasoning_supported(model, profile_home, secrets)
+            .then(|| "persistent".to_owned())
+    } else {
+        Some(effort.to_owned())
+    }
+}
+
 /// Whether the route a chat turn with `model` takes offers the service
 /// tier `tier` ([`TIER_PRIORITY`] or [`TIER_ULTRAFAST`]). Only the
 /// provider's own endpoint does: a relay may refuse the field or charge
@@ -9414,14 +9508,16 @@ fn turn_agent_config(
         config.max_iterations = max_turns;
     }
     config.tool_search = tool_search_config_at(profile_home);
-    config.reasoning_effort = match reasoning_effort {
+    let reasoning_effort = match reasoning_effort {
         Some(effort) => Some(effort.to_owned()),
         None => secrets
             .reasoning_effort_pin
             .clone()
             .or_else(|| preferences.and_then(preference_reasoning_effort))
-            .or_else(|| config_reasoning_effort_at(profile_home)),
+            .or_else(|| saved_reasoning_effort_at(profile_home)),
     };
+    config.reasoning_effort =
+        reasoning_effort_for_chat_route(model, profile_home, secrets, reasoning_effort.as_deref());
     config.service_tier = match preferences.and_then(preference_service_tier) {
         Some(chosen) => chosen
             .filter(|tier| chat_tier_supported(model, profile_home, secrets, tier))
@@ -15178,8 +15274,8 @@ fallback_providers:
                 format!("model:\n  provider: {provider}\n  base_url: {relay}\n"),
             )
             .unwrap();
-            let by_override = chat_route_at("claude-sonnet-4", home, &secrets, Some("anthropic"))
-                .unwrap();
+            let by_override =
+                chat_route_at("claude-sonnet-4", home, &secrets, Some("anthropic")).unwrap();
             assert_eq!(by_override.wire, JudgeWire::Anthropic, "{provider}");
             assert_eq!(
                 by_override.base_url, JUDGE_ANTHROPIC_BASE_URL,
@@ -18607,6 +18703,169 @@ fallback_providers:
             .map(|message| message["role"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    }
+
+    #[test]
+    fn persistent_effort_returns_when_the_actual_turn_selects_astra_again() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("config.yaml"), "model:\n  provider: openai\n  default: gpt-4o-mini\nagent:\n  reasoning_effort: persistent\n").unwrap();
+        let config = chat_agent_config(
+            home.path(),
+            &ProfileSecrets::default(),
+            "gpt-6.3-astra",
+            "cli",
+            &serde_json::Value::Null,
+        );
+        assert_eq!(config.reasoning_effort.as_deref(), Some("persistent"));
+    }
+
+    #[test]
+    fn persistent_effort_is_read_and_applied_only_on_direct_astra_responses_routes() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, home.path(), None);
+        for (provider, base, model, mode, allowed) in [
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "gpt-6.3-astra",
+                "codex_responses",
+                true,
+            ),
+            (
+                "openai-api",
+                "https://us.api.openai.com/v1",
+                "gpt-6.3-astra-900k",
+                "auto",
+                true,
+            ),
+            (
+                "openai-codex",
+                "https://chatgpt.com/backend-api/codex",
+                "gpt-6.3-astra",
+                "codex_responses",
+                true,
+            ),
+            (
+                "openai",
+                "https://relay.example/v1",
+                "gpt-6.3-astra",
+                "codex_responses",
+                false,
+            ),
+            (
+                "openai",
+                "https://api.openai.com.evil.example/v1",
+                "gpt-6.3-astra",
+                "codex_responses",
+                false,
+            ),
+            (
+                "openai",
+                "https://chatgpt.com/backend-api/codex",
+                "gpt-6.3-astra",
+                "codex_responses",
+                false,
+            ),
+            (
+                "openai-codex",
+                "https://api.openai.com/v1",
+                "gpt-6.3-astra",
+                "codex_responses",
+                false,
+            ),
+            (
+                "anthropic",
+                "https://api.openai.com/v1",
+                "gpt-6.3-astra",
+                "codex_responses",
+                false,
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "gpt-6.2-astra",
+                "codex_responses",
+                false,
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "gpt-6.3-astra-pro",
+                "codex_responses",
+                false,
+            ),
+            (
+                "openai",
+                "https://api.openai.com/v1",
+                "gpt-6.3-astra",
+                "chat_completions",
+                false,
+            ),
+        ] {
+            let yaml = format!(
+                "model:\n  provider: {provider}\n  base_url: {base}\n  api_key: synthetic-key\n  default: {model}\n  api_mode: {mode}\nagent:\n  reasoning_effort: persistent\n  max_turns: 3\n  service_tier: priority\n"
+            );
+            std::fs::write(home.path().join("config.yaml"), &yaml).expect("config");
+            let expected = allowed.then_some("persistent");
+            assert_eq!(
+                config_reasoning_effort_at(home.path()).as_deref(),
+                expected,
+                "{provider}/{model}/{base}/{mode}"
+            );
+            for explicit in [None, Some("persistent")] {
+                let config = turn_agent_config(
+                    home.path(),
+                    &secrets,
+                    model,
+                    "cli",
+                    explicit,
+                    Some(&serde_json::json!({"reasoning_effort": "persistent"})),
+                );
+                assert_eq!(
+                    config.reasoning_effort.as_deref(),
+                    expected,
+                    "{provider}/{model}/{base}/{mode}"
+                );
+                assert_eq!(config.max_iterations, 3);
+                assert_eq!(config.service_tier.as_deref(), Some("priority"));
+            }
+            let other = turn_agent_config(home.path(), &secrets, model, "cli", Some("high"), None);
+            assert_eq!(other.reasoning_effort.as_deref(), Some("high"));
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("config.yaml"))
+                    .expect("config after read"),
+                yaml
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_effort_cannot_follow_a_model_or_endpoint_switch() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(home.path().join("config.yaml"),
+            "model:\n  provider: openai\n  default: gpt-6.3-astra\nagent:\n  reasoning_effort: persistent\n"
+        ).expect("config");
+        let env = ProcessEnvSnapshot::from_vars(std::iter::empty::<(&str, &str)>());
+        let secrets = ProfileSecrets::load(&env, home.path(), None);
+        for model in ["gpt-6.2-astra", "anthropic/claude-sonnet-5-6"] {
+            let config = turn_agent_config(
+                home.path(),
+                &secrets,
+                model,
+                "cli",
+                Some("persistent"),
+                None,
+            );
+            assert!(
+                config.reasoning_effort.is_none(),
+                "{model}: {:?}",
+                config.reasoning_effort
+            );
+        }
+        let relay = secrets.with_base_url_pin(Some("https://relay.example/v1"));
+        let config = turn_agent_config(home.path(), &relay, "gpt-6.3-astra", "cli", None, None);
+        assert!(config.reasoning_effort.is_none());
     }
 
     #[test]

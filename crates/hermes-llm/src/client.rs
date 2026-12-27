@@ -265,7 +265,7 @@ impl OpenAiChatTransport {
                     // raw JSON. There is no OpenAI SDK kwargs layer here.
                     body["extra_body"] = json!({"google": {"thinking_config": thinking}});
                 }
-            } else {
+            } else if !effort.trim().eq_ignore_ascii_case("persistent") {
                 body["extra_body"] = if effort == "none" {
                     json!({"reasoning": {"enabled": false}})
                 } else {

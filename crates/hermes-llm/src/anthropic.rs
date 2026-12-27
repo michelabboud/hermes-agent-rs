@@ -389,7 +389,9 @@ impl AnthropicTransport {
                     body["thinking"] = json!({"type": off_type});
                 }
             }
-            Some(effort) if !effort.is_empty() => {
+            Some(effort)
+                if !effort.is_empty() && !effort.trim().eq_ignore_ascii_case("persistent") =>
+            {
                 let mapped = if effort == "xhigh" { "max" } else { effort };
                 body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
                 body["output_config"] = json!({"effort": mapped});

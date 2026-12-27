@@ -72,6 +72,21 @@ Known open items are tracked in [unresolved gaps](docs/04-unresolved-gaps.md). H
 Wave-0 coordinator decision (serde-saphyr behind an adapter is the plan recommendation), a few crate checks are marked
 UNVERIFIED-429 pending re-verification; the [troll](https://github.com/michelabboud/troll) reservation (`hermes-agent-rs`: gateway/dashboard/tui-ws/a2a) was executed at Wave 3 start and verified clean by `troll doctor`. Live-browser/Discord/Matrix/voice hardware paths sit behind Cargo features (see docs/12).
 
+## Persistent reasoning on GPT-6.3 Astra
+
+Select `gpt-6.3-astra` or its `-900k` picker alias on a direct OpenAI Responses
+or Codex OAuth connection. In the TUI, use `/reasoning persistent` for this
+session or `/reasoning persistent --global` to save the preference. For one CLI
+run, pass `--reasoning persistent`. Use `/reasoning high` to return to fixed effort.
+Model access depends on the account. Switching to an incompatible model or
+relay leaves persistent mode off for that request.
+
+Public OpenAI requests use a hosted clock. If the reasoning deadline expires,
+Hermes keeps partial output and ends the turn. Direct Codex uses the bundled
+instructions and records context updates in the Rust profile database for
+resume. Rust does not currently fetch per-account Codex budget instructions.
+See the [protocol decision](docs/adr/0007-persistent-reasoning.md).
+
 ## References
 
 - Upstream project: [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)

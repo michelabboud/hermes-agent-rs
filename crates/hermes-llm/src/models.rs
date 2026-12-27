@@ -896,7 +896,10 @@ fn is_official_openai_base(base_url: &str) -> bool {
 fn is_astra_model_id(model_id: &str) -> bool {
     let lower = model_id.trim().to_lowercase();
     let bare = lower.rsplit('/').next().unwrap_or("");
-    matches!(bare, "gpt-6-astra" | "gpt-6-astra-900k")
+    matches!(
+        bare,
+        "gpt-6-astra" | "gpt-6-astra-900k" | "gpt-6.3-astra" | "gpt-6.3-astra-900k"
+    )
 }
 
 /// Upstream `_openai_catalog` intersection for the official host:
@@ -2133,6 +2136,22 @@ mod tests {
             parsed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["opaque-6", "opaque-7", "vendor/imagegen-1", "myflux-1"]
         );
+    }
+
+    #[test]
+    fn persistent_astra_models_are_retained_only_when_the_live_catalog_lists_them() {
+        let live: Vec<ListedModel> = ["gpt-6.3-astra", "vendor/gpt-6.3-astra-900k"]
+            .into_iter()
+            .map(|id| ListedModel {
+                id: id.to_owned(),
+                context_length: Some(900_000),
+            })
+            .collect();
+        let listed = official_openai_intersection(&live);
+        assert_eq!(listed, live);
+        let offline = curated_model_ids("openai", "gpt-4o");
+        assert!(!offline.iter().any(|id| id.starts_with("gpt-6.3-astra")));
+        assert_eq!(CODEX_CURATED_MODELS.first().copied(), Some("gpt-6-sol"));
     }
 
     #[test]
