@@ -659,3 +659,46 @@ async fn usage_window_is_terminal_before_the_nonstreaming_retry() {
     assert_eq!(result.turn_exit_reason, hermes_agent::REASON_BILLING_FAILED);
     assert_eq!(transport.requests().len(), 1);
 }
+
+#[tokio::test]
+async fn rejected_stream_login_never_replays_the_turn_as_a_complete_request() {
+    for status in [401, 403] {
+        let transport = Arc::new(FakeTransport::new());
+        transport.script_stream([Err(TransportError::Provider(format!(
+            "HTTP {status}: rejected"
+        )))]);
+        let session = Arc::new(FakeSessionPort::new());
+        let agent = make_agent(
+            transport.clone(),
+            session,
+            AgentConfig::new("xai-oauth/model"),
+        );
+        let result = agent
+            .run_conversation(&SessionId::new("rejected-login"), "question")
+            .await
+            .expect("turn result");
+        assert_eq!(result.turn_exit_reason, "auth_failed");
+        assert_eq!(transport.requests().len(), 1, "HTTP {status}");
+    }
+}
+
+#[tokio::test]
+async fn rejected_complete_login_takes_priority_over_retryable_stream_failure() {
+    let transport = Arc::new(FakeTransport::new());
+    transport.script_stream([Err(TransportError::Transport("timeout".into()))]);
+    transport.script_complete([Err(TransportError::Provider(
+        "HTTP 401: rate limit on login".into(),
+    ))]);
+    let session = Arc::new(FakeSessionPort::new());
+    let agent = make_agent(
+        transport.clone(),
+        session,
+        AgentConfig::new("xai-oauth/model"),
+    );
+    let result = agent
+        .run_conversation(&SessionId::new("rejected-fallback"), "question")
+        .await
+        .expect("turn result");
+    assert_eq!(result.turn_exit_reason, "auth_failed");
+    assert_eq!(transport.requests().len(), 2);
+}

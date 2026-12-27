@@ -51,6 +51,8 @@ in again on the dashboard Keys page when the Anthropic login expires.
 
 A failed request is associated with the credential that sent it. If an xAI
 login changes during a request, check the active account before retrying.
+Once the provider transport returns a login refusal, the agent ends the
+attempt. It will not switch from streaming to a second complete request.
 The monitor does not display xAI as a watched login.
 
 The suggested Rust command starts the dashboard for Codex or Anthropic.

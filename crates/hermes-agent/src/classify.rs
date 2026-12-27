@@ -13,7 +13,7 @@
 //! | [`FailoverClass::Retryable`] | `rate_limit`, `overloaded`, `server_error`, `timeout`, `unknown` | retry within `max_retries` |
 //! | [`FailoverClass::NonRetryable`] | `format_error`, `model_not_found` subset | fail fast |
 //!
-//! Check order is load-bearing and mirrors Python: content-policy phrases
+//! After explicit usage-window and authentication refusals, check content-policy phrases
 //! first (deterministic per request), then throttle wording (a throttling
 //! error that mentions tokens is rate limiting, not overflow — Python
 //! matches rate-limit before overflow), then empty-provider advisories
@@ -179,6 +179,14 @@ pub fn classify(error: &TransportError) -> FailoverClass {
         return FailoverClass::Billing;
     }
     let message = error_message(error).to_ascii_lowercase();
+    // Provider prose can mention throttling even when the wire rejected the
+    // login. Retrying could select a different account on the next preflight.
+    if matches!(error, TransportError::Provider(_))
+        && message.starts_with("http ")
+        && matches!(http_status(&message), Some(401 | 403))
+    {
+        return FailoverClass::Auth;
+    }
     if contains_any(&message, CONTENT_POLICY_PATTERNS) {
         return FailoverClass::ContentPolicy;
     }

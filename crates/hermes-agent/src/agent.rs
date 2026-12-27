@@ -1657,7 +1657,7 @@ impl Agent {
                 Err(error) => {
                     let partial =
                         std::mem::take(&mut *adapter.stream_text.lock().expect("stream text lock"));
-                    if !partial.is_empty() || hermes_providers::usage_window_exhausted(&error) {
+                    if !partial.is_empty() || terminal_transport_refusal(&error) {
                         return ModelOutcome::Failed {
                             error,
                             partial_text: (!partial.is_empty()).then_some(partial),
@@ -1682,7 +1682,7 @@ impl Agent {
                 )
             }
             Err(error) => ModelOutcome::Failed {
-                error: if hermes_providers::usage_window_exhausted(&error) {
+                error: if terminal_transport_refusal(&error) {
                     error
                 } else {
                     stream_error.unwrap_or(error)
@@ -1792,6 +1792,12 @@ impl Agent {
             messages_len,
         }
     }
+}
+
+// The transport owns credential renewal. A new complete request would
+// perform a fresh login lookup, even after the transport refused a retry.
+fn terminal_transport_refusal(error: &hermes_llm::TransportError) -> bool {
+    hermes_providers::usage_window_exhausted(error) || classify(error) == FailoverClass::Auth
 }
 
 /// Outcome of one model attempt inside the classifier retry loop.
