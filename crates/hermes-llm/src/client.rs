@@ -943,9 +943,32 @@ fn rate_headers_suffix(headers: &reqwest::header::HeaderMap) -> String {
     }
 }
 
+const USAGE_WINDOW_CODE: &str = "usage_window_and_credits_exhausted";
+
+fn usage_window_payload(body: &str) -> Option<Value> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let matched = value["code"] == USAGE_WINDOW_CODE || value["error"]["code"] == USAGE_WINDOW_CODE;
+    matched.then_some(value)
+}
+
+/// Recognize a structured quota refusal before applying text-based billing rules.
+pub fn is_usage_window_body(body: &str) -> bool {
+    usage_window_payload(
+        body.split_once("__rate_headers__")
+            .map_or(body, |(json, _)| json),
+    )
+    .is_some()
+}
+
 pub(crate) async fn error_body(resp: reqwest::Response, api_key: Option<&SecretString>) -> String {
+    let payment_required = resp.status() == reqwest::StatusCode::PAYMENT_REQUIRED;
     let suffix = rate_headers_suffix(resp.headers());
     let text = resp.text().await.unwrap_or_default();
+    // Preserve the decision even when the provider puts the code after a
+    // large message. Never include arbitrary response fields in this refusal.
+    if payment_required && usage_window_payload(&text).is_some() {
+        return json!({"code": USAGE_WINDOW_CODE, "message": "Included usage and credits exhausted. Wait for the usage window to reset or choose another model."}).to_string();
+    }
     let text = text.chars().take(512).collect::<String>();
     let combined = format!("{text}{suffix}");
     match api_key {

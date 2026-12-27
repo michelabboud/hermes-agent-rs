@@ -1,5 +1,5 @@
 {
- "_config_version": 57,
+ "_config_version": 61,
  "agent": {
   "agent_cache": {
    "idle_ttl_secs": 3600,
@@ -658,7 +658,8 @@
   "live_probe_timeout": 10
  },
  "fallback": {
-  "min_switch_reset_seconds": 0
+  "min_switch_reset_seconds": 0,
+  "on_usage_window": false
  },
  "fallback_providers": [],
  "file_read_max_chars": 100000,
@@ -770,10 +771,10 @@
  },
  "lsp": {
   "broken_retry_seconds": 0.0,
-  "enabled": true,
+  "enabled": false,
   "exclude_roots": [],
   "idle_timeout": 600.0,
-  "install_strategy": "auto",
+  "install_strategy": "manual",
   "package_manager": "npm",
   "servers": {},
   "trusted_workspaces": [],
@@ -1293,9 +1294,10 @@
   "beep_volume": 0.3,
   "client_direct": true,
   "gpt_live": {
+   "auth": "auto",
    "instructions": "",
-   "model": "gpt-live-1",
-   "voice": "marin"
+   "model": "",
+   "voice": "cedar"
   },
   "max_recording_seconds": 120,
   "record_key": "ctrl+b",
@@ -1306,7 +1308,7 @@
   ],
   "submit_mode": "direct",
   "thinking_sound": true,
-  "voice_chat_mode": "chained"
+  "voice_chat_mode": "auto"
  },
  "wake_word": {
   "capture": "auto",

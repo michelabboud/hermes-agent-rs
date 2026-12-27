@@ -44,9 +44,11 @@ pub use barge::{BargeConfig, BargeDetector, BargeInterrupt, BargeMonitor, BargeP
 pub use error::{Result, VoiceError};
 pub use live::{
     ConversationState, CreatedSession, FakeLiveTransport, GPT_LIVE_VOICES, LIVE_PERSONA,
-    LiveSession, LiveStatus, LiveTransport, SdpMedia, SdpOfferParams, SdpSession,
-    VOICE_LIVE_TURN_NOTE, build_sdp_offer, build_session_config, live_instructions, live_status,
-    parse_sdp, parse_sdp_answer, voice_chat_mode, voice_live_turn_note,
+    LiveCredentialKind, LiveSession, LiveStatus, LiveTransport, SdpMedia, SdpOfferParams,
+    SdpSession, VOICE_LIVE_TURN_NOTE, build_sdp_offer, build_session_config,
+    build_session_config_with_credential, live_instructions, live_model, live_status,
+    live_status_with_credential, parse_sdp, parse_sdp_answer, voice_chat_mode,
+    voice_live_turn_note,
 };
 pub use pipeline::{PipelineEvent, PipelineState, VoicePipeline};
 pub use playback::{FakeSink, Playback};

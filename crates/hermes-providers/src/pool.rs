@@ -1051,6 +1051,7 @@ pub fn record_pick(
 /// request through [`Self::complete_in_order`] or
 /// [`Self::stream_observed_in_order`].
 pub struct PoolTransport {
+    fallback_on_usage_window: bool,
     entries: Vec<PoolEntry>,
     attempts: Arc<Mutex<Vec<AttemptRecord>>>,
     preferred_start: Mutex<Option<usize>>,
@@ -2166,11 +2167,18 @@ impl PoolTransport {
             return Err(PoolError::EmptyPool);
         }
         Ok(PoolTransport {
+            fallback_on_usage_window: false,
             entries,
             attempts: Arc::new(Mutex::new(Vec::new())),
             preferred_start: Mutex::new(None),
             call_order: Mutex::new(None),
         })
+    }
+
+    /// Explicit permission to advance after a Nous usage window is exhausted.
+    pub fn with_usage_window_fallback(mut self, enabled: bool) -> Self {
+        self.fallback_on_usage_window = enabled;
+        self
     }
 
     /// Number of rungs.
@@ -2324,10 +2332,13 @@ impl PoolTransport {
         attempt_signals(error, now_unix_f64())
     }
 
-    fn outcome_for(classified: &ClassifiedError, has_next_rung: bool) -> AttemptOutcome {
+    fn outcome_for(&self, classified: &ClassifiedError, has_next_rung: bool) -> AttemptOutcome {
         let reason = classified.reason;
         let status_code = classified.status_code;
-        if has_next_rung && pool_advances(classified) {
+        if has_next_rung
+            && (pool_advances(classified)
+                || (reason == FailoverReason::UsageWindow && self.fallback_on_usage_window))
+        {
             AttemptOutcome::Advanced {
                 reason,
                 status_code,
@@ -2453,7 +2464,7 @@ impl PoolTransport {
                 }
                 Err(error) => {
                     let classified = classify_transport_error(&error, &entry.provider);
-                    let outcome = Self::outcome_for(&classified, position < last_position);
+                    let outcome = self.outcome_for(&classified, position < last_position);
                     let advanced = matches!(outcome, AttemptOutcome::Advanced { .. });
                     let signals = Self::signals_for(&error);
                     self.record(
@@ -2543,7 +2554,7 @@ impl PoolTransport {
                             status_code: classified.status_code,
                         }
                     } else {
-                        Self::outcome_for(&classified, position < last_position)
+                        self.outcome_for(&classified, position < last_position)
                     };
                     let advanced = matches!(outcome, AttemptOutcome::Advanced { .. });
                     let signals = Self::signals_for(&error);
@@ -2599,6 +2610,63 @@ mod tests {
             PoolTransport::new(Vec::new()).unwrap_err(),
             PoolError::EmptyPool
         );
+    }
+
+    #[tokio::test]
+    async fn usage_window_stops_before_a_paid_fallback_by_default() {
+        for stream in [false, true] {
+            for body in [
+                r#"{"code":"usage_window_and_credits_exhausted","message":"usage limit, try again in 5 minutes"}"#,
+                r#"{"error":{"code":"usage_window_and_credits_exhausted","message":"rate limit"}} __rate_headers__ x-reset=30"#,
+            ] {
+                let error = TransportError::Provider(format!("HTTP 402: {body}"));
+                let verdict = classify_transport_error(&error, "nous");
+                assert!(!pool_advances(&verdict));
+                assert!(!verdict.retryable);
+                assert_eq!(verdict.reason.as_str(), "usage_window");
+                let (_, primary) = fake_with_error(error);
+                let fallback =
+                    FakeTransport::from_responses(vec![NormalizedResponse::text("charged")]);
+                let pool = PoolTransport::new(vec![
+                    PoolEntry::new("nous", primary),
+                    PoolEntry::new("openai", Arc::new(fallback.clone())),
+                ])
+                .unwrap();
+                let request = req("m");
+                if stream {
+                    pool.stream(&request).await.unwrap_err();
+                } else {
+                    pool.complete(&request).await.unwrap_err();
+                }
+                assert_eq!(fallback.request_count(), 0);
+                assert_eq!(pool.attempts().len(), 1);
+            }
+        }
+        let (_, primary) = fake_with_error(TransportError::Provider(
+            r#"HTTP 402 Payment Required: {"code":"usage_window_and_credits_exhausted"}"#
+                .to_owned(),
+        ));
+        let fallback = FakeTransport::new();
+        fallback.script_stream([Ok(vec![])]);
+        let pool = PoolTransport::new(vec![
+            PoolEntry::new("nous", primary),
+            PoolEntry::new("openai", Arc::new(fallback.clone())),
+        ])
+        .unwrap()
+        .with_usage_window_fallback(true);
+        pool.stream(&req("m")).await.expect("explicit opt-in");
+        assert_eq!(fallback.request_count(), 1);
+        assert_eq!(pool.attempts().len(), 2);
+        for body in [
+            r#"HTTP 402: {"message":"usage_window_and_credits_exhausted"}"#,
+            r#"HTTP 402: {"code":"different"}"#,
+            r#"HTTP 429: {"code":"usage_window_and_credits_exhausted"}"#,
+        ] {
+            assert!(pool_advances(&classify_transport_error(
+                &TransportError::Provider(body.to_owned()),
+                "nous"
+            )));
+        }
     }
 
     #[tokio::test]

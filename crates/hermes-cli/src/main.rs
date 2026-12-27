@@ -25738,7 +25738,7 @@ mod tests {
             &std::fs::read_to_string(home.join("config.yaml")).expect("read"),
         )
         .expect("parse");
-        assert_eq!(doc["_config_version"], 57);
+        assert_eq!(doc["_config_version"], 61);
         assert_eq!(doc["model"]["default"], "bare-model");
         assert_eq!(doc["model"]["provider"], "root-provider");
         assert_eq!(doc["model"]["base_url"], "https://root.example/v1");
@@ -25766,7 +25766,7 @@ mod tests {
             &std::fs::read_to_string(home.join("config.yaml")).expect("read"),
         )
         .expect("parse");
-        assert_eq!(doc["_config_version"], 57);
+        assert_eq!(doc["_config_version"], 61);
         assert_eq!(doc["model"]["provider"], "nested-wins");
         assert!(doc.get("provider").is_none(), "{doc}");
     }

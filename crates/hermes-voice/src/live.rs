@@ -5,7 +5,7 @@
 //! Mirrors Python `speech/voice/live.py`: the browser/renderer owns
 //! the WebRTC media session; this backend performs the one server-side
 //! step — exchanging the SDP offer for an answer at
-//! `POST {base}/live/sessions` with the project key (which never
+//! `POST {base}/live/sessions` with the selected server-side credential (which never
 //! leaves the host and is never exposed by this API). The vendor
 //! handles VAD/barge-in inside its own full-duplex model; the
 //! conversation states here model *our* side of the delegation:
@@ -13,6 +13,9 @@
 //!
 //! No network code lives here: [`LiveTransport`] is injected (a fake
 //! in tests; a reqwest adapter by the integrator).
+
+//! ChatGPT subscription Calls uses a different wire and is explicitly refused
+//! by this interface before the injected transport is used.
 
 use crate::error::{Result, VoiceError};
 use serde_json::{Value, json};
@@ -24,12 +27,51 @@ use std::collections::VecDeque;
 pub const GPT_LIVE_MODE: &str = "gpt-live";
 /// Default chained STT→turn→TTS mode.
 pub const CHAINED_MODE: &str = "chained";
-/// Default Live model.
-pub const DEFAULT_LIVE_MODEL: &str = "gpt-live-1";
+/// Default Live model on an OpenAI API key (Python `speech/voice/live.py`).
+pub const DEFAULT_LIVE_MODEL: &str = "gpt-live-1.1";
+/// Default Live model on Nous credits; an explicit model pin still wins.
+pub const NOUS_LIVE_MODEL: &str = "gpt-live-1.2";
+/// ChatGPT's subscription model is fixed, regardless of a model pin.
+pub const CHATGPT_LIVE_MODEL: &str = "gpt-live-1.1-codex";
 /// Default output voice.
-pub const DEFAULT_LIVE_VOICE: &str = "marin";
+pub const DEFAULT_LIVE_VOICE: &str = "cedar";
 /// Default vendor base URL (no port literal — scheme default).
 pub const DEFAULT_LIVE_BASE_URL: &str = "https://api.openai.com/v1";
+/// The caller's resolved credential kind. Selection and credential discovery
+/// belong to the host; this module never probes accounts or changes billing routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCredentialKind {
+    /// An OpenAI project API key.
+    ApiKey,
+    /// A Nous credential with its explicitly resolved tool-gateway base.
+    Nous,
+    /// A ChatGPT sign-in. Its model can be resolved here, but its Calls
+    /// protocol cannot be opened through the JSON `/live/sessions` interface.
+    Subscription,
+}
+
+const SUBSCRIPTION_CALLS_UNSUPPORTED: &str = "ChatGPT subscription live voice requires the Calls transport, which is unsupported by this /live/sessions interface";
+const NOUS_GATEWAY_REQUIRED: &str =
+    "GPT-Live on Nous credits requires its explicit tool-gateway base URL";
+const MISSING_API_KEY: &str = "no OpenAI API key (set OPENAI_API_KEY or voice.gpt_live.api_key)";
+const MISSING_NOUS_CREDENTIAL: &str = "no Nous credential for GPT-Live on Nous credits";
+
+/// The model sent on this credential, without changing any saved configuration.
+/// API-key and Nous calls honor a nonblank pin, including the deprecated model;
+/// a ChatGPT subscription always uses its fixed Codex voice model.
+pub fn live_model(model: Option<&str>, kind: LiveCredentialKind) -> &str {
+    if kind == LiveCredentialKind::Subscription {
+        return CHATGPT_LIVE_MODEL;
+    }
+    model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .unwrap_or(match kind {
+            LiveCredentialKind::Nous => NOUS_LIVE_MODEL,
+            LiveCredentialKind::ApiKey | LiveCredentialKind::Subscription => DEFAULT_LIVE_MODEL,
+        })
+}
+
 /// Vendor-listed gpt-live-1 voices (free text stays allowed).
 pub const GPT_LIVE_VOICES: [&str; 14] = [
     "marin", "cedar", "quartz", "ripple", "vesper", "willow", "stone", "gleam", "meridian",
@@ -81,8 +123,8 @@ pub fn voice_live_turn_note(context: &str) -> String {
 pub struct LiveStatus {
     /// Selected mode (`gpt-live` or `chained`).
     pub mode: String,
-    /// True iff a key resolves and mode is gpt-live-capable… parity:
-    /// Python reports availability purely from key presence.
+    /// True when a credential is present for the JSON sessions interface.
+    /// This reports readiness without probing the network, independently of mode.
     pub available: bool,
     /// Why unavailable, when it is.
     pub reason: Option<String>,
@@ -101,22 +143,40 @@ pub fn live_status(
     model: Option<&str>,
     voice: Option<&str>,
 ) -> LiveStatus {
+    live_status_with_credential(
+        mode_raw,
+        LiveCredentialKind::ApiKey,
+        api_key_present,
+        model,
+        voice,
+    )
+}
+
+/// Credential-aware readiness without accepting or returning a secret. Subscription
+/// credentials resolve their fixed model but report the unsupported Calls transport.
+pub fn live_status_with_credential(
+    mode_raw: Option<&str>,
+    kind: LiveCredentialKind,
+    credential_present: bool,
+    model: Option<&str>,
+    voice: Option<&str>,
+) -> LiveStatus {
+    let reason = match kind {
+        LiveCredentialKind::Subscription => Some(SUBSCRIPTION_CALLS_UNSUPPORTED),
+        LiveCredentialKind::ApiKey if !credential_present => Some(MISSING_API_KEY),
+        LiveCredentialKind::Nous if !credential_present => Some(MISSING_NOUS_CREDENTIAL),
+        LiveCredentialKind::ApiKey | LiveCredentialKind::Nous => None,
+    };
     LiveStatus {
         mode: voice_chat_mode(mode_raw).to_string(),
-        available: api_key_present,
-        reason: if api_key_present {
-            None
-        } else {
-            Some("no OpenAI API key (set OPENAI_API_KEY or voice.gpt_live.api_key)".into())
-        },
-        model: model
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or(DEFAULT_LIVE_MODEL)
-            .to_string(),
+        available: reason.is_none(),
+        reason: reason.map(str::to_owned),
+        model: live_model(model, kind).to_owned(),
         voice: voice
-            .filter(|v| !v.trim().is_empty())
+            .map(str::trim)
+            .filter(|voice| !voice.is_empty())
             .unwrap_or(DEFAULT_LIVE_VOICE)
-            .to_string(),
+            .to_owned(),
     }
 }
 
@@ -129,10 +189,28 @@ pub fn build_session_config(
     extra_instructions: Option<&str>,
     history: Vec<Value>,
 ) -> Value {
+    build_session_config_with_credential(
+        model,
+        voice,
+        extra_instructions,
+        history,
+        LiveCredentialKind::ApiKey,
+    )
+}
+
+/// The selected credential's model and the existing session payload. A subscription's
+/// config is inspectable here; opening it needs the unsupported Calls transport.
+pub fn build_session_config_with_credential(
+    model: Option<&str>,
+    voice: Option<&str>,
+    extra_instructions: Option<&str>,
+    history: Vec<Value>,
+    kind: LiveCredentialKind,
+) -> Value {
     let mut session = json!({
-        "model": model.filter(|m| !m.trim().is_empty()).unwrap_or(DEFAULT_LIVE_MODEL),
+        "model": live_model(model, kind),
         "instructions": live_instructions(extra_instructions),
-        "audio": {"output": {"voice": voice.filter(|v| !v.trim().is_empty()).unwrap_or(DEFAULT_LIVE_VOICE)}},
+        "audio": {"output": {"voice": voice.map(str::trim).filter(|voice| !voice.is_empty()).unwrap_or(DEFAULT_LIVE_VOICE)}},
         "delegation": {"type": "client"},
     });
     if !history.is_empty() {
@@ -485,13 +563,14 @@ pub struct CreatedSession {
     pub answer: SdpSession,
 }
 
-/// GPT-Live session handle over an injected transport. Holds the API
-/// key privately (no getter — Python parity: the key never leaves
+/// GPT-Live session handle over an injected transport. Holds the selected
+/// credential privately (no getter — the bearer never leaves
 /// the host and is never returned to clients).
 pub struct LiveSession<T: LiveTransport> {
     transport: T,
     base_url: String,
     api_key: String,
+    credential_kind: LiveCredentialKind,
     state: ConversationState,
     session_id: Option<String>,
 }
@@ -501,19 +580,58 @@ impl<T: LiveTransport> LiveSession<T> {
     /// trailing slashes trimmed. `api_key` may be empty (creation
     /// then fails *before* any network call, Python parity).
     pub fn new(transport: T, base_url: Option<&str>, api_key: impl Into<String>) -> Self {
+        Self::new_with_credential(transport, base_url, api_key, LiveCredentialKind::ApiKey)
+    }
+
+    /// Bind the resolved credential kind to every request from this handle.
+    /// Nous needs its explicit gateway base; no default may send a Nous bearer
+    /// to OpenAI. Subscription creation is refused before transport use because
+    /// the JSON sessions interface does not implement the Calls protocol.
+    pub fn new_with_credential(
+        transport: T,
+        base_url: Option<&str>,
+        api_key: impl Into<String>,
+        credential_kind: LiveCredentialKind,
+    ) -> Self {
         let base = base_url
             .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .unwrap_or(DEFAULT_LIVE_BASE_URL)
+            .filter(|base| !base.is_empty())
+            .or_else(|| {
+                (credential_kind == LiveCredentialKind::ApiKey).then_some(DEFAULT_LIVE_BASE_URL)
+            })
+            .unwrap_or_default()
             .trim_end_matches('/')
-            .to_string();
+            .to_owned();
         LiveSession {
             transport,
             base_url: base,
             api_key: api_key.into(),
+            credential_kind,
             state: ConversationState::Idle,
             session_id: None,
         }
+    }
+
+    /// Readiness and the requested model/voice for this handle's credential.
+    /// No credential refresh or network request occurs.
+    pub fn status(
+        &self,
+        mode_raw: Option<&str>,
+        model: Option<&str>,
+        voice: Option<&str>,
+    ) -> LiveStatus {
+        let mut status = live_status_with_credential(
+            mode_raw,
+            self.credential_kind,
+            !self.api_key.trim().is_empty(),
+            model,
+            voice,
+        );
+        if self.credential_kind == LiveCredentialKind::Nous && self.base_url.is_empty() {
+            status.available = false;
+            status.reason = Some(NOUS_GATEWAY_REQUIRED.to_owned());
+        }
+        status
     }
 
     /// Borrow the transport (tests assert recorded requests).
@@ -573,11 +691,25 @@ impl<T: LiveTransport> LiveSession<T> {
                 "session already created; close() first".into(),
             ));
         }
-        if self.api_key.trim().is_empty() {
+        if self.credential_kind == LiveCredentialKind::Subscription {
             return Err(VoiceError::InvalidArgument(
-                "GPT-Live needs an OpenAI API key (OPENAI_API_KEY or voice.gpt_live.api_key)"
-                    .into(),
+                SUBSCRIPTION_CALLS_UNSUPPORTED.to_owned(),
             ));
+        }
+        if self.credential_kind == LiveCredentialKind::Nous && self.base_url.is_empty() {
+            return Err(VoiceError::InvalidArgument(
+                NOUS_GATEWAY_REQUIRED.to_owned(),
+            ));
+        }
+        if self.api_key.trim().is_empty() {
+            let reason = match self.credential_kind {
+                LiveCredentialKind::ApiKey => {
+                    "GPT-Live needs an OpenAI API key (OPENAI_API_KEY or voice.gpt_live.api_key)"
+                }
+                LiveCredentialKind::Nous => MISSING_NOUS_CREDENTIAL,
+                LiveCredentialKind::Subscription => SUBSCRIPTION_CALLS_UNSUPPORTED,
+            };
+            return Err(VoiceError::InvalidArgument(reason.to_owned()));
         }
         if offer_sdp.trim().is_empty() {
             return Err(VoiceError::InvalidArgument(
@@ -585,7 +717,7 @@ impl<T: LiveTransport> LiveSession<T> {
             ));
         }
         let body = json!({
-            "session": build_session_config(model, voice, extra_instructions, history),
+            "session": build_session_config_with_credential(model, voice, extra_instructions, history, self.credential_kind),
             "transport": {"type": "webrtc", "sdp": offer_sdp},
         });
         let url = format!("{}/live/sessions", self.base_url);
@@ -805,11 +937,174 @@ mod tests {
     }
 
     #[test]
+    fn gpt_live_legacy_entry_points_keep_api_key_semantics_with_current_defaults() {
+        let status = live_status(Some("gpt-live"), true, None, None);
+        assert!(status.available);
+        assert_eq!(status.model, "gpt-live-1.1");
+        assert_eq!(status.voice, "cedar");
+        let mut session = LiveSession::new(
+            FakeLiveTransport::ok_session("legacy", &answer_sdp()),
+            None,
+            "synthetic-live-bearer",
+        );
+        let offer = build_sdp_offer(&offer_params()).unwrap();
+        session
+            .create_session(&offer, None, None, None, vec![])
+            .unwrap();
+        let (url, body, _) = &session.transport().requests[0];
+        assert_eq!(url, "https://api.openai.com/v1/live/sessions");
+        assert_eq!(body["session"]["model"], status.model);
+        assert_eq!(body["session"]["audio"]["output"]["voice"], status.voice);
+    }
+
+    #[test]
+    fn gpt_live_model_and_status_follow_the_selected_credential_and_preserve_pins() {
+        for (kind, default_model) in [
+            (LiveCredentialKind::ApiKey, "gpt-live-1.1"),
+            (LiveCredentialKind::Nous, "gpt-live-1.2"),
+            (LiveCredentialKind::Subscription, "gpt-live-1.1-codex"),
+        ] {
+            for (configured, pinned) in [
+                (None, None),
+                (Some("  "), None),
+                (Some("gpt-live-1"), Some("gpt-live-1")),
+                (Some("gpt-live-1.1"), Some("gpt-live-1.1")),
+                (Some(" custom-live-model "), Some("custom-live-model")),
+            ] {
+                let expected = if kind == LiveCredentialKind::Subscription {
+                    default_model
+                } else {
+                    pinned.unwrap_or(default_model)
+                };
+                assert_eq!(crate::live_model(configured, kind), expected);
+                let config =
+                    build_session_config_with_credential(configured, None, None, vec![], kind);
+                let status =
+                    live_status_with_credential(Some("gpt-live"), kind, true, configured, None);
+                assert_eq!(config["model"], expected);
+                assert_eq!(status.model, expected);
+                assert_eq!(status.voice, "cedar");
+                assert_eq!(status.available, kind != LiveCredentialKind::Subscription);
+                assert_eq!(
+                    status.reason.is_some(),
+                    kind == LiveCredentialKind::Subscription
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpt_live_api_and_nous_requests_use_their_credential_model_and_exact_existing_payload() {
+        let offer = build_sdp_offer(&offer_params()).unwrap();
+        let history = vec![json!({"role": "user", "content": "Keep this spoken history"})];
+        for (kind, base, default_model) in [
+            (
+                LiveCredentialKind::ApiKey,
+                "https://api.openai.com/v1",
+                "gpt-live-1.1",
+            ),
+            (
+                LiveCredentialKind::Nous,
+                "https://tool-gateway.example/api/passthrough/openai-live/v1",
+                "gpt-live-1.2",
+            ),
+        ] {
+            for configured in [None, Some(" gpt-live-1 ")] {
+                let mut session = LiveSession::new_with_credential(
+                    FakeLiveTransport::ok_session("selected", &answer_sdp()),
+                    Some(base),
+                    "synthetic-live-bearer",
+                    kind,
+                );
+                let status = session.status(Some("gpt-live"), configured, Some(" cedar "));
+                assert!(status.available);
+                session
+                    .create_session(
+                        &offer,
+                        configured,
+                        Some(" cedar "),
+                        Some("Keep it brief."),
+                        history.clone(),
+                    )
+                    .unwrap();
+                let (url, body, had_bearer) = &session.transport().requests[0];
+                assert_eq!(url, &format!("{base}/live/sessions"));
+                assert!(*had_bearer);
+                assert_eq!(
+                    body["session"]["model"],
+                    configured.map(str::trim).unwrap_or(default_model)
+                );
+                assert_eq!(body["session"]["model"], status.model);
+                assert_eq!(body["session"]["audio"]["output"]["voice"], status.voice);
+                assert_eq!(body["session"]["audio"]["output"]["voice"], "cedar");
+                assert_eq!(body["session"]["delegation"], json!({"type": "client"}));
+                assert_eq!(body["session"]["input"], json!(history));
+                assert!(
+                    body["session"]["instructions"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("Keep it brief.")
+                );
+                assert_eq!(body["transport"]["sdp"], offer);
+                assert_eq!(session.transport().requests.len(), 1);
+                assert!(!body.to_string().contains("synthetic-live-bearer"));
+            }
+        }
+    }
+
+    #[test]
+    fn gpt_live_subscription_calls_are_reported_unsupported_and_never_sent_to_sessions() {
+        let mut session = LiveSession::new_with_credential(
+            FakeLiveTransport::ok_session("must-not-open", &answer_sdp()),
+            Some("https://chatgpt.com/backend-api"),
+            "synthetic-live-bearer",
+            LiveCredentialKind::Subscription,
+        );
+        let status = session.status(Some("gpt-live"), Some("custom-pin"), None);
+        assert!(!status.available);
+        assert_eq!(status.model, "gpt-live-1.1-codex");
+        assert!(status.reason.as_deref().unwrap().contains("Calls"));
+        let offer = build_sdp_offer(&offer_params()).unwrap();
+        let error = session
+            .create_session(&offer, Some("custom-pin"), None, None, vec![])
+            .unwrap_err();
+        assert!(error.to_string().contains("Calls"), "{error}");
+        assert!(session.transport().requests.is_empty());
+        assert_eq!(session.state(), ConversationState::Idle);
+    }
+
+    #[test]
+    fn gpt_live_nous_requires_its_explicit_gateway_and_a_nonempty_credential() {
+        let offer = build_sdp_offer(&offer_params()).unwrap();
+        for (base, bearer) in [
+            (None, "synthetic-live-bearer"),
+            (Some("  "), "synthetic-live-bearer"),
+            (Some("https://tool-gateway.example/v1"), " "),
+        ] {
+            let mut session = LiveSession::new_with_credential(
+                FakeLiveTransport::ok_session("must-not-open", &answer_sdp()),
+                base,
+                bearer,
+                LiveCredentialKind::Nous,
+            );
+            let status = session.status(Some("gpt-live"), None, None);
+            assert!(!status.available);
+            assert_eq!(status.model, "gpt-live-1.2");
+            assert!(
+                session
+                    .create_session(&offer, None, None, None, vec![])
+                    .is_err()
+            );
+            assert!(session.transport().requests.is_empty());
+        }
+    }
+
+    #[test]
     fn session_config_pins_client_delegation() {
         let cfg = build_session_config(None, None, None, vec![]);
-        assert_eq!(cfg["model"], "gpt-live-1");
+        assert_eq!(cfg["model"], "gpt-live-1.1");
         assert_eq!(cfg["delegation"], json!({"type": "client"}));
-        assert_eq!(cfg["audio"]["output"]["voice"], "marin");
+        assert_eq!(cfg["audio"]["output"]["voice"], "cedar");
         assert!(
             cfg["instructions"]
                 .as_str()
@@ -828,8 +1123,8 @@ mod tests {
         assert_eq!(cfg["input"][0]["content"], "hi");
         // Blank model/voice fall back to defaults.
         let cfg = build_session_config(Some("  "), Some(""), None, vec![]);
-        assert_eq!(cfg["model"], "gpt-live-1");
-        assert_eq!(cfg["audio"]["output"]["voice"], "marin");
+        assert_eq!(cfg["model"], "gpt-live-1.1");
+        assert_eq!(cfg["audio"]["output"]["voice"], "cedar");
     }
 
     #[test]
@@ -844,7 +1139,7 @@ mod tests {
         let st = live_status(None, false, None, None);
         assert!(!st.available);
         assert!(st.reason.unwrap().contains("OPENAI_API_KEY"));
-        assert_eq!(st.model, "gpt-live-1");
+        assert_eq!(st.model, "gpt-live-1.1");
         let st = live_status(Some("gpt-live"), true, Some("m2"), Some("v2"));
         assert!(st.available);
         assert!(st.reason.is_none());

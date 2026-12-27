@@ -175,6 +175,9 @@ const AUTH_PATTERNS: &[&str] = &[
 /// Classify one transport error into its recovery class (see module docs
 /// for the load-bearing check order).
 pub fn classify(error: &TransportError) -> FailoverClass {
+    if hermes_providers::usage_window_exhausted(error) {
+        return FailoverClass::Billing;
+    }
     let message = error_message(error).to_ascii_lowercase();
     if contains_any(&message, CONTENT_POLICY_PATTERNS) {
         return FailoverClass::ContentPolicy;

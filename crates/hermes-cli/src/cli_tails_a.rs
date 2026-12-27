@@ -3950,35 +3950,26 @@ fn run_bare_migrate(args: &[String], home: &Path) -> ExitCode {
 // ---------------------------------------------------------------------
 // `hermes migrate xai` — retired xAI model rewrite (upstream
 // `xai_retirement.py`). Dry run by default; `--apply` writes through
-// the locked config writer (so managed-scope rejection applies),
-// after rescanning under the write lock and taking a private
-// timestamped backup under `backups/config` unless opted out.
+// the config write lock after rescanning. Scalar source edits preserve
+// comments, quotes, ordering and symlinks; unsupported input refuses
+// without publishing. Managed edits reject before the private backup.
 // ---------------------------------------------------------------------
 
-/// One scanned retired-xAI reference: its dotted config path, the
-/// segments to reach it, the original value, and the replacement.
+/// One retired reference, bound to its exact raw scalar path.
 struct RetiredXaiRef {
     path: String,
     segments: Vec<String>,
     old: String,
-    replacement: &'static str,
-    /// Set sibling `reasoning_effort: none` (non-reasoning variants).
+    replacement: String,
     set_none_effort: bool,
-    /// Rust primary slot (`model.default` or string `model`): the
-    /// effort flag goes under `agent.reasoning_effort`, the reader
-    /// the Rust primary actually reads.
     primary: bool,
 }
 
-/// Map a configured model string to its retired-xAI replacement.
-/// Matching trims, lowercases, and strips an `xai/` or `x-ai/`
-/// prefix. The bool marks the two non-reasoning variants.
 fn retired_xai_replacement(old: &str) -> Option<(&'static str, bool)> {
     let lowered = old.trim().to_ascii_lowercase();
     let normalized = lowered
         .strip_prefix("xai/")
         .or_else(|| lowered.strip_prefix("x-ai/"))
-        .map(str::trim)
         .unwrap_or(lowered.as_str());
     match normalized {
         "grok-4-fast-non-reasoning" | "grok-4-1-fast-non-reasoning" => Some(("grok-4.3", true)),
@@ -3999,21 +3990,133 @@ fn retired_ref_at(doc: &Value, segments: &[&str], primary: bool) -> Option<Retir
     }
     let old = cur.as_str()?.to_owned();
     let (replacement, set_none_effort) = retired_xai_replacement(&old)?;
+    let written = old.trim();
+    let lower = written.to_ascii_lowercase();
+    let prefix = if primary && lower.starts_with("x-ai/") {
+        &written[..5]
+    } else if primary && lower.starts_with("xai/") {
+        &written[..4]
+    } else {
+        ""
+    };
     Some(RetiredXaiRef {
         path: segments.join("."),
         segments: segments.iter().map(|s| (*s).to_owned()).collect(),
+        replacement: format!("{prefix}{replacement}"),
         old,
-        replacement,
         set_none_effort,
         primary,
     })
 }
 
-/// Scan every slot the migration rewrites, in report order:
-/// `principal.model`, each `auxiliary.<slot>.model`,
-/// `delegation.model`, `tts.xai.model`,
-/// `plugins.image_gen.xai.model`, then the Rust primary
-/// `model.default` or string `model`.
+fn xai_value_is_set(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn xai_config_provider(section: &Value) -> Option<&str> {
+    section
+        .get("provider")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Runtime-normalized main slots, resolved back to their raw home.
+fn xai_main_slot(doc: &Value) -> Option<(Vec<&'static str>, &Value, Option<&str>)> {
+    let main = doc.get("model")?;
+    if main.is_string() {
+        return Some((vec!["model"], main, xai_config_provider(doc)));
+    }
+    let (key, selected) = ["default", "model", "name"].into_iter().find_map(|key| {
+        main.get(key)
+            .filter(|v| xai_value_is_set(v))
+            .map(|v| (key, v))
+    })?;
+    let outer_provider = xai_config_provider(main).or_else(|| xai_config_provider(doc));
+    if selected.is_object() {
+        let (inner, selected_model) = ["model", "default"].into_iter().find_map(|key| {
+            selected
+                .get(key)
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                .map(|v| (key, v))
+        })?;
+        Some((
+            vec!["model", key, inner],
+            selected_model,
+            xai_config_provider(selected).or(outer_provider),
+        ))
+    } else {
+        Some((vec!["model", key], selected, outer_provider))
+    }
+}
+
+fn main_model_uses_xai(doc: &Value, model: &Value, provider: Option<&str>) -> bool {
+    let Some(model) = model.as_str() else {
+        return false;
+    };
+    let model = model.trim().to_ascii_lowercase();
+    if model.starts_with("xai/") || model.starts_with("x-ai/") {
+        return true;
+    }
+    let Some(provider) = provider else {
+        return false;
+    };
+    let provider = provider.trim().to_ascii_lowercase();
+    if !matches!(
+        provider.as_str(),
+        "xai"
+            | "x-ai"
+            | "x.ai"
+            | "grok"
+            | "xai-oauth"
+            | "grok-oauth"
+            | "x-ai-oauth"
+            | "xai-grok-oauth"
+    ) {
+        return false;
+    }
+    // The pinned Python migration looks up the written name, without a
+    // second lookup under its canonical alias. Tuning-only blocks do not
+    // replace the built-in route, and disabled declarations do not route.
+    let endpoint = doc
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|entries| {
+            entries.iter().find_map(|(name, entry)| {
+                if !name.trim().eq_ignore_ascii_case(&provider) || !entry.is_object() {
+                    return None;
+                }
+                let enabled = entry.get("enabled").is_none_or(|value| match value {
+                    Value::String(value) => !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "no" | "off"
+                    ),
+                    other => xai_value_is_set(other),
+                });
+                if !enabled {
+                    return None;
+                }
+                ["api", "url", "base_url"].into_iter().find_map(|key| {
+                    entry
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+            })
+        });
+    endpoint.is_none_or(|url| {
+        reqwest::Url::parse(url.trim())
+            .ok()
+            .is_some_and(|url| url.host_str() == Some("api.x.ai"))
+    })
+}
+
 fn retired_xai_refs(doc: &Value) -> Vec<RetiredXaiRef> {
     let mut refs = Vec::new();
     let push = |segments: &[&str], primary: bool, refs: &mut Vec<RetiredXaiRef>| {
@@ -4021,75 +4124,273 @@ fn retired_xai_refs(doc: &Value) -> Vec<RetiredXaiRef> {
             refs.push(found);
         }
     };
+    // Retain the existing Rust legacy slot alongside Python's slots.
     push(&["principal", "model"], false, &mut refs);
     if let Some(auxiliary) = doc.get("auxiliary").and_then(Value::as_object) {
         for slot in auxiliary.keys() {
-            let slot_segments = vec!["auxiliary", slot.as_str(), "model"];
-            push(&slot_segments, false, &mut refs);
+            push(&["auxiliary", slot, "model"], false, &mut refs);
         }
     }
     push(&["delegation", "model"], false, &mut refs);
     push(&["tts", "xai", "model"], false, &mut refs);
     push(&["plugins", "image_gen", "xai", "model"], false, &mut refs);
-    match doc.get("model") {
-        Some(Value::Object(_)) => push(&["model", "default"], true, &mut refs),
-        Some(Value::String(_)) => push(&["model"], true, &mut refs),
-        _ => {}
+    if let Some((segments, model, provider)) = xai_main_slot(doc)
+        && main_model_uses_xai(doc, model, provider)
+    {
+        push(&segments, true, &mut refs);
     }
     refs
 }
 
-fn set_agent_reasoning_none(root: &mut Value) {
-    if !root.is_object() {
-        *root = json!({});
+fn xai_ref_parent<'a>(root: &'a Value, found: &RetiredXaiRef) -> Option<&'a Value> {
+    let mut parent = root;
+    for segment in &found.segments[..found.segments.len() - 1] {
+        parent = parent.get(segment)?;
     }
-    let map = root.as_object_mut().expect("object ensured above");
-    let agent = map.entry("agent".to_owned()).or_insert_with(|| json!({}));
-    if !agent.is_object() {
-        *agent = json!({});
-    }
-    agent
-        .as_object_mut()
-        .expect("object ensured above")
-        .insert("reasoning_effort".to_owned(), json!("none"));
+    Some(parent)
 }
 
-/// Apply one replacement in place. Non-primary slots keep the
-/// sibling shape; the Rust primary stores its effort flag under
-/// `agent`, and a bare string primary needing the flag becomes a
-/// `model` map. Unrelated fields are never touched.
 fn apply_retired_ref(root: &mut Value, found: &RetiredXaiRef) {
-    if found.primary {
-        if found.set_none_effort {
-            if found.segments.len() == 1 {
-                root["model"] = json!({ "default": found.replacement });
-            } else if let Some(model) = root.get_mut("model").and_then(Value::as_object_mut) {
-                model.insert("default".to_owned(), json!(found.replacement));
-            }
-            set_agent_reasoning_none(root);
-            return;
-        }
-        if found.segments.len() == 1 {
-            root["model"] = json!(found.replacement);
-        } else if let Some(model) = root.get_mut("model").and_then(Value::as_object_mut) {
-            model.insert("default".to_owned(), json!(found.replacement));
-        }
-        return;
-    }
-    let mut cur = root;
-    for seg in &found.segments[..found.segments.len() - 1] {
-        let Some(next) = cur.get_mut(seg.as_str()) else {
+    let mut parent = root;
+    for segment in &found.segments[..found.segments.len() - 1] {
+        let Some(next) = parent.get_mut(segment) else {
             return;
         };
-        cur = next;
+        parent = next;
     }
-    let Some(parent) = cur.as_object_mut() else {
+    let Some(parent) = parent.as_object_mut() else {
         return;
     };
-    parent.insert("model".to_owned(), json!(found.replacement));
-    if found.set_none_effort {
+    if let Some(key) = found.segments.last() {
+        parent.insert(key.clone(), json!(found.replacement));
+    }
+    // Main reasoning policy is shared by other uses of this model. As in
+    // Python, advise a per-model override instead of mutating that policy.
+    if found.set_none_effort && !found.primary {
         parent.insert("reasoning_effort".to_owned(), json!("none"));
     }
+}
+
+/// A migration searches only literal scalars, then validates the complete
+/// parsed document. There is no best-effort YAML reserialization fallback.
+const XAI_SOURCE_EDIT_LIMIT: usize = 4096;
+
+fn xai_source_error(path: &str) -> String {
+    format!(
+        "cannot safely edit {path} while preserving config.yaml; rewrite that slot as an ordinary quoted or plain scalar, or migrate it manually using `hermes migrate xai` preview"
+    )
+}
+
+fn xai_source_matches(text: &str, expected: &Value) -> bool {
+    hermes_yaml::parse_yaml_to_value(text).is_ok_and(|parsed| parsed == *expected)
+}
+
+fn replace_xai_source_scalar(
+    text: &str,
+    old: &str,
+    new: &str,
+    expected: &Value,
+    path: &str,
+) -> Result<(String, usize), String> {
+    if old.is_empty() {
+        return Err(xai_source_error(path));
+    }
+    for (at, _) in text.match_indices(old).take(XAI_SOURCE_EDIT_LIMIT) {
+        let mut candidate = text.to_owned();
+        candidate.replace_range(at..at + old.len(), new);
+        if xai_source_matches(&candidate, expected) {
+            return Ok((candidate, at));
+        }
+    }
+    Err(xai_source_error(path))
+}
+
+fn add_xai_effort_sibling(
+    text: &str,
+    model_at: usize,
+    expected: &Value,
+    path: &str,
+) -> Result<String, String> {
+    let start = text[..model_at].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[model_at..]
+        .find('\n')
+        .map_or(text.len(), |at| model_at + at + 1);
+    let line = &text[start..end];
+    let indent = &line[..line.len() - line.trim_start_matches(' ').len()];
+    let newline = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+    let insertion = if line.ends_with('\n') {
+        format!("{indent}reasoning_effort: none{newline}")
+    } else {
+        format!("{newline}{indent}reasoning_effort: none")
+    };
+    let mut candidate = text.to_owned();
+    candidate.insert_str(end, &insertion);
+    if xai_source_matches(&candidate, expected) {
+        return Ok(candidate);
+    }
+    // Flow mappings need a sibling before the owning closing brace. Parse
+    // equality identifies that brace even when nested mappings follow it.
+    for (relative, _) in text[model_at..]
+        .match_indices('}')
+        .take(XAI_SOURCE_EDIT_LIMIT)
+    {
+        for insertion in [", reasoning_effort: none", " reasoning_effort: none,"] {
+            let mut candidate = text.to_owned();
+            candidate.insert_str(model_at + relative, insertion);
+            if xai_source_matches(&candidate, expected) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(xai_source_error(path))
+}
+
+fn render_xai_source(
+    raw: &str,
+    doc: &Value,
+    refs: &[RetiredXaiRef],
+) -> Result<(String, Value), String> {
+    let mut source = raw.to_owned();
+    let mut before = doc.clone();
+    for found in refs {
+        let mut expected = before.clone();
+        apply_retired_ref(&mut expected, found);
+        let previous_effort =
+            xai_ref_parent(&before, found).and_then(|p| p.get("reasoning_effort"));
+        let mut model_only = expected.clone();
+        if found.set_none_effort && !found.primary {
+            let mut parent = &mut model_only;
+            for segment in &found.segments[..found.segments.len() - 1] {
+                parent = parent
+                    .get_mut(segment)
+                    .ok_or_else(|| xai_source_error(&found.path))?;
+            }
+            let parent = parent
+                .as_object_mut()
+                .ok_or_else(|| xai_source_error(&found.path))?;
+            if let Some(previous) = previous_effort {
+                parent.insert("reasoning_effort".to_owned(), previous.clone());
+            } else {
+                parent.remove("reasoning_effort");
+            }
+        }
+        let (replaced, at) = replace_xai_source_scalar(
+            &source,
+            &found.old,
+            &found.replacement,
+            &model_only,
+            &found.path,
+        )?;
+        source = replaced;
+        if expected != model_only {
+            source = match previous_effort {
+                Some(Value::String(old)) => {
+                    replace_xai_source_scalar(&source, old, "none", &expected, &found.path)?.0
+                }
+                Some(Value::Bool(_) | Value::Number(_) | Value::Null) => {
+                    let old = previous_effort
+                        .map(Value::to_string)
+                        .ok_or_else(|| xai_source_error(&found.path))?;
+                    replace_xai_source_scalar(&source, &old, "\"none\"", &expected, &found.path)?.0
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "{}: reasoning_effort is a mapping or list; preserve its contents and set the intended scalar manually",
+                        found.path
+                    ));
+                }
+                None => add_xai_effort_sibling(&source, at, &expected, &found.path)?,
+            };
+        }
+        before = expected;
+    }
+    if !xai_source_matches(&source, &before) {
+        return Err(
+            "xAI migration candidate failed YAML verification; config.yaml was preserved"
+                .to_owned(),
+        );
+    }
+    Ok((source, before))
+}
+
+fn publish_xai_config(target: &Path, source: &str, original: &str) -> Result<(), String> {
+    let metadata = std::fs::metadata(target)
+        .map_err(|e| format!("cannot inspect {}: {e}", target.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular config file", target.display()));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("cannot timestamp config staging file: {e}"))?
+        .as_nanos();
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
+    let mut staging = None;
+    for attempt in 0..100u32 {
+        let path = parent.join(format!(
+            ".hermes-xai-{}-{stamp}-{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => {
+                staging = Some((path, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot stage config in {}: {e}", parent.display())),
+        }
+    }
+    let (path, mut file) = staging.ok_or_else(|| {
+        format!(
+            "cannot allocate a unique config staging file in {}",
+            parent.display()
+        )
+    })?;
+    let write = (|| -> Result<(), String> {
+        file.write_all(source.as_bytes())
+            .map_err(|e| format!("cannot stage config bytes: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::os::unix::fs::chown(&path, Some(metadata.uid()), Some(metadata.gid()))
+                .map_err(|e| format!("cannot preserve config ownership: {e}"))?;
+        }
+        file.set_permissions(metadata.permissions())
+            .map_err(|e| format!("cannot preserve config permissions: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("cannot sync config staging file: {e}"))?;
+        if std::fs::read(target).map_err(|e| format!("cannot recheck original config: {e}"))?
+            != original.as_bytes()
+        {
+            return Err(
+                "config.yaml changed during migration; rerun preview before applying".to_owned(),
+            );
+        }
+        Ok(())
+    })();
+    drop(file);
+    let published = write.and_then(|()| {
+        std::fs::rename(&path, target)
+            .map_err(|e| format!("cannot publish {}: {e}", target.display()))
+    });
+    if let Err(error) = published {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(format!(
+                "{error}; cannot remove this migration's staging file {}: {cleanup}",
+                path.display()
+            )),
+        };
+    }
+    Ok(())
 }
 
 /// Create a private, uniquely named backup of the current
@@ -4160,38 +4461,92 @@ fn print_retired_refs(refs: &[RetiredXaiRef]) {
             "{}: {:?} → use {:?}",
             found.path, found.old, found.replacement
         );
+        if found.set_none_effort && found.primary {
+            println!(
+                "  {} reasons by default. To keep reasoning off, review agent.reasoning_overrides for this model; the migration leaves existing reasoning policy unchanged.",
+                found.replacement
+            );
+        } else if found.set_none_effort {
+            println!("  Set reasoning_effort: none in this slot.");
+        }
     }
 }
 
-fn migrate_xai(home: &Path, apply: bool, backup: bool) -> ExitCode {
-    if !apply {
-        return match read_config(home) {
-            Ok(doc) => {
-                print_retired_refs(&retired_xai_refs(&doc));
-                ok()
-            }
-            Err(e) => {
-                eprintln!("hermes migrate xai: {e}. Nothing was changed.");
-                fail()
-            }
-        };
+fn migrate_xai_scoped(
+    home: &Path,
+    apply: bool,
+    backup: bool,
+    scope: &hermes_config::managed_scope::ManagedScope,
+) -> Result<Vec<RetiredXaiRef>, String> {
+    let _lock = if apply {
+        Some(hermes_config::ConfigWriteLock::acquire(home).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let root = read_config(home)?;
+    let effective = scope.apply(&root, &|name| std::env::var(name).ok());
+    let effective_refs = retired_xai_refs(&effective);
+    // A managed overlay may select a different model/provider than this raw
+    // file. Only migrate a raw occurrence that remains active at runtime.
+    let mut raw_refs = retired_xai_refs(&root);
+    raw_refs.retain(|found| !found.primary);
+    // A managed provider can route an otherwise ambiguous bare main id to
+    // xAI. Route ownership comes from the effective config, while the path
+    // and writable scalar still come exclusively from the raw document.
+    if let Some((segments, _, _)) = xai_main_slot(&root)
+        && let Some(found) = retired_ref_at(&root, &segments, true)
+    {
+        raw_refs.push(found);
     }
-    // Rescan inside the write lock (the patch sees the freshly
-    // re-read document), take the backup there before publishing,
-    // and let the shared writer apply its managed-scope rejection.
-    let outcome = try_update_profile_config(home, |root| {
-        let refs = retired_xai_refs(root);
-        if refs.is_empty() {
-            return Ok(ConfigEdit::Unchanged(refs));
-        }
-        if backup {
-            create_xai_config_backup(home)?;
-        }
-        for found in &refs {
-            apply_retired_ref(root, found);
-        }
-        Ok(ConfigEdit::Write(refs))
-    });
+    let refs: Vec<_> = raw_refs
+        .into_iter()
+        .filter(|found| {
+            effective_refs.iter().any(|active| {
+                active.primary == found.primary
+                    && active.old == found.old
+                    && (active.segments == found.segments
+                        // ManagedScope promotes only a bare model to model.default.
+                        || (found.segments == ["model"] && active.segments == ["model", "default"]))
+            })
+        })
+        .collect();
+    if !apply || refs.is_empty() {
+        return Ok(refs);
+    }
+    let config_path = home.join("config.yaml");
+    let original = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
+    if !xai_source_matches(&original, &root) {
+        return Err(
+            "config.yaml changed during migration; rerun preview before applying".to_owned(),
+        );
+    }
+    let (source, candidate) = render_xai_source(&original, &root, &refs)?;
+    // Reject managed changes and unsupported source before creating backups.
+    scope
+        .ensure_config_edit(&root, &candidate)
+        .map_err(|e| e.to_string())?;
+    let target = std::fs::canonicalize(&config_path)
+        .map_err(|e| format!("cannot resolve {}: {e}", config_path.display()))?;
+    if backup {
+        create_xai_config_backup(home)?;
+    }
+    if std::fs::canonicalize(&config_path)
+        .map_err(|e| format!("cannot recheck config target: {e}"))?
+        != target
+    {
+        return Err(
+            "config.yaml link changed during migration; rerun preview before applying".to_owned(),
+        );
+    }
+    publish_xai_config(&target, &source, &original)?;
+    Ok(refs)
+}
+
+fn migrate_xai(home: &Path, apply: bool, backup: bool) -> ExitCode {
+    let outcome = hermes_config::managed_scope::ManagedScope::from_process(true)
+        .map_err(|e| e.to_string())
+        .and_then(|scope| migrate_xai_scoped(home, apply, backup, &scope));
     match outcome {
         Ok(refs) => {
             print_retired_refs(&refs);
@@ -4232,7 +4587,7 @@ fn lsp_enabled(doc: &Value) -> bool {
     doc.get("lsp")
         .and_then(|l| l.get("enabled"))
         .and_then(Value::as_bool)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 fn lsp_server_disabled(cfg: &Value) -> bool {
@@ -6155,26 +6510,22 @@ mod tests {
             .collect();
         assert_eq!(backups_after.len(), 1, "{backups_after:?}");
 
-        // Bare Rust string model needing an effort sibling becomes a
-        // model map; the flag lands under `agent.reasoning_effort`.
+        // Main slots keep their raw shape and route prefix; reasoning
+        // policy is left unchanged, with an advisory for the operator.
         let home2 = tempfile::TempDir::new().expect("home2");
         let seed2 = "model: \" xai/grok-4-1-fast-non-reasoning \"\n";
         std::fs::write(home2.path().join("config.yaml"), seed2).expect("seed2");
         assert_eq!(migrate_xai(home2.path(), true, false), ExitCode::SUCCESS);
         let doc2 = read_config(home2.path()).expect("read migrated2");
         assert_eq!(
-            doc2.pointer("/model/default").and_then(Value::as_str),
-            Some("grok-4.3")
+            doc2.get("model").and_then(Value::as_str),
+            Some("xai/grok-4.3")
         );
-        assert_eq!(
-            doc2.pointer("/agent/reasoning_effort")
-                .and_then(Value::as_str),
-            Some("none")
-        );
+        assert_eq!(doc2.get("agent"), None);
         assert!(!home2.path().join("backups/config").exists());
 
-        // `model.default` map form: flag under `agent`, not the model
-        // map; the image-gen mapping carries no effort sibling.
+        // Main reasoning is unchanged; the image-gen mapping carries
+        // no effort sibling.
         let home3 = tempfile::TempDir::new().expect("home3");
         let seed3 = "model:\n  default: GROK-4-fast-non-reasoning\n  provider: xai\nplugins:\n  image_gen:\n    xai:\n      model: grok-imagine-image-pro\n";
         std::fs::write(home3.path().join("config.yaml"), seed3).expect("seed3");
@@ -6185,11 +6536,7 @@ mod tests {
             Some("grok-4.3")
         );
         assert_eq!(doc3.pointer("/model/reasoning_effort"), None);
-        assert_eq!(
-            doc3.pointer("/agent/reasoning_effort")
-                .and_then(Value::as_str),
-            Some("none")
-        );
+        assert_eq!(doc3.get("agent"), None);
         assert_eq!(
             doc3.pointer("/plugins/image_gen/xai/model")
                 .and_then(Value::as_str),
@@ -6199,6 +6546,422 @@ mod tests {
             doc3.pointer("/plugins/image_gen/xai/reasoning_effort"),
             None
         );
+    }
+
+    #[test]
+    fn migrate_xai_main_route_is_explicit_and_custom_aware() {
+        let cases = [
+            (
+                json!({"model": {"provider": "xai", "default": "grok-3"}}),
+                true,
+            ),
+            (
+                json!({"model": {"provider": " X.AI ", "default": "grok-3"}}),
+                true,
+            ),
+            (
+                json!({"model": {"provider": "grok-oauth", "default": "grok-3"}}),
+                true,
+            ),
+            (json!({"provider": "xai", "model": "grok-3"}), true),
+            (
+                json!({"provider": "xai", "model": {"provider": "", "default": "grok-3"}}),
+                true,
+            ),
+            (json!({"model": {"default": "grok-3"}}), false),
+            (
+                json!({"model": {"provider": "auto", "default": "grok-3"}}),
+                false,
+            ),
+            (
+                json!({"model": {"provider": "unknown-local", "default": "grok-3"}}),
+                false,
+            ),
+            (
+                json!({"model": {"provider": "custom", "base_url": "http://localhost:8000/v1", "default": "grok-3"}}),
+                false,
+            ),
+            (
+                json!({"model": {"provider": "openrouter", "default": "X-AI/grok-3"}}),
+                true,
+            ),
+            (
+                json!({"model": {"provider": "grok", "default": "grok-3"}, "providers": {"grok": {"base_url": "https://relay.example/v1"}}}),
+                false,
+            ),
+            (
+                json!({"model": {"provider": "xai", "default": "grok-3"}, "providers": {"XAI": {"base_url": "https://api.x.ai/v1"}}}),
+                true,
+            ),
+            (
+                json!({"model": {"provider": "xai", "default": "grok-3"}, "providers": {"xai": {"base_url": "https://api.x.ai.attacker.invalid/v1"}}}),
+                false,
+            ),
+            (
+                json!({"model": {"provider": "xai", "default": "grok-3"}, "providers": {"xai": {"base_url": "https://relay.example/v1", "enabled": false}}}),
+                true,
+            ),
+            // The pinned Python migration checks only the written provider name.
+            (
+                json!({"model": {"provider": "grok", "default": "grok-3"}, "providers": {"xai": {"base_url": "https://relay.example/v1"}}}),
+                true,
+            ),
+            (
+                json!({"model": {"provider": "xai", "default": "grok-3"}, "providers": {"xai": {"timeout": 90}}}),
+                true,
+            ),
+        ];
+        for (doc, expected) in cases {
+            let refs = retired_xai_refs(&doc);
+            assert_eq!(!refs.is_empty(), expected, "route selection for {doc}");
+        }
+    }
+
+    #[test]
+    fn migrate_xai_main_slots_preserve_prefix_shape_and_agent_settings() {
+        let cases = [
+            (
+                json!({"model": " xAI/grok-4-fast-non-reasoning "}),
+                "model",
+                json!({"model": "xAI/grok-4.3"}),
+            ),
+            (
+                json!({"model": {"provider": "xai", "model": "grok-code-fast-1"}}),
+                "model.model",
+                json!({"model": {"provider": "xai", "model": "grok-4.3"}}),
+            ),
+            (
+                json!({"model": {"provider": "xai", "default": "", "model": "grok-3"}}),
+                "model.model",
+                json!({"model": {"provider": "xai", "default": "", "model": "grok-4.3"}}),
+            ),
+            (
+                json!({"model": {"provider": "xai", "name": "grok-3"}}),
+                "model.name",
+                json!({"model": {"provider": "xai", "name": "grok-4.3"}}),
+            ),
+            (
+                json!({"model": {"default": {"provider": "xai", "model": "grok-3", "timeout": 42}}}),
+                "model.default.model",
+                json!({"model": {"default": {"provider": "xai", "model": "grok-4.3", "timeout": 42}}}),
+            ),
+            (
+                json!({"model": {"default": {"provider": "xai", "default": "grok-3"}}}),
+                "model.default.default",
+                json!({"model": {"default": {"provider": "xai", "default": "grok-4.3"}}}),
+            ),
+            (
+                json!({"model": {"provider": "openrouter", "default": "x-ai/grok-3"}}),
+                "model.default",
+                json!({"model": {"provider": "openrouter", "default": "x-ai/grok-4.3"}}),
+            ),
+        ];
+        for (mut doc, expected_path, mut expected) in cases {
+            doc["agent"] =
+                json!({"reasoning_effort": "high", "reasoning_overrides": {"other-model": "low"}});
+            expected["agent"] = doc["agent"].clone();
+            doc["unrelated"] = json!({"keep": [1, "literal ${KEEP_ME}", true]});
+            expected["unrelated"] = doc["unrelated"].clone();
+            let refs = retired_xai_refs(&doc);
+            assert_eq!(refs.len(), 1, "one active main slot in {doc}");
+            assert_eq!(refs[0].path, expected_path);
+            apply_retired_ref(&mut doc, &refs[0]);
+            assert_eq!(doc, expected, "rewrite only the active scalar");
+            assert!(retired_xai_refs(&doc).is_empty(), "migration is idempotent");
+        }
+        let inactive = json!({"model": {"provider": "xai", "default": "current-model", "model": "grok-3", "name": "grok-3"}});
+        assert!(
+            retired_xai_refs(&inactive).is_empty(),
+            "inactive aliases are untouched"
+        );
+    }
+
+    #[test]
+    fn migrate_xai_primary_does_not_touch_managed_reasoning_policy() {
+        let managed = tempfile::tempdir().expect("managed scope");
+        std::fs::write(
+            managed.path().join("config.yaml"),
+            "agent:\n  reasoning_effort: high\n",
+        )
+        .expect("seed managed policy");
+        let scope =
+            hermes_config::managed_scope::ManagedScope::load(managed.path(), true).expect("scope");
+        let before = json!({"model": {"provider": "xai", "default": "grok-4-fast-non-reasoning"}, "agent": {"reasoning_effort": "high"}});
+        let mut after = before.clone();
+        for found in retired_xai_refs(&before) {
+            apply_retired_ref(&mut after, &found);
+        }
+        assert!(
+            scope.ensure_config_edit(&before, &after).is_ok(),
+            "migration changes the model, not the locked reasoning policy"
+        );
+        assert_eq!(after["agent"], before["agent"]);
+        std::fs::write(
+            managed.path().join("config.yaml"),
+            "model:\n  default: grok-3\n",
+        )
+        .expect("seed managed model");
+        let scope =
+            hermes_config::managed_scope::ManagedScope::load(managed.path(), true).expect("scope");
+        assert!(
+            scope.ensure_config_edit(&before, &after).is_err(),
+            "managed model changes still fail closed"
+        );
+    }
+
+    #[test]
+    fn migrate_xai_preserves_unknown_routes_and_raw_environment_references() {
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("config.yaml");
+        let seed = "# Unknown main route belongs to the user\nmodel:\n  provider: private-local\n  default: grok-3\nauxiliary:\n  vision:\n    model: ${AUX_MODEL}\nagent:\n  reasoning_effort: high\n";
+        std::fs::write(&path, seed).expect("seed");
+        assert_eq!(migrate_xai(home.path(), false, true), ExitCode::SUCCESS);
+        assert_eq!(std::fs::read_to_string(&path).expect("preview bytes"), seed);
+        assert_eq!(migrate_xai(home.path(), true, true), ExitCode::SUCCESS);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("unchanged bytes"),
+            seed
+        );
+        assert!(
+            !home.path().join("backups/config").exists(),
+            "no changes means no backup"
+        );
+
+        let seed = "model:\n  provider: openrouter\n  default: x-ai/grok-4-fast-non-reasoning\nauxiliary:\n  vision:\n    model: ${AUX_MODEL}\nagent:\n  reasoning_effort: high\nunknown:\n  prompt: |\n    keep these lines\n    with exact string values\n";
+        std::fs::write(&path, seed).expect("seed migration");
+        let before = read_config(home.path()).expect("before");
+        assert_eq!(migrate_xai(home.path(), false, true), ExitCode::SUCCESS);
+        assert_eq!(std::fs::read_to_string(&path).expect("preview bytes"), seed);
+        assert_eq!(migrate_xai(home.path(), true, true), ExitCode::SUCCESS);
+        let after = read_config(home.path()).expect("after");
+        assert_eq!(after["model"]["default"], json!("x-ai/grok-4.3"));
+        assert_eq!(after["agent"], before["agent"]);
+        assert_eq!(after["auxiliary"], before["auxiliary"]);
+        assert_eq!(after["unknown"], before["unknown"]);
+        let backups: Vec<_> = std::fs::read_dir(home.path().join("backups/config"))
+            .expect("backup directory")
+            .map(|item| item.expect("backup entry").path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).expect("backup bytes"),
+            seed
+        );
+        assert_eq!(migrate_xai(home.path(), true, true), ExitCode::SUCCESS);
+        assert_eq!(
+            std::fs::read_dir(home.path().join("backups/config"))
+                .expect("backup directory")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn migrate_xai_preserves_yaml_comments_quotes_order_and_flow_shapes() {
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("config.yaml");
+        let seed = "# Keep the user's config layout\r\nmodel:\r\n  provider: openrouter\r\n  default: 'x-ai/grok-3' # routing prefix\r\nagent:\r\n  reasoning_effort: high # user policy\r\nauxiliary:\r\n  vision: {provider: xai, model: \"grok-4-fast-non-reasoning\"}\r\nunknown:\r\n  prompt: \"grok-3 is documentation, not another model slot\"\r\n";
+        std::fs::write(&path, seed).expect("seed");
+        assert_eq!(migrate_xai(home.path(), true, false), ExitCode::SUCCESS);
+        let expected = seed.replace("'x-ai/grok-3'", "'x-ai/grok-4.3'").replace(
+            "\"grok-4-fast-non-reasoning\"",
+            "\"grok-4.3\", reasoning_effort: none",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("rewritten bytes"),
+            expected
+        );
+    }
+
+    #[test]
+    fn migrate_xai_preserves_block_siblings_and_refuses_unsupported_source() {
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("config.yaml");
+        let seed = "# header\nauxiliary:\n  vision:\n    model: grok-4-fast-non-reasoning # keep comment\n    extra: \"keep me\"\n";
+        std::fs::write(&path, seed).expect("seed");
+        assert_eq!(migrate_xai(home.path(), true, false), ExitCode::SUCCESS);
+        let expected = "# header\nauxiliary:\n  vision:\n    model: grok-4.3 # keep comment\n    reasoning_effort: none\n    extra: \"keep me\"\n";
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("rewritten bytes"),
+            expected
+        );
+        for unsupported in [
+            "model:\n  provider: xai\n  default: \"grok-\\u0033\"\n",
+            "auxiliary:\n  vision:\n    model: grok-4-fast-non-reasoning\n    reasoning_effort: {unexpected: preserve-this-data}\n",
+        ] {
+            std::fs::write(&path, unsupported).expect("seed unsupported source");
+            assert_eq!(migrate_xai(home.path(), false, true), ExitCode::SUCCESS);
+            assert_eq!(migrate_xai(home.path(), true, true), ExitCode::FAILURE);
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("original bytes"),
+                unsupported
+            );
+            assert!(
+                !home.path().join("backups/config").exists(),
+                "reject before creating backups"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn migrate_xai_preserves_config_symlink_mode_and_owner() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let home = tempfile::tempdir().expect("home");
+        let target_dir = home.path().join("dotfiles");
+        std::fs::create_dir(&target_dir).expect("dotfiles");
+        let target = target_dir.join("config-source.yaml");
+        let alias = home.path().join("config.yaml");
+        let seed = "# symlink target\nmodel:\n  provider: xai\n  default: grok-3\n";
+        std::fs::write(&target, seed).expect("seed target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).expect("mode");
+        symlink(&target, &alias).expect("config link");
+        let before = std::fs::metadata(&target).expect("target metadata");
+        assert_eq!(migrate_xai(home.path(), true, true), ExitCode::SUCCESS);
+        assert!(
+            alias.is_symlink(),
+            "migration must retain the dotfiles link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target"),
+            seed.replace("grok-3", "grok-4.3")
+        );
+        let after = std::fs::metadata(&target).expect("target metadata after");
+        assert_eq!(after.mode() & 0o7777, before.mode() & 0o7777);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    #[test]
+    fn migrate_xai_backup_failure_never_publishes_config() {
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("config.yaml");
+        let seed = "# recoverable original\nmodel:\n  provider: xai\n  default: grok-3\n";
+        std::fs::write(&path, seed).expect("seed");
+        std::fs::write(home.path().join("backups"), "occupied by user file")
+            .expect("blocked backup directory");
+        assert_eq!(migrate_xai(home.path(), true, true), ExitCode::FAILURE);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("original config"),
+            seed
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("backups")).expect("user file"),
+            "occupied by user file"
+        );
+    }
+
+    #[test]
+    fn migrate_xai_managed_scope_preserves_active_owner_and_refuses_before_backup() {
+        use hermes_config::managed_scope::ManagedScope;
+        let home = tempfile::tempdir().expect("home");
+        let admin = tempfile::tempdir().expect("managed scope");
+        let path = home.path().join("config.yaml");
+        let policy = admin.path().join("config.yaml");
+        let seed = "# main route\nmodel:\n  provider: xai\n  default: grok-4-fast-non-reasoning\nagent:\n  reasoning_effort: high\n";
+        std::fs::write(&path, seed).expect("seed");
+        let managed = "agent:\n  reasoning_effort: high\n";
+        std::fs::write(&policy, managed).expect("managed reasoning");
+        let scope = ManagedScope::load(admin.path(), true).expect("scope");
+        assert_eq!(
+            migrate_xai_scoped(home.path(), true, true, &scope)
+                .expect("editable model")
+                .len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("migrated"),
+            seed.replace("grok-4-fast-non-reasoning", "grok-4.3")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&policy).expect("managed unchanged"),
+            managed
+        );
+
+        let seed = "model:\n  provider: xai\n  default: grok-3\n";
+        std::fs::write(&path, seed).expect("seed model");
+        std::fs::write(&policy, "model:\n  default: current-model\n").expect("managed override");
+        let scope = ManagedScope::load(admin.path(), true).expect("scope");
+        assert!(
+            migrate_xai_scoped(home.path(), true, true, &scope)
+                .expect("inactive raw model")
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("raw model kept"),
+            seed
+        );
+
+        std::fs::write(&policy, "model:\n  default: grok-3\n").expect("locked retired model");
+        let scope = ManagedScope::load(admin.path(), true).expect("scope");
+        let error = migrate_xai_scoped(home.path(), true, true, &scope)
+            .err()
+            .expect("managed refusal");
+        assert!(error.contains("managed"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("refused config"),
+            seed
+        );
+        assert_eq!(
+            std::fs::read_dir(home.path().join("backups/config"))
+                .expect("backups")
+                .count(),
+            1,
+            "refused and inactive edits do not create backups"
+        );
+
+        std::fs::write(&path, "model: grok-3\n").expect("legacy bare model");
+        std::fs::write(&policy, "model:\n  provider: xai\n").expect("managed provider");
+        let scope = ManagedScope::load(admin.path(), true).expect("scope");
+        assert_eq!(
+            migrate_xai_scoped(home.path(), true, false, &scope)
+                .expect("managed route selects editable scalar")
+                .len(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("bare model retained"),
+            "model: grok-4.3\n"
+        );
+
+        std::fs::write(&path, seed).expect("raw builtin provider");
+        std::fs::write(&policy, "model:\n  provider: custom\n").expect("managed custom route");
+        let scope = ManagedScope::load(admin.path(), true).expect("scope");
+        assert!(
+            migrate_xai_scoped(home.path(), true, false, &scope)
+                .expect("custom route preserved")
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("raw config preserved"),
+            seed
+        );
+    }
+
+    #[test]
+    fn lsp_status_uses_schema_default_when_enabled_is_missing() {
+        assert!(!lsp_enabled(&json!({})));
+        assert!(!lsp_enabled(&json!({"lsp":{"servers":{}}})));
+        assert!(lsp_enabled(&json!({"lsp":{"enabled":true}})));
+    }
+
+    #[test]
+    fn migrate_xai_managed_default_shadows_equal_name() {
+        let home = tempfile::tempdir().expect("profile");
+        let admin = tempfile::tempdir().expect("policy");
+        let path = home.path().join("config.yaml");
+        let seed = "model:\n  provider: xai\n  name: grok-3\n";
+        std::fs::write(&path, seed).expect("profile config");
+        std::fs::write(
+            admin.path().join("config.yaml"),
+            "model:\n  default: grok-3\n",
+        )
+        .expect("managed default");
+        let scope =
+            hermes_config::managed_scope::ManagedScope::load(admin.path(), true).expect("policy");
+        let refs = migrate_xai_scoped(home.path(), true, true, &scope).expect("inactive slot");
+        assert!(refs.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).expect("original"), seed);
+        assert!(!home.path().join("backups/config").exists());
     }
 
     #[test]

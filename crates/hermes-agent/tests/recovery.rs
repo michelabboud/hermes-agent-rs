@@ -644,3 +644,18 @@ async fn astra_persistent_deadline_stops_without_renewing_or_losing_partial_text
         }
     }
 }
+
+#[tokio::test]
+async fn usage_window_is_terminal_before_the_nonstreaming_retry() {
+    let transport = Arc::new(FakeTransport::new());
+    let error=TransportError::Provider(r#"HTTP 402: {"error":{"code":"usage_window_and_credits_exhausted","message":"rate limit, try again in 5 minutes"}}"#.to_owned());
+    transport.script_stream([Err(error)]);
+    let session = Arc::new(FakeSessionPort::new());
+    let agent = make_agent(transport.clone(), session, AgentConfig::new("nous/model"));
+    let result = agent
+        .run_conversation(&SessionId::new("usage-window"), "question")
+        .await
+        .unwrap();
+    assert_eq!(result.turn_exit_reason, hermes_agent::REASON_BILLING_FAILED);
+    assert_eq!(transport.requests().len(), 1);
+}

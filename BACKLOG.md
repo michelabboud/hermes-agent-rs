@@ -10,3 +10,4 @@ Dated one-liners for work that is known and not done. Port gaps live in [unresol
 | 2026-12-27 | Clippy reports an extra borrow of key in the agent CAPTURED_ENV_KEYS test, present before 12B-4 at f9163ec. | Plan 12 Linux validation | open |
 | 2026-12-27 | Investigate the manual cron budget fixture closing its completion channel before the writer handoff on a four-thread run. Test budget was 200 ms. | Plan 12 Linux validation | open |
 | 2026-12-27 | Clippy with warnings denied reports five collapsible conditions and one large enum in hermes-discord, plus one needless lifetime and two identity error mappings in the CLI. Reproduced on c12170c. | Plan 12 Linux validation | open |
+| 2026-12-28 | Investigate process tail output unavailable on exit and a fake transcription call during the cancellation test. | [12B-5 Linux checks](docs/reviews/2026-12-28-plan12-checks.md) | open |

@@ -4779,7 +4779,19 @@ pub fn make_transport_with_provider(
                 .map(|rungs| (rungs, primary_pool_rows.as_slice())),
         );
     }
-    assemble_serving_transport(entries, primary_missing, primary_serving, fallback_servings)
+    assemble_serving_transport(
+        entries,
+        primary_missing,
+        primary_serving,
+        fallback_servings,
+        usage_window_fallback_enabled(profile_home, secrets),
+    )
+}
+
+fn usage_window_fallback_enabled(profile_home: &Path, secrets: &ProfileSecrets) -> bool {
+    profile_config_value_with_secrets_at(profile_home, secrets)
+        .and_then(|config| config["fallback"]["on_usage_window"].as_bool())
+        .unwrap_or(false)
 }
 
 /// Assemble the serving transport from primary and fallback
@@ -4792,6 +4804,7 @@ fn assemble_serving_transport(
     primary_missing: String,
     primary_serving: Option<PoolServingRungs>,
     fallback_servings: Vec<PoolServingRungs>,
+    on_usage_window: bool,
 ) -> Result<Arc<dyn Transport>, String> {
     if entries.is_empty() {
         return Err(primary_missing);
@@ -4803,8 +4816,9 @@ fn assemble_serving_transport(
         // mark benches on every rung group. A single-rung pool
         // reports its failure as `Stopped` and returns the same
         // (sanitized) error the bare transport would have.
-        let pool =
-            hermes_providers::PoolTransport::new(entries).map_err(|error| error.to_string())?;
+        let pool = hermes_providers::PoolTransport::new(entries)
+            .map_err(|error| error.to_string())?
+            .with_usage_window_fallback(on_usage_window);
         return Ok(Arc::new(PoolRecordingTransport {
             inner: Arc::new(pool),
             primary: primary_serving,
@@ -4815,7 +4829,9 @@ fn assemble_serving_transport(
         return Ok(entries.into_iter().next().expect("one rung").transport);
     }
     hermes_providers::PoolTransport::new(entries)
-        .map(|pool| Arc::new(pool) as Arc<dyn Transport>)
+        .map(|pool| {
+            Arc::new(pool.with_usage_window_fallback(on_usage_window)) as Arc<dyn Transport>
+        })
         .map_err(|error| error.to_string())
 }
 
@@ -4866,7 +4882,13 @@ fn make_oauth_transport_with_fallbacks(
             None,
         );
     }
-    assemble_serving_transport(entries, primary_missing, None, fallback_servings)
+    assemble_serving_transport(
+        entries,
+        primary_missing,
+        None,
+        fallback_servings,
+        usage_window_fallback_enabled(profile_home, secrets),
+    )
 }
 
 /// Whether a `terminal.backend` value permits registering the
@@ -17039,6 +17061,16 @@ fallback_providers:
     /// Loopback server that always answers HTTP 500 (records raw
     /// requests). Bound to `127.0.0.1:0`.
     fn fake_error_server() -> (String, Arc<StdMutex<Vec<String>>>) {
+        fake_status_server(
+            "500 Internal Server Error",
+            r#"{"error":{"message":"boom"}}"#.to_owned(),
+        )
+    }
+
+    fn fake_status_server(
+        status: &'static str,
+        body: String,
+    ) -> (String, Arc<StdMutex<Vec<String>>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
@@ -17067,9 +17099,8 @@ fallback_providers:
                 seen.lock()
                     .unwrap()
                     .push(String::from_utf8_lossy(&buf).into_owned());
-                let body = "{\"error\":{\"message\":\"boom\"}}";
                 let response = format!(
-                    "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 if stream.write_all(response.as_bytes()).is_err() {
@@ -17132,6 +17163,48 @@ fallback_providers:
             }
         });
         (format!("http://{addr}/v1"), captured)
+    }
+
+    #[tokio::test]
+    async fn usage_window_requires_explicit_profile_opt_in_before_fallback() {
+        for (policy, allow) in [
+            ("", false),
+            ("fallback:\n  on_usage_window: 'true'", false),
+            ("fallback:\n  on_usage_window: true", true),
+        ] {
+            let body = format!(
+                r#"{{"message":"{}","error":{{"code":"usage_window_and_credits_exhausted"}}}}"#,
+                "x".repeat(800)
+            );
+            let (base, primary) = fake_status_server("402 Payment Required", body);
+            let (other, backup) = fake_openai_server("fallback reply");
+            let dir = tempfile::tempdir().expect("profile");
+            std::fs::write(dir.path().join("config.yaml"),format!(
+                "model:\n  provider: openai\n  base_url: {base}\nfallback_providers:\n  - provider: openai\n    model: gpt-fallback\n    base_url: {other}\n    key_env: FALLBACK_API_KEY\n{policy}\n"
+            )).expect("config");
+            let secrets = secrets_with(
+                &[
+                    ("OPENAI_API_KEY", "primary-key"),
+                    ("FALLBACK_API_KEY", "fallback-key"),
+                ],
+                dir.path(),
+            );
+            let transport = make_transport("gpt-4o", dir.path(), &secrets).expect("transport");
+            let req = NormalizedRequest::new(
+                "gpt-4o",
+                vec![serde_json::json!({"role":"user","content":"hi"})],
+            );
+            let result = transport.complete(&req).await;
+            assert_eq!(primary.lock().unwrap().len(), 1);
+            assert_eq!(backup.lock().unwrap().len(), usize::from(allow), "{policy}");
+            if allow {
+                assert_eq!(result.expect("fallback").text, "fallback reply");
+            } else {
+                assert!(hermes_providers::usage_window_exhausted(
+                    &result.expect_err("stop")
+                ));
+            }
+        }
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@
 //!   ordered [`ConfigMigration`] steps to a clone, effects queued and run only
 //!   after every step succeeds, and [`migrations::migrate_config_file`] writes
 //!   back once (atomic tempfile rewrite + `.bak-v<N>` backup). See the
-//!   `migrations` module for the honest v12..57 coverage subset.
+//!   `migrations` module for the honest v12..61 coverage subset.
 //!
 //! [`InMemoryConfigStore`] is the Wave 0 implementation: layers live in
 //! memory. [`file_backend::FileConfigStore`] (Wave 2-E) loads layered YAML
@@ -59,8 +59,8 @@ pub use write_lock::{
     atomic_write_with_mode, config_mode_for_write, config_write_lock_path,
 };
 
-/// Current config schema stamp (Python `_config_version: 57`).
-pub const CURRENT_CONFIG_VERSION: u32 = 57;
+/// Current config schema stamp (pinned Python `_config_version: 61`).
+pub const CURRENT_CONFIG_VERSION: u32 = 61;
 /// Oldest stamp the migration ladder can start from (Python floor: 12).
 pub const MIN_SUPPORTED_CONFIG_VERSION: u32 = 12;
 
@@ -1060,8 +1060,8 @@ mod tests {
             Err(ConfigError::UnsupportedVersion { found: 11, .. })
         ));
         assert!(matches!(
-            check_migration_supported(&json!({"_config_version": 58})),
-            Err(ConfigError::UnsupportedVersion { found: 58, .. })
+            check_migration_supported(&json!({"_config_version": 62})),
+            Err(ConfigError::UnsupportedVersion { found: 62, .. })
         ));
         // Wave 2-E: in-range stamps and unversioned docs are migratable.
         assert_eq!(
@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(d["model"], json!(""));
         assert_eq!(d["terminal"]["backend"], json!("local"));
         assert_eq!(d["database"]["journal_mode"], json!("wal"));
-        assert_eq!(d["_config_version"], json!(57));
+        assert_eq!(d["_config_version"], json!(61));
         assert!(d.as_object().unwrap().len() >= 100);
     }
 

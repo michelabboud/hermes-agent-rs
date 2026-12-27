@@ -40,7 +40,10 @@ mod prompt_cache;
 pub mod oauth_pkce;
 
 pub use bundled::{bundled_profiles, pkce_capable_profiles};
-pub use classify::{ClassifiedError, FailoverReason, classify_transport_error, pool_advances};
+pub use classify::{
+    ClassifiedError, FailoverReason, classify_transport_error, pool_advances,
+    usage_window_exhausted,
+};
 pub use metadata_cache::{MetadataCache, MetadataCacheEntry};
 pub use pool::{
     AttemptOutcome, AttemptRecord, BenchFields, CREDENTIAL_PERSIST_FAILED_REASON, CooldownKind,

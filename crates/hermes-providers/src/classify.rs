@@ -35,6 +35,9 @@ pub enum FailoverReason {
     /// 402 or credit exhaustion — rotate immediately.
     #[serde(rename = "billing")]
     Billing,
+    /// Included usage and paid credits both exhausted until the window resets.
+    #[serde(rename = "usage_window")]
+    UsageWindow,
     /// 429 quota throttling — backoff then rotate.
     #[serde(rename = "rate_limit")]
     RateLimit,
@@ -106,6 +109,7 @@ impl FailoverReason {
             Auth => "auth",
             AuthPermanent => "auth_permanent",
             Billing => "billing",
+            UsageWindow => "usage_window",
             RateLimit => "rate_limit",
             UpstreamRateLimit => "upstream_rate_limit",
             UpstreamBlocked => "upstream_blocked",
@@ -431,6 +435,20 @@ fn has_transient_signal(lower: &str) -> bool {
     contains_any(lower, TRANSIENT_SIGNAL_PATTERNS)
 }
 
+/// Only the structured provider code on a 402 identifies the Nous quota
+/// window. Reset wording alone is ambiguous and must not select this policy.
+pub fn usage_window_exhausted(error: &TransportError) -> bool {
+    matches!(error, TransportError::Provider(message) if is_usage_window_message(message))
+}
+
+fn is_usage_window_message(message: &str) -> bool {
+    let Some((status, body)) = message.trim().split_once(':') else {
+        return false;
+    };
+    matches!(status, "HTTP 402" | "HTTP 402 Payment Required")
+        && hermes_llm::is_usage_window_body(body)
+}
+
 fn classify_provider_message(message: &str, provider_slug: &str) -> ClassifiedError {
     let lower = message.to_ascii_lowercase();
     let status = parse_status(message);
@@ -440,6 +458,11 @@ fn classify_provider_message(message: &str, provider_slug: &str) -> ClassifiedEr
         classified
     };
 
+    if is_usage_window_message(message) {
+        let mut classified = base(FailoverReason::UsageWindow);
+        classified.retryable = false;
+        return classified;
+    }
     // Deterministic-for-this-context refusals first (Python
     // `_provider_special_cases` subset).
     if lower.contains("data_policy_denied") {

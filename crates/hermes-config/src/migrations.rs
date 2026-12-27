@@ -45,7 +45,8 @@
 //! v53 clarify_timeout stale rewrite, v54 template-seeded cache_ttl drop
 //! (file helper proves seeding from raw bytes; pure runner keeps `"5m"`),
 //! v56 retired MoA Codex advisor rewrite (list/mapping shapes; JSON-string
-//! `reference_models` deferred).
+//! `reference_models` deferred), v58 existing chained-voice preservation,
+//! v59/v61 exact GPT-Live saved-default removal, v60 opt-in/manual LSP defaults.
 //!
 //! Deferred steps (document no-op, stamp still advances; listed in
 //! `unresolved` for the integrator): v13 `.env` clearing, v41 SOUL.md
@@ -130,7 +131,11 @@ pub struct MigrateFileOutcome {
 }
 
 /// Legacy-key steps for unversioned documents (Python `LEGACY_KEY_STEPS`).
-const LEGACY_KEY_STEPS: &[u32] = &[12, 14, 16, 17, 29, 33, 38, 39, 42, 43, 46, 50, 51, 52, 56];
+// Existing unstamped homes also need the voice billing guard and LSP reset.
+// Model defaults remain explicit user choices there: v59/v61 are excluded.
+const LEGACY_KEY_STEPS: &[u32] = &[
+    12, 14, 16, 17, 29, 33, 38, 39, 42, 43, 46, 50, 51, 52, 56, 58, 60,
+];
 
 /// Steps that run whatever the stamp says (Python `STAMP_INDEPENDENT_STEPS`).
 const STAMP_INDEPENDENT_STEPS: &[u32] = &[46, 50];
@@ -752,7 +757,7 @@ impl ConfigMigration for BuiltinStep {
     }
 }
 
-/// The built-in v12..57 ladder subset (see module docs for coverage and
+/// The built-in v12..61 ladder subset (see module docs for coverage and
 /// the deferred steps). `options` feeds the steps that need host facts
 /// (v21 grandfathered plugins, v54 template proof).
 pub fn default_migration_steps(options: &MigrationOptions) -> Vec<Box<dyn ConfigMigration>> {
@@ -800,6 +805,10 @@ pub fn default_migration_steps(options: &MigrationOptions) -> Vec<Box<dyn Config
         mk(55, step_noop),
         mk(56, step_to_56),
         mk(57, step_to_57),
+        mk(58, step_to_58),
+        mk(59, step_to_59),
+        mk(60, step_to_60),
+        mk(61, step_to_61),
     ]
 }
 
@@ -1522,6 +1531,73 @@ fn step_to_57(config: &mut Value, _options: &MigrationOptions) -> Result<(), Con
     Ok(())
 }
 
+/// 57 → 58: existing homes without a chosen engine keep chained voice.
+/// Fresh installs get auto from defaults; migration must never start metered
+/// speech-to-speech merely because an already configured key becomes eligible.
+fn step_to_58(config: &mut Value, _options: &MigrationOptions) -> Result<(), ConfigError> {
+    let selected = match section_get(config, "voice").and_then(|voice| voice.get("voice_chat_mode"))
+    {
+        None | Some(Value::Null) => false,
+        Some(Value::String(mode)) => !mode.trim().is_empty(),
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(value)) => value.as_f64().is_some_and(|value| value != 0.0),
+        Some(Value::Array(value)) => !value.is_empty(),
+        Some(Value::Object(value)) => !value.is_empty(),
+    };
+    if !selected {
+        section_mut(config, "voice").insert("voice_chat_mode".into(), json!("chained"));
+    }
+    Ok(())
+}
+
+/// Drop only the exact stale model in an existing nested map. Missing/scalar
+/// sections are untouched, and sibling auth, voice and persona settings survive.
+fn remove_saved_live_default(config: &mut Value, expected: &str) {
+    let Some(live) = config
+        .get_mut("voice")
+        .and_then(Value::as_object_mut)
+        .and_then(|voice| voice.get_mut("gpt_live"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if live.get("model").and_then(Value::as_str) == Some(expected) {
+        live.remove("model");
+    }
+}
+
+/// 58 → 59: deprecated GPT-Live default becomes per-credential selection.
+fn step_to_59(config: &mut Value, _options: &MigrationOptions) -> Result<(), ConfigError> {
+    remove_saved_live_default(config, "gpt-live-1");
+    Ok(())
+}
+
+/// 59 → 60: old automatic LSP defaults become opt-in with manual downloads.
+fn step_to_60(config: &mut Value, _options: &MigrationOptions) -> Result<(), ConfigError> {
+    // Python's True == 1 comparison includes numeric representations of the
+    // previous true default; strings such as "true" remain user-owned values.
+    let enabled = section_get(config, "lsp")
+        .and_then(|lsp| lsp.get("enabled"))
+        .is_some_and(|value| value == &Value::Bool(true) || is_number(value, 1.0));
+    if enabled {
+        section_mut(config, "lsp").insert("enabled".into(), json!(false));
+    }
+    rewrite_stale(
+        config,
+        "lsp",
+        "install_strategy",
+        &json!("auto"),
+        Some(json!("manual")),
+    );
+    Ok(())
+}
+
+/// 60 → 61: saved full-config GPT-Live 1.1 default follows its credential.
+fn step_to_61(config: &mut Value, _options: &MigrationOptions) -> Result<(), ConfigError> {
+    remove_saved_live_default(config, "gpt-live-1.1");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,8 +1623,8 @@ mod tests {
         });
         let report = run(doc);
         let out = &report.document;
-        assert_eq!(report.to_version, 57);
-        assert_eq!(out["_config_version"], json!(57));
+        assert_eq!(report.to_version, 61);
+        assert_eq!(out["_config_version"], json!(61));
         // v17 move; auto provider dropped
         assert_eq!(out["auxiliary"]["compression"]["model"], json!("m1"));
         assert_eq!(
@@ -1589,12 +1665,12 @@ mod tests {
 
     #[test]
     fn future_version_errors_and_input_untouched_by_runner() {
-        let doc = json!({"_config_version": 58, "a": 1});
+        let doc = json!({"_config_version": 62, "a": 1});
         let steps = default_migration_steps(&MigrationOptions::default());
         let err = run_migrations(&doc, &steps, &MigrationOptions::default()).unwrap_err();
         assert!(matches!(
             err,
-            ConfigError::UnsupportedVersion { found: 58, .. }
+            ConfigError::UnsupportedVersion { found: 62, .. }
         ));
         assert_eq!(doc["a"], json!(1));
     }
@@ -1606,7 +1682,7 @@ mod tests {
             "agent": {"clarify_timeout": 3600},
         });
         let report = run(doc);
-        assert_eq!(report.to_version, 57);
+        assert_eq!(report.to_version, 61);
         assert!(report.document["security"].get("tirith_path").is_none());
         assert_eq!(report.document["agent"]["clarify_timeout"], json!(3600));
     }
@@ -1614,7 +1690,7 @@ mod tests {
     #[test]
     fn stamp_independent_steps_run_at_current() {
         let doc = json!({
-            "_config_version": 57,
+            "_config_version": 61,
             "mcp_servers": {"bad": {"disabled": true, "command": "x"}},
         });
         let report = run(doc);
@@ -1906,13 +1982,13 @@ mod tests {
         let outcome = migrate_config_file(&path).unwrap();
         assert!(outcome.wrote);
         assert_eq!(outcome.from_version, 49);
-        assert_eq!(outcome.to_version, 57);
+        assert_eq!(outcome.to_version, 61);
         let backup = dir.path().join("config.yaml.bak-v49");
         assert_eq!(outcome.backup_path.as_deref(), Some(backup.as_path()));
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
         let doc =
             hermes_yaml::parse_yaml_to_value(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(doc["_config_version"], json!(57));
+        assert_eq!(doc["_config_version"], json!(61));
         assert!(doc["security"].get("tirith_enabled").is_none());
         assert_eq!(doc["security"]["keep"], json!(1));
         // Second pass is a no-op write.

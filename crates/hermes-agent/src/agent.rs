@@ -1657,10 +1657,10 @@ impl Agent {
                 Err(error) => {
                     let partial =
                         std::mem::take(&mut *adapter.stream_text.lock().expect("stream text lock"));
-                    if !partial.is_empty() {
+                    if !partial.is_empty() || hermes_providers::usage_window_exhausted(&error) {
                         return ModelOutcome::Failed {
                             error,
-                            partial_text: Some(partial),
+                            partial_text: (!partial.is_empty()).then_some(partial),
                         };
                     }
                     Some(error)
@@ -1682,7 +1682,11 @@ impl Agent {
                 )
             }
             Err(error) => ModelOutcome::Failed {
-                error: stream_error.unwrap_or(error),
+                error: if hermes_providers::usage_window_exhausted(&error) {
+                    error
+                } else {
+                    stream_error.unwrap_or(error)
+                },
                 partial_text: None,
             },
         }

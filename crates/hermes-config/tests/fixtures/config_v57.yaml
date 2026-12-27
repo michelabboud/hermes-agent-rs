@@ -1,0 +1,17 @@
+# Preserve these exact bytes in the migration backup.
+_config_version: 57
+voice:
+  gpt_live:
+    model: gpt-live-1
+    auth: api_key
+    voice: marin
+    instructions: Keep my persona.
+lsp:
+  enabled: true
+  install_strategy: auto
+  wait_timeout: 19
+  servers:
+    rust:
+      command: my-server
+fallback:
+  on_usage_window: true

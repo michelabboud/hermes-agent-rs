@@ -46,7 +46,8 @@ pub use anthropic::{
     ANTHROPIC_VERSION, AnthropicConfig, AnthropicStreamAccumulator, AnthropicTransport,
 };
 pub use client::{
-    CodexRefreshTokens, OpenAiChatConfig, OpenAiChatTransport, post_codex_refresh_token,
+    CodexRefreshTokens, OpenAiChatConfig, OpenAiChatTransport, is_usage_window_body,
+    post_codex_refresh_token,
 };
 pub use codex::{
     CodexConfig, CodexStreamAccumulator, CodexTransport, is_official_codex_base_url,
