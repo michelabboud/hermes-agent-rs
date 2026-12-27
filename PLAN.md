@@ -8,5 +8,6 @@
 | Fixes 0.19.37 | Tool calls, OpenAI models and the default chat, found by the first live use ([record](docs/reviews/2026-12-13-fixes-0.19.37.md)) | done 2026-12-13 | 2026-12-13 | 2026-12-13 |
 | [Several chats at once](docs/plans/2026-12-13-shared-session-store.md) | Share the session store between processes (0.19.38) | running, approved 2026-12-13; steps 1 and 4 in progress | 2026-12-13 | 2026-12-13 |
 | [Missing features](docs/plans/muse/README.md) | Eleven task-by-task plans for everything not ported yet, written for muse-ember-1.1 | draft, waiting for the owner | 2026-12-14 | 2026-12-14 |
+| [Upstream port and release coverage](docs/plans/muse/12-v1.1.1-high-value-delta.md) | Plan 12 and v1.0.0 through v1.0.6 follow-up checks | running | 2026-12-27 | 2026-12-27 |
 
 No dev mode is recorded for this project; only the owner sets it.

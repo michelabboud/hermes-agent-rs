@@ -3,6 +3,10 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.500 — 2026-12-27
+
+Track Plan 12 and the six upstream patch releases against Rust acceptance checks.
+
 ## 0.19.37 — 2026-12-13
 
 Fixes from the first live use of 0.19.36, where tool calls failed with every OpenAI model.
