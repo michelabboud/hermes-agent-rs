@@ -300,6 +300,40 @@ pub(super) const OFFICIAL_ROWS: &[SnapshotRow] = &[
     ),
     (
         "anthropic",
+        "claude-opus-5-6",
+        Some("4.00"),
+        Some("20.00"),
+        Some("0.20"),
+        Some("5.00"),
+        None,
+        None,
+        Some("https://platform.claude.com/docs/en/about-claude/pricing"),
+        Some("anthropic-pricing-2026-12"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ),
+    (
+        "anthropic",
+        "claude-sonnet-5-6",
+        Some("2.00"),
+        Some("10.00"),
+        Some("0.10"),
+        Some("2.50"),
+        None,
+        None,
+        Some("https://platform.claude.com/docs/en/about-claude/pricing"),
+        Some("anthropic-pricing-2026-12"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ),
+    (
+        "anthropic",
         "claude-opus-5-5",
         Some("4.00"),
         Some("20.00"),
@@ -547,6 +581,40 @@ pub(super) const OFFICIAL_ROWS: &[SnapshotRow] = &[
         None,
         Some("https://aws.amazon.com/bedrock/pricing/"),
         Some("anthropic-list-2026-09"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ),
+    (
+        "bedrock",
+        "anthropic.claude-opus-5-6",
+        Some("4.00"),
+        Some("20.00"),
+        Some("0.20"),
+        Some("5.00"),
+        None,
+        None,
+        Some("https://aws.amazon.com/bedrock/pricing/"),
+        Some("anthropic-list-2026-12"),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ),
+    (
+        "bedrock",
+        "anthropic.claude-sonnet-5-6",
+        Some("2.00"),
+        Some("10.00"),
+        Some("0.10"),
+        Some("2.50"),
+        None,
+        None,
+        Some("https://aws.amazon.com/bedrock/pricing/"),
+        Some("anthropic-list-2026-12"),
         None,
         None,
         None,
@@ -1922,3 +1990,39 @@ pub(super) const ANTHROPIC_FAST_ROWS: &[SnapshotRow] = &[
         None,
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use crate::pricing::{CanonicalUsage, ServedTier, estimate_usage_cost};
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn claude_56_usage_prices_include_cached_reads_and_both_write_ttls() {
+        let usage = CanonicalUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_tokens: 1_000_000,
+            cache_write_tokens: 2_000_000,
+            cache_write_by_ttl: vec![("1h".to_owned(), 1_000_000)],
+            ..Default::default()
+        };
+        for (provider, model, expected) in [
+            ("anthropic", "claude-opus-5-6", Decimal::new(372, 1)),
+            ("anthropic", "claude-sonnet-5-6", Decimal::new(186, 1)),
+            ("bedrock", "anthropic.claude-opus-5-6", Decimal::new(372, 1)),
+            (
+                "bedrock",
+                "anthropic.claude-sonnet-5-6",
+                Decimal::new(186, 1),
+            ),
+        ] {
+            let cost =
+                estimate_usage_cost(model, &usage, Some(provider), None, ServedTier::Standard);
+            assert_eq!(
+                cost.amount_usd,
+                Some(expected),
+                "{provider}/{model}: {cost:?}"
+            );
+        }
+    }
+}

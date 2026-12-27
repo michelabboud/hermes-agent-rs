@@ -73,8 +73,10 @@ pub const ANTHROPIC_CURATED_MODELS: &[&str] = &[
     "claude-fable-5-2",
     "claude-fable-5-1",
     "claude-fable-5",
+    "claude-opus-5-6",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-sonnet-5",
     "claude-haiku-5-5",
@@ -1267,6 +1269,29 @@ mod tests {
     }
 
     #[test]
+    fn claude_56_models_are_available_offline_before_older_generations() {
+        let listing = list_provider_models_blocking(
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            None,
+            "claude-sonnet-5-6",
+        );
+        assert_eq!(listing.source, ModelSource::Curated);
+        let models = ids(&listing);
+        for (current, previous) in [
+            ("claude-opus-5-6", "claude-opus-5-5"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+        ] {
+            let current_position = models.iter().position(|id| *id == current).expect(current);
+            let previous_position = models
+                .iter()
+                .position(|id| *id == previous)
+                .expect(previous);
+            assert!(current_position < previous_position, "{models:?}");
+        }
+    }
+
+    #[test]
     fn curated_model_ids_are_offline_ids_in_listing_order() {
         // Native providers: the built-in ids, aliases and case folded.
         let anthropic: Vec<String> = ANTHROPIC_CURATED_MODELS
@@ -1344,8 +1369,10 @@ mod tests {
                 "claude-fable-5-2",
                 "claude-fable-5-1",
                 "claude-fable-5",
+                "claude-opus-5-6",
                 "claude-opus-5-5",
                 "claude-opus-5",
+                "claude-sonnet-5-6",
                 "claude-sonnet-5-5",
                 "claude-sonnet-5",
                 "claude-haiku-5-5",

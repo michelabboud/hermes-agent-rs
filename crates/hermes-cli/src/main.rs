@@ -7304,6 +7304,22 @@ const VENDORED_MODEL_PRICES: &[VendoredPriceRow] = &[
     (
         "anthropic",
         "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-12",
+        4.00,
+        20.00,
+        &["claude-opus-5-6"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
+        "anthropic-pricing-2026-12",
+        2.00,
+        10.00,
+        &["claude-sonnet-5-6"],
+    ),
+    (
+        "anthropic",
+        "https://platform.claude.com/docs/en/about-claude/pricing",
         "anthropic-pricing-2026-11",
         8.00,
         40.00,
@@ -7521,6 +7537,22 @@ const VENDORED_MODEL_PRICES: &[VendoredPriceRow] = &[
         4.00,
         20.00,
         &["anthropic.claude-opus-5-5"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "anthropic-list-2026-12",
+        4.00,
+        20.00,
+        &["anthropic.claude-opus-5-6"],
+    ),
+    (
+        "bedrock",
+        "https://aws.amazon.com/bedrock/pricing/",
+        "anthropic-list-2026-12",
+        2.00,
+        10.00,
+        &["anthropic.claude-sonnet-5-6"],
     ),
     (
         "bedrock",
@@ -26311,6 +26343,29 @@ mod tests {
             .await
             .expect("backoff skip");
         assert!(!second);
+    }
+
+    #[test]
+    fn claude_56_bundled_prices_precede_live_warning_prices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(MODELS_DEV_CACHE_FILE),
+            serde_json::json!({
+                "anthropic": {"models": {
+                    "claude-opus-5-6": {"cost": {"input": 99.0, "output": 999.0}},
+                    "claude-sonnet-5-6": {"cost": {"input": 99.0, "output": 999.0}}
+                }}
+            })
+            .to_string(),
+        )
+        .expect("cache fixture");
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(
+                expensive_model_warning_for_profile(model, Some("anthropic"), Some(dir.path()))
+                    .is_none(),
+                "{model} should use the bundled price before a stale live price"
+            );
+        }
     }
 
     #[test]

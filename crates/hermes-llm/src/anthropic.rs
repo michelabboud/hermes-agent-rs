@@ -120,6 +120,47 @@ const ANTHROPIC_NO_XHIGH_SUBSTRINGS: [&str; 4] = [
     "claude-sonnet-4.6",
 ];
 
+/// These families reject an explicit thinking disable. Omitting it keeps
+/// the turn usable even when the caller requests thinking off.
+const ANTHROPIC_MANDATORY_THINKING_SUBSTRINGS: [&str; 8] = [
+    "claude-fable",
+    "claude-mythos",
+    "claude-opus-5-5",
+    "claude-opus-5.5",
+    "claude-opus-5-6",
+    "claude-opus-5.6",
+    "claude-sonnet-5-6",
+    "claude-sonnet-5.6",
+];
+
+/// Sonnet 5.5 rejects `disabled`; its lowest supported setting allows
+/// only short thinking between tool calls.
+const ANTHROPIC_BETWEEN_TOOLS_OFF_SUBSTRINGS: [&str; 2] =
+    ["claude-sonnet-5-5", "claude-sonnet-5.5"];
+
+/// The wire setting for a requested thinking disable. Legacy Claude and
+/// non-Claude endpoints already use omission; unknown modern Claude
+/// families default to an explicit disable because thinking is on by default.
+fn anthropic_thinking_off_type(model: &str) -> Option<&'static str> {
+    let lower = model.to_lowercase();
+    if !lower.contains("claude")
+        || ANTHROPIC_MANDATORY_THINKING_SUBSTRINGS
+            .iter()
+            .chain(ANTHROPIC_LEGACY_MANUAL_THINKING_SUBSTRINGS.iter())
+            .any(|family| lower.contains(family))
+    {
+        return None;
+    }
+    if ANTHROPIC_BETWEEN_TOOLS_OFF_SUBSTRINGS
+        .iter()
+        .any(|family| lower.contains(family))
+    {
+        Some("between_tools")
+    } else {
+        Some("disabled")
+    }
+}
+
 /// Python `_forbids_sampling_params` (`agent/anthropic_adapter.py`):
 /// true for Claude models that 400 on any non-default
 /// `temperature`/`top_p`/`top_k` (Opus 4.7 and later; unknown Claude
@@ -344,7 +385,9 @@ impl AnthropicTransport {
         }
         match req.reasoning_effort.as_deref() {
             Some("none") => {
-                body["thinking"] = json!({"type": "disabled"});
+                if let Some(off_type) = anthropic_thinking_off_type(&model) {
+                    body["thinking"] = json!({"type": off_type});
+                }
             }
             Some(effort) if !effort.is_empty() => {
                 let mapped = if effort == "xhigh" { "max" } else { effort };
@@ -2395,6 +2438,71 @@ mod tests {
     }
 
     #[test]
+    fn thinking_off_omits_mandatory_claude_families() {
+        for base_url in ["https://api.anthropic.com/v1", "https://relay.example/v1"] {
+            let transport = AnthropicTransport::new(AnthropicConfig::new(base_url, None, None));
+            for model in [
+                "claude-opus-5-5",
+                "anthropic/claude-opus-5.5",
+                "claude-opus-5-6",
+                "anthropic/claude-opus-5.6",
+                "claude-sonnet-5-6",
+                "anthropic/claude-sonnet-5.6",
+                "claude-fable-5-2",
+                "claude-mythos-5-2",
+            ] {
+                let request =
+                    NormalizedRequest::new(model, vec![json!({"role": "user", "content": "hi"})])
+                        .with_reasoning_effort(Some("none".into()));
+                let body = transport.build_body(&request, false).unwrap();
+                assert!(body.get("thinking").is_none(), "{model}: {body}");
+                assert!(body.get("output_config").is_none(), "{model}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_off_uses_each_models_supported_wire_contract() {
+        for (model, off_type) in [
+            ("claude-sonnet-5-5", Some("between_tools")),
+            ("anthropic/claude-sonnet-5.5", Some("between_tools")),
+            ("claude-sonnet-5", Some("disabled")),
+            ("claude-opus-4-6", Some("disabled")),
+            ("claude-opus-6", Some("disabled")),
+            ("claude-sonnet-4-5", None),
+            ("anthropic/claude-haiku-4.5", None),
+            ("kimi-k2.5", None),
+            ("minimax-m2.7", None),
+        ] {
+            let request =
+                NormalizedRequest::new(model, vec![json!({"role": "user", "content": "hi"})])
+                    .with_reasoning_effort(Some("none".into()));
+            let body = transport().build_body(&request, false).unwrap();
+            assert_eq!(
+                body["thinking"]["type"].as_str(),
+                off_type,
+                "{model}: {body}"
+            );
+            assert!(body.get("output_config").is_none(), "{model}: {body}");
+        }
+    }
+
+    #[test]
+    fn claude_56_enabled_thinking_stays_adaptive() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let request =
+                NormalizedRequest::new(model, vec![json!({"role": "user", "content": "hi"})])
+                    .with_reasoning_effort(Some("high".into()));
+            let body = transport().build_body(&request, false).unwrap();
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "adaptive", "display": "summarized"})
+            );
+            assert_eq!(body["output_config"], json!({"effort": "high"}));
+        }
+    }
+
+    #[test]
     fn build_body_thinking_and_fast_speed() {
         let transport = transport();
         let base = NormalizedRequest::new(
@@ -2414,7 +2522,7 @@ mod tests {
         assert_eq!(body["speed"], "fast");
         let req = base.with_reasoning_effort(Some("none".into()));
         let body = transport.build_body(&req, false).unwrap();
-        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("thinking").is_none(), "{body}");
     }
 
     #[test]

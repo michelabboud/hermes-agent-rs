@@ -1497,7 +1497,7 @@ mod tests {
     #[test]
     fn snapshot_row_count_matches_python_tables() {
         // Guards against accidental row loss when the data file is regenerated.
-        assert_eq!(official_docs_pricing().len(), 104);
+        assert_eq!(official_docs_pricing().len(), 108);
         assert_eq!(ultrafast_pricing().len(), 2);
         assert_eq!(anthropic_fast_pricing().len(), 5);
         assert!(has_known_pricing("gpt-4o", Some("openai"), None));

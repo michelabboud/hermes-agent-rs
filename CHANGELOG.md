@@ -3,6 +3,10 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.504 — 2026-12-27
+
+Add Claude 5.6 catalogs and pricing and honor model-specific thinking settings.
+
 ## 0.19.503 — 2026-12-27
 
 Keep spoken commands literal through queue edits and preserve draft pastes and Escape bindings.
