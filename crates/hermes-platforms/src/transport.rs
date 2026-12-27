@@ -150,11 +150,52 @@ pub enum TransportError {
     Redirect(u16),
 }
 
+/// Callback passed to [`HttpTransport::send_proved_pair`] that validates
+/// the response to request #1 (the proof request) and builds request #2
+/// (the authenticated follow-up) to send on the exact same open socket.
+pub type FollowupBuilder =
+    Box<dyn FnOnce(HttpResponse) -> Result<HttpRequest, AdapterError> + Send>;
+
+/// Failure from [`HttpTransport::send_proved_pair`].
+#[derive(Debug)]
+pub enum PairedRequestError {
+    /// Transport failed before a complete proof response was received.
+    ProofTransport(TransportError),
+    /// The caller's proof verifier rejected the proof response; no
+    /// follow-up request was built or sent.
+    VerifierRejected(AdapterError),
+    /// Transport failed after the proof response was received (for
+    /// example, the peer closed the connection or replied with
+    /// `Connection: close`, or the follow-up exchange failed). Callers
+    /// must fail closed without re-dialing.
+    FollowupTransport(TransportError),
+}
+
 /// The async HTTP seam every HTTP adapter sends through.
 #[async_trait::async_trait]
 pub trait HttpTransport: Send + Sync {
     /// Execute one request and return the raw response.
     async fn request(&self, req: HttpRequest) -> Result<HttpResponse, TransportError>;
+
+    /// Execute a proof request (`proof_req`), pass its response to
+    /// `build_followup`, and if that returns `Ok(followup_req)`, send
+    /// `followup_req` on the **exact same open connection** with zero
+    /// reconnect.
+    ///
+    /// Implementations must opt in to this contract. The default fails
+    /// closed without issuing a request or invoking `build_followup`;
+    /// two ordinary [`Self::request`] calls cannot promise connection
+    /// identity. [`ReqwestTransport`] uses one HTTP/1.1 socket, while
+    /// [`FakeTransport`] explicitly simulates the pair for adapter tests.
+    async fn send_proved_pair(
+        &self,
+        _proof_req: HttpRequest,
+        _build_followup: FollowupBuilder,
+    ) -> Result<HttpResponse, PairedRequestError> {
+        Err(PairedRequestError::ProofTransport(TransportError::Network(
+            "transport does not support connection-bound request pairs".to_owned(),
+        )))
+    }
 }
 
 /// Production transport backed by a shared `reqwest::Client`.
@@ -285,6 +326,543 @@ impl Default for ReqwestTransport {
     }
 }
 
+const PAIRED_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INTERIM_RESPONSES: usize = 4;
+
+enum PinnedStream {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+}
+
+impl tokio::io::AsyncRead for PinnedStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for PinnedStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+impl PinnedStream {
+    /// Non-blocking check that the underlying socket has not already
+    /// received FIN/RST (or unsolicited trailing plaintext bytes)
+    /// between request #1's response and request #2's transmission.
+    async fn check_peer_alive_before_followup(
+        &self,
+        buffered_unread: usize,
+    ) -> Result<(), TransportError> {
+        if buffered_unread > 0 {
+            return Err(TransportError::Network(
+                "unexpected trailing bytes after proof".to_owned(),
+            ));
+        }
+        let (tcp, is_tls) = match self {
+            Self::Plain(tcp) => (tcp, false),
+            Self::Tls(tls) => (tls.get_ref().0, true),
+        };
+        let peeked = std::future::poll_fn(|cx| {
+            let mut byte = [0u8; 1];
+            let mut buf = tokio::io::ReadBuf::new(&mut byte);
+            match tcp.poll_peek(cx, &mut buf) {
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+            }
+        })
+        .await;
+        match peeked {
+            None => Ok(()),
+            Some(Ok(0)) | Some(Err(_)) => Err(TransportError::Network(
+                "connection closed after proof".to_owned(),
+            )),
+            Some(Ok(_)) if is_tls => Ok(()),
+            Some(Ok(_)) => Err(TransportError::Network(
+                "unexpected trailing bytes after proof".to_owned(),
+            )),
+        }
+    }
+}
+
+fn paired_tls_connector() -> Result<&'static tokio_rustls::TlsConnector, TransportError> {
+    use std::sync::{Arc, OnceLock};
+    use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+    static CONNECTOR: OnceLock<Result<tokio_rustls::TlsConnector, ()>> = OnceLock::new();
+    CONNECTOR
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut config = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| ())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+        })
+        .as_ref()
+        .map_err(|()| TransportError::Network("tls configuration failure".to_owned()))
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn serialize_http1_request(
+    req: &HttpRequest,
+    parsed_url: &reqwest::Url,
+    connection_header: &str,
+) -> Result<Vec<u8>, TransportError> {
+    if req.method.is_empty() || !req.method.bytes().all(is_http_tchar) {
+        return Err(TransportError::Network("bad method".to_owned()));
+    }
+    let mut target = parsed_url.path().to_owned();
+    if target.is_empty() {
+        target.push('/');
+    }
+    if let Some(query) = parsed_url.query() {
+        target.push('?');
+        target.push_str(query);
+    }
+    if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(TransportError::Network("request failure".to_owned()));
+    }
+    let raw_host = parsed_url
+        .host_str()
+        .ok_or_else(|| TransportError::Network("pinned execution refused: no host".to_owned()))?;
+    let host_header = match parsed_url.port() {
+        Some(port) => format!("{raw_host}:{port}"),
+        None => raw_host.to_owned(),
+    };
+    if host_header.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(TransportError::Network("request failure".to_owned()));
+    }
+
+    let mut wire = Vec::with_capacity(256 + req.body.len());
+    wire.extend_from_slice(req.method.as_bytes());
+    wire.push(b' ');
+    wire.extend_from_slice(target.as_bytes());
+    wire.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    wire.extend_from_slice(host_header.as_bytes());
+    wire.extend_from_slice(b"\r\nConnection: ");
+    wire.extend_from_slice(connection_header.as_bytes());
+    wire.extend_from_slice(b"\r\n");
+
+    let needs_content_length =
+        !req.body.is_empty() || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH");
+    if needs_content_length {
+        wire.extend_from_slice(b"Content-Length: ");
+        wire.extend_from_slice(req.body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    }
+
+    for (name, value) in &req.headers {
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(TransportError::Network("request failure".to_owned()));
+        }
+        if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(TransportError::Network("request failure".to_owned()));
+        }
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        wire.extend_from_slice(name.as_bytes());
+        wire.extend_from_slice(b": ");
+        wire.extend_from_slice(value.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    }
+
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(&req.body);
+    Ok(wire)
+}
+
+struct ParsedHttp1Response {
+    response: HttpResponse,
+    can_keep_alive: bool,
+}
+
+async fn read_crlf_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    total_header_bytes: &mut usize,
+) -> Result<String, TransportError> {
+    use tokio::io::AsyncBufReadExt as _;
+    let mut line = Vec::new();
+    loop {
+        let buf = reader
+            .fill_buf()
+            .await
+            .map_err(|_| TransportError::Network("connection closed".to_owned()))?;
+        if buf.is_empty() {
+            return Err(TransportError::Network("connection closed".to_owned()));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            *total_header_bytes = total_header_bytes
+                .checked_add(take)
+                .ok_or_else(|| TransportError::Network("response too large".to_owned()))?;
+            if *total_header_bytes > MAX_HTTP_HEADER_BYTES {
+                return Err(TransportError::Network("response too large".to_owned()));
+            }
+            line.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = buf.len();
+        *total_header_bytes = total_header_bytes
+            .checked_add(len)
+            .ok_or_else(|| TransportError::Network("response too large".to_owned()))?;
+        if *total_header_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err(TransportError::Network("response too large".to_owned()));
+        }
+        line.extend_from_slice(buf);
+        reader.consume(len);
+    }
+    if !line.ends_with(b"\r\n") {
+        return Err(TransportError::Network(
+            "malformed http response".to_owned(),
+        ));
+    }
+    line.truncate(line.len() - 2);
+    String::from_utf8(line)
+        .map_err(|_| TransportError::Network("malformed http response".to_owned()))
+}
+
+async fn read_exact_into_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    expected: usize,
+) -> Result<(), TransportError> {
+    use tokio::io::AsyncReadExt as _;
+    let mut remaining = expected;
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        let n = reader
+            .read(&mut scratch[..to_read])
+            .await
+            .map_err(|_| TransportError::Network("connection closed".to_owned()))?;
+        if n == 0 {
+            return Err(TransportError::Network("connection closed".to_owned()));
+        }
+        out.extend_from_slice(&scratch[..n]);
+        remaining -= n;
+    }
+    Ok(())
+}
+
+async fn read_to_eof_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, TransportError> {
+    use tokio::io::AsyncReadExt as _;
+    let mut body = Vec::new();
+    let mut scratch = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut scratch)
+            .await
+            .map_err(|_| TransportError::Network("connection closed".to_owned()))?;
+        if n == 0 {
+            break;
+        }
+        let new_len = body
+            .len()
+            .checked_add(n)
+            .ok_or_else(|| TransportError::Network("response too large".to_owned()))?;
+        if new_len > MAX_HTTP_BODY_BYTES {
+            return Err(TransportError::Network("response too large".to_owned()));
+        }
+        body.extend_from_slice(&scratch[..n]);
+    }
+    Ok(body)
+}
+
+async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, TransportError> {
+    use tokio::io::AsyncReadExt as _;
+    let mut body = Vec::new();
+    let mut meta_bytes = 0usize;
+    loop {
+        let size_line = read_crlf_line(reader, &mut meta_bytes).await?;
+        let size_hex = size_line
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim_matches([' ', '\t']);
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TransportError::Network(
+                "malformed http response".to_owned(),
+            ));
+        }
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| TransportError::Network("response too large".to_owned()))?;
+        if chunk_size == 0 {
+            let mut trailer_count = 0usize;
+            loop {
+                let trailer = read_crlf_line(reader, &mut meta_bytes).await?;
+                if trailer.is_empty() {
+                    break;
+                }
+                trailer_count += 1;
+                if trailer_count > MAX_HTTP_HEADERS {
+                    return Err(TransportError::Network("response too large".to_owned()));
+                }
+            }
+            break;
+        }
+        let new_len = body
+            .len()
+            .checked_add(chunk_size)
+            .ok_or_else(|| TransportError::Network("response too large".to_owned()))?;
+        if new_len > MAX_HTTP_BODY_BYTES {
+            return Err(TransportError::Network("response too large".to_owned()));
+        }
+        read_exact_into_bounded(reader, &mut body, chunk_size).await?;
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .await
+            .map_err(|_| TransportError::Network("connection closed".to_owned()))?;
+        if crlf != *b"\r\n" {
+            return Err(TransportError::Network(
+                "malformed http response".to_owned(),
+            ));
+        }
+    }
+    Ok(body)
+}
+
+async fn read_http1_response<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    is_head_request: bool,
+) -> Result<ParsedHttp1Response, TransportError> {
+    let mut total_header_bytes = 0usize;
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        let status_line = read_crlf_line(reader, &mut total_header_bytes).await?;
+        let (is_http_1_1, rest) = if let Some(r) = status_line.strip_prefix("HTTP/1.1 ") {
+            (true, r)
+        } else if let Some(r) = status_line.strip_prefix("HTTP/1.0 ") {
+            (false, r)
+        } else {
+            return Err(TransportError::Network(
+                "malformed http response".to_owned(),
+            ));
+        };
+        if rest.len() < 3 || !rest.as_bytes()[..3].iter().all(|b| b.is_ascii_digit()) {
+            return Err(TransportError::Network(
+                "malformed http response".to_owned(),
+            ));
+        }
+        if rest.len() > 3 && rest.as_bytes()[3] != b' ' {
+            return Err(TransportError::Network(
+                "malformed http response".to_owned(),
+            ));
+        }
+        let status: u16 = rest[..3]
+            .parse()
+            .map_err(|_| TransportError::Network("malformed http response".to_owned()))?;
+        if !(100..=599).contains(&status) {
+            return Err(TransportError::Network(
+                "malformed http response".to_owned(),
+            ));
+        }
+
+        let mut header_count = 0usize;
+        let mut connection_close = false;
+        let mut connection_keep_alive = false;
+        let mut content_length: Option<usize> = None;
+        let mut transfer_encoding_chunked = false;
+        let mut saw_transfer_encoding = false;
+
+        loop {
+            let line = read_crlf_line(reader, &mut total_header_bytes).await?;
+            if line.is_empty() {
+                break;
+            }
+            header_count += 1;
+            if header_count > MAX_HTTP_HEADERS {
+                return Err(TransportError::Network("response too large".to_owned()));
+            }
+            if line.starts_with(' ') || line.starts_with('\t') {
+                return Err(TransportError::Network(
+                    "malformed http response".to_owned(),
+                ));
+            }
+            let Some((raw_name, raw_val)) = line.split_once(':') else {
+                return Err(TransportError::Network(
+                    "malformed http response".to_owned(),
+                ));
+            };
+            if raw_name.is_empty() || !raw_name.bytes().all(is_http_tchar) {
+                return Err(TransportError::Network(
+                    "malformed http response".to_owned(),
+                ));
+            }
+            let val = raw_val.trim_matches([' ', '\t']);
+
+            if raw_name.eq_ignore_ascii_case("connection") {
+                for token in val.split(',') {
+                    let tok = token.trim_matches([' ', '\t']);
+                    if tok.eq_ignore_ascii_case("close") {
+                        connection_close = true;
+                    } else if tok.eq_ignore_ascii_case("keep-alive") {
+                        connection_keep_alive = true;
+                    }
+                }
+            } else if raw_name.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(TransportError::Network(
+                        "malformed http response".to_owned(),
+                    ));
+                }
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|_| TransportError::Network("response too large".to_owned()))?;
+                if parsed > MAX_HTTP_BODY_BYTES {
+                    return Err(TransportError::Network("response too large".to_owned()));
+                }
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(TransportError::Network(
+                        "malformed http response".to_owned(),
+                    ));
+                }
+                content_length = Some(parsed);
+            } else if raw_name.eq_ignore_ascii_case("transfer-encoding") {
+                if saw_transfer_encoding {
+                    return Err(TransportError::Network(
+                        "malformed http response".to_owned(),
+                    ));
+                }
+                saw_transfer_encoding = true;
+                let codings: Vec<&str> = val
+                    .split(',')
+                    .map(|s| s.trim_matches([' ', '\t']))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if codings.len() == 1 && codings[0].eq_ignore_ascii_case("chunked") {
+                    transfer_encoding_chunked = true;
+                } else {
+                    return Err(TransportError::Network(
+                        "malformed http response".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        if (100..200).contains(&status) {
+            if status == 101 {
+                return Err(TransportError::Network(
+                    "malformed http response".to_owned(),
+                ));
+            }
+            continue;
+        }
+        if (300..400).contains(&status) {
+            return Err(TransportError::Redirect(status));
+        }
+        if saw_transfer_encoding && content_length.is_some() {
+            return Err(TransportError::Network(
+                "malformed http response".to_owned(),
+            ));
+        }
+
+        let bodyless = is_head_request || status == 204 || status == 304;
+        let proto_keep_alive = if connection_close {
+            false
+        } else if is_http_1_1 {
+            true
+        } else {
+            connection_keep_alive
+        };
+        let framed = bodyless || transfer_encoding_chunked || content_length.is_some();
+        let can_keep_alive = proto_keep_alive && framed;
+
+        let body = if bodyless {
+            Vec::new()
+        } else if transfer_encoding_chunked {
+            read_chunked_body(reader).await?
+        } else if let Some(len) = content_length {
+            let mut out = Vec::with_capacity(len.min(64 * 1024));
+            read_exact_into_bounded(reader, &mut out, len).await?;
+            out
+        } else {
+            read_to_eof_bounded(reader).await?
+        };
+
+        return Ok(ParsedHttp1Response {
+            response: HttpResponse { status, body },
+            can_keep_alive,
+        });
+    }
+    Err(TransportError::Network(
+        "malformed http response".to_owned(),
+    ))
+}
+
 #[async_trait::async_trait]
 impl HttpTransport for ReqwestTransport {
     async fn request(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
@@ -328,6 +906,191 @@ impl HttpTransport for ReqwestTransport {
             .map_err(|e| TransportError::Network(reqwest_error_kind(&e).to_owned()))?
             .to_vec();
         Ok(HttpResponse { status, body })
+    }
+
+    async fn send_proved_pair(
+        &self,
+        proof_req: HttpRequest,
+        build_followup: FollowupBuilder,
+    ) -> Result<HttpResponse, PairedRequestError> {
+        use tokio::io::AsyncWriteExt as _;
+
+        if proof_req.connect_addrs.len() != 1 {
+            return Err(PairedRequestError::ProofTransport(TransportError::Network(
+                "pinned execution refused: paired request requires one pinned address".to_owned(),
+            )));
+        }
+        let pinned_addr = proof_req.connect_addrs[0];
+        let (proof_url, _resolver) =
+            validate_pinned_target(&proof_req.url, proof_req.connect_addrs.clone())
+                .map_err(PairedRequestError::ProofTransport)?;
+        let is_https = match proof_url.scheme() {
+            "http" => false,
+            "https" => true,
+            _ => {
+                return Err(PairedRequestError::ProofTransport(TransportError::Network(
+                    "pinned execution refused: unsupported scheme".to_owned(),
+                )));
+            }
+        };
+        let proof_wire = serialize_http1_request(&proof_req, &proof_url, "keep-alive")
+            .map_err(PairedRequestError::ProofTransport)?;
+        let proof_is_head = proof_req.method.eq_ignore_ascii_case("HEAD");
+
+        // Open ONE TCP (or TLS-over-TCP) socket to the pinned address.
+        let tcp = tokio::time::timeout(
+            PAIRED_REQUEST_TIMEOUT,
+            tokio::net::TcpStream::connect(pinned_addr),
+        )
+        .await
+        .map_err(|_| {
+            PairedRequestError::ProofTransport(TransportError::Network("timeout".to_owned()))
+        })?
+        .map_err(|_| {
+            PairedRequestError::ProofTransport(TransportError::Network(
+                "connect failure".to_owned(),
+            ))
+        })?;
+        tcp.set_nodelay(true).map_err(|_| {
+            PairedRequestError::ProofTransport(TransportError::Network(
+                "socket configuration failure".to_owned(),
+            ))
+        })?;
+
+        let stream = if is_https {
+            let raw_host = proof_url.host_str().ok_or_else(|| {
+                PairedRequestError::ProofTransport(TransportError::Network(
+                    "pinned execution refused: no host".to_owned(),
+                ))
+            })?;
+            let sni = raw_host
+                .trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_owned();
+            let server_name =
+                tokio_rustls::rustls::pki_types::ServerName::try_from(sni).map_err(|_| {
+                    PairedRequestError::ProofTransport(TransportError::Network(
+                        "pinned execution refused: invalid tls server name".to_owned(),
+                    ))
+                })?;
+            let connector = paired_tls_connector().map_err(PairedRequestError::ProofTransport)?;
+            let tls =
+                tokio::time::timeout(PAIRED_REQUEST_TIMEOUT, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| {
+                        PairedRequestError::ProofTransport(TransportError::Network(
+                            "timeout".to_owned(),
+                        ))
+                    })?
+                    .map_err(|_| {
+                        PairedRequestError::ProofTransport(TransportError::Network(
+                            "tls handshake failure".to_owned(),
+                        ))
+                    })?;
+            PinnedStream::Tls(Box::new(tls))
+        } else {
+            PinnedStream::Plain(tcp)
+        };
+
+        let mut buf_stream = tokio::io::BufReader::new(stream);
+
+        // Request #1 (credential-free proof) with Connection: keep-alive.
+        tokio::time::timeout(PAIRED_REQUEST_TIMEOUT, async {
+            buf_stream.get_mut().write_all(&proof_wire).await?;
+            buf_stream.get_mut().flush().await
+        })
+        .await
+        .map_err(|_| {
+            PairedRequestError::ProofTransport(TransportError::Network("timeout".to_owned()))
+        })?
+        .map_err(|_| {
+            PairedRequestError::ProofTransport(TransportError::Network(
+                "request failure".to_owned(),
+            ))
+        })?;
+
+        let proof_parsed = tokio::time::timeout(
+            PAIRED_REQUEST_TIMEOUT,
+            read_http1_response(&mut buf_stream, proof_is_head),
+        )
+        .await
+        .map_err(|_| {
+            PairedRequestError::ProofTransport(TransportError::Network("timeout".to_owned()))
+        })?
+        .map_err(PairedRequestError::ProofTransport)?;
+
+        // Verify the proof response before checking keep-alive so wrong-proof
+        // mismatches surface cleanly even if an impostor closed the connection.
+        let followup_req =
+            build_followup(proof_parsed.response).map_err(PairedRequestError::VerifierRejected)?;
+
+        // Fail closed immediately if response #1 closed or cannot keep alive;
+        // never transmit the follow-up request or re-dial a fresh socket.
+        if !proof_parsed.can_keep_alive {
+            return Err(PairedRequestError::FollowupTransport(
+                TransportError::Network("connection closed after proof".to_owned()),
+            ));
+        }
+
+        // Verify the follow-up targets the exact same pinned socket & origin.
+        if followup_req.connect_addrs != [pinned_addr] {
+            return Err(PairedRequestError::FollowupTransport(
+                TransportError::Network(
+                    "pinned execution refused: follow-up address mismatch".to_owned(),
+                ),
+            ));
+        }
+        let (followup_url, _) =
+            validate_pinned_target(&followup_req.url, followup_req.connect_addrs.clone())
+                .map_err(PairedRequestError::FollowupTransport)?;
+        if followup_url.scheme() != proof_url.scheme()
+            || followup_url.host_str() != proof_url.host_str()
+            || followup_url.port_or_known_default() != proof_url.port_or_known_default()
+        {
+            return Err(PairedRequestError::FollowupTransport(
+                TransportError::Network(
+                    "pinned execution refused: follow-up origin mismatch".to_owned(),
+                ),
+            ));
+        }
+
+        let followup_wire = serialize_http1_request(&followup_req, &followup_url, "close")
+            .map_err(PairedRequestError::FollowupTransport)?;
+        let followup_is_head = followup_req.method.eq_ignore_ascii_case("HEAD");
+
+        // Fail closed before writing credentials if the peer already sent FIN/RST.
+        buf_stream
+            .get_ref()
+            .check_peer_alive_before_followup(buf_stream.buffer().len())
+            .await
+            .map_err(PairedRequestError::FollowupTransport)?;
+
+        // Request #2 (authenticated follow-up) on the EXACT SAME socket.
+        tokio::time::timeout(PAIRED_REQUEST_TIMEOUT, async {
+            buf_stream.get_mut().write_all(&followup_wire).await?;
+            buf_stream.get_mut().flush().await
+        })
+        .await
+        .map_err(|_| {
+            PairedRequestError::FollowupTransport(TransportError::Network("timeout".to_owned()))
+        })?
+        .map_err(|_| {
+            PairedRequestError::FollowupTransport(TransportError::Network(
+                "connection closed after proof".to_owned(),
+            ))
+        })?;
+
+        let followup_parsed = tokio::time::timeout(
+            PAIRED_REQUEST_TIMEOUT,
+            read_http1_response(&mut buf_stream, followup_is_head),
+        )
+        .await
+        .map_err(|_| {
+            PairedRequestError::FollowupTransport(TransportError::Network("timeout".to_owned()))
+        })?
+        .map_err(PairedRequestError::FollowupTransport)?;
+
+        Ok(followup_parsed.response)
     }
 }
 
@@ -404,6 +1167,22 @@ impl HttpTransport for FakeTransport {
                     "fake transport queue exhausted".to_owned(),
                 ))
             })
+    }
+
+    async fn send_proved_pair(
+        &self,
+        proof_req: HttpRequest,
+        build_followup: FollowupBuilder,
+    ) -> Result<HttpResponse, PairedRequestError> {
+        let proof_resp = self
+            .request(proof_req)
+            .await
+            .map_err(PairedRequestError::ProofTransport)?;
+        let followup_req =
+            build_followup(proof_resp).map_err(PairedRequestError::VerifierRejected)?;
+        self.request(followup_req)
+            .await
+            .map_err(PairedRequestError::FollowupTransport)
     }
 }
 
@@ -750,6 +1529,40 @@ mod tests {
         assert!(err.to_string().contains("queue exhausted"));
     }
 
+    #[tokio::test]
+    async fn paired_requests_require_explicit_connection_binding_support() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct IndependentRequests(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl HttpTransport for IndependentRequests {
+            async fn request(&self, _: HttpRequest) -> Result<HttpResponse, TransportError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse::text(200, "proof"))
+            }
+        }
+
+        let transport = IndependentRequests(AtomicUsize::new(0));
+        let built_followup = Arc::new(AtomicBool::new(false));
+        let built = built_followup.clone();
+        let result = transport
+            .send_proved_pair(
+                HttpRequest::new("GET", "http://localhost/proof"),
+                Box::new(move |_| {
+                    built.store(true, Ordering::SeqCst);
+                    Ok(HttpRequest::new("GET", "http://localhost/authed")
+                        .header("Authorization", "Bearer fixture-pair-secret"))
+                }),
+            )
+            .await;
+
+        assert!(matches!(result, Err(PairedRequestError::ProofTransport(_))));
+        assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+        assert!(!built_followup.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn ensure_success_rejects_redirects_as_typed_platform_error() {
         let err = ensure_success("demo", HttpResponse::text(302, "see elsewhere"))
@@ -1092,5 +1905,237 @@ mod tests {
             "\r\nhost: xn--brcke-lva.invalid.:{}\r\n",
             addr.port()
         )));
+    }
+
+    async fn read_raw_head(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt as _;
+        let mut header = Vec::new();
+        let mut byte = [0u8; 1];
+        while !header.ends_with(b"\r\n\r\n") {
+            let n = stream.read(&mut byte).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            header.push(byte[0]);
+        }
+        String::from_utf8(header).ok()
+    }
+
+    #[tokio::test]
+    async fn send_proved_pair_handles_chunked_encoding_on_single_socket() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let head1 = read_raw_head(&mut stream).await.expect("req1");
+            assert!(head1.starts_with("GET /proof HTTP/1.1\r\n"));
+            assert!(
+                head1
+                    .to_ascii_lowercase()
+                    .contains("connection: keep-alive\r\n")
+            );
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            let head2 = read_raw_head(&mut stream).await.expect("req2 on same conn");
+            assert!(head2.starts_with("GET /authed HTTP/1.1\r\n"));
+            assert!(head2.to_ascii_lowercase().contains("connection: close\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\ndone\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let transport = ReqwestTransport::new().unwrap();
+        let url1 = format!("http://127.0.0.1:{}/proof", addr.port());
+        let url2 = format!("http://127.0.0.1:{}/authed", addr.port());
+        let resp = transport
+            .send_proved_pair(
+                HttpRequest::new("GET", url1).pinned(vec![addr]),
+                Box::new(move |proof_resp| {
+                    assert_eq!(proof_resp.status, 200);
+                    assert_eq!(proof_resp.body, b"ok");
+                    Ok(HttpRequest::new("GET", url2).pinned(vec![addr]))
+                }),
+            )
+            .await
+            .expect("chunked pair ok");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"done");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_proved_pair_refuses_connection_close_and_origin_mismatch_without_writing_followup()
+     {
+        use tokio::io::AsyncWriteExt as _;
+
+        // Case 1: response #1 carries `Connection: close` -> fail closed before writing req #2.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _head1 = read_raw_head(&mut stream).await.expect("req1");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            // Keep socket open briefly to verify zero bytes of req #2 are ever written.
+            let second = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                read_raw_head(&mut stream),
+            )
+            .await;
+            assert!(
+                matches!(second, Ok(None) | Err(_)),
+                "follow-up bytes must NEVER be written after Connection: close"
+            );
+        });
+        let transport = ReqwestTransport::new().unwrap();
+        let url1 = format!("http://127.0.0.1:{}/proof", addr.port());
+        let url2 = format!("http://127.0.0.1:{}/authed", addr.port());
+        let err = transport
+            .send_proved_pair(
+                HttpRequest::new("GET", url1).pinned(vec![addr]),
+                Box::new(move |_| Ok(HttpRequest::new("GET", url2).pinned(vec![addr]))),
+            )
+            .await
+            .expect_err("must fail closed on Connection: close");
+        assert!(matches!(
+            err,
+            PairedRequestError::FollowupTransport(TransportError::Network(ref m))
+                if m.contains("connection closed after proof")
+        ));
+        server.await.unwrap();
+
+        // Case 2: follow-up URL origin mismatches proof URL -> fail closed before writing req #2.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _head1 = read_raw_head(&mut stream).await.expect("req1");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let second = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                read_raw_head(&mut stream),
+            )
+            .await;
+            assert!(
+                matches!(second, Ok(None) | Err(_)),
+                "mismatched follow-up must never be written"
+            );
+        });
+        let url1 = format!("http://localhost:{}/proof", addr.port());
+        let url2 = format!("http://127.0.0.1:{}/authed", addr.port());
+        let err = transport
+            .send_proved_pair(
+                HttpRequest::new("GET", url1).pinned(vec![addr]),
+                Box::new(move |_| Ok(HttpRequest::new("GET", url2).pinned(vec![addr]))),
+            )
+            .await
+            .expect_err("origin mismatch must fail closed");
+        assert!(matches!(
+            err,
+            PairedRequestError::FollowupTransport(TransportError::Network(ref m))
+                if m.contains("follow-up origin mismatch")
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_proved_pair_refuses_redirect_before_building_followup() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _head1 = read_raw_head(&mut stream).await.expect("req1");
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let transport = ReqwestTransport::new().unwrap();
+        let url1 = format!("http://127.0.0.1:{}/proof", addr.port());
+        let err = transport
+            .send_proved_pair(
+                HttpRequest::new("GET", url1).pinned(vec![addr]),
+                Box::new(|_| panic!("callback must not run on 302")),
+            )
+            .await
+            .expect_err("302 must be refused");
+        assert!(matches!(
+            err,
+            PairedRequestError::ProofTransport(TransportError::Redirect(302))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_proved_pair_refuses_followup_redirect_without_dialing_another_connection() {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_raw_head(&mut stream).await.expect("proof request");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            read_raw_head(&mut stream)
+                .await
+                .expect("follow-up on the proved connection");
+            stream
+                .write_all(
+                    b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept(),)
+                    .await
+                    .is_err(),
+                "a follow-up redirect must never cause another connection"
+            );
+        });
+        let transport = ReqwestTransport::new().unwrap();
+        let proof_url = format!("http://127.0.0.1:{}/proof", addr.port());
+        let followup_url = format!("http://127.0.0.1:{}/authed", addr.port());
+        let err = transport
+            .send_proved_pair(
+                HttpRequest::new("GET", proof_url).pinned(vec![addr]),
+                Box::new(move |_| Ok(HttpRequest::new("GET", followup_url).pinned(vec![addr]))),
+            )
+            .await
+            .expect_err("follow-up redirect must be refused");
+        assert!(matches!(
+            err,
+            PairedRequestError::FollowupTransport(TransportError::Redirect(307))
+        ));
+        server.await.unwrap();
     }
 }

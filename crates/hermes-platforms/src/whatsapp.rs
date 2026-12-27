@@ -36,8 +36,8 @@ use crate::common::{
     trim_base_url,
 };
 use crate::transport::{
-    HttpRequest, HttpResponse, HttpTransport, TransportError, ensure_success_with_token,
-    scrub_text_credentials, transport_error,
+    FollowupBuilder, HttpRequest, HttpResponse, HttpTransport, PairedRequestError, TransportError,
+    ensure_success_with_token, scrub_text_credentials, transport_error,
 };
 use hermes_gateway::messaging::{Event, Kind};
 use hermes_gateway::{
@@ -59,12 +59,9 @@ pub const DEFAULT_BRIDGE_PORT: u16 = 3000;
 
 /// Header carrying the verified bridge proof (HMAC-SHA256 of the
 /// fresh challenge) on every authenticated request that follows a
-/// successful [`WhatsAppAdapter::prove_bridge`], binding that request
-/// to the challenge just proven; the follow-up is also pinned to the
-/// address that answered the proof. The external Node bridge
-/// does not verify this header (its protocol is fixed upstream), so
-/// it is not a substitute for the proof-before-token check — see the
-/// residual note on [`WhatsAppAdapter::prove_bridge`].
+/// successful `/auth-proof` in [`WhatsAppAdapter::prove_and_send`],
+/// binding that request to the challenge just proven on the same
+/// pinned TCP/TLS connection.
 pub const PROOF_HEADER: &str = "X-Hermes-Bridge-Proof";
 
 /// Bound on the replay seen-set of ingested bridge message ids
@@ -172,7 +169,7 @@ fn bridge_challenge() -> Result<String, AdapterError> {
 /// production default is std DNS (`ToSocketAddrs`); tests inject a
 /// stub that flips its answer between calls to prove the
 /// authenticated follow-up never re-resolves (see
-/// [`WhatsAppAdapter::prove_bridge`]).
+/// [`WhatsAppAdapter::prove_and_send`]).
 pub type BridgeResolver =
     Arc<dyn Fn(&str, u16) -> std::io::Result<Vec<std::net::SocketAddr>> + Send + Sync>;
 
@@ -184,12 +181,33 @@ fn std_bridge_resolver() -> BridgeResolver {
     })
 }
 
-/// A successful bridge proof bound to the origin and the one address
-/// that answered it. The next operation starts a fresh proof cycle.
-struct ProvenBridge {
-    url: reqwest::Url,
-    proof: String,
-    addr: std::net::SocketAddr,
+fn verify_proof_response(
+    resp: HttpResponse,
+    token: &str,
+    challenge: &str,
+) -> Result<String, AdapterError> {
+    if resp.status != 200 {
+        return Err(AdapterError::Unavailable(format!(
+            "whatsapp bridge auth-proof refused with HTTP {}; {BRIDGE_PROVISIONING_REFUSAL}",
+            resp.status
+        )));
+    }
+    let proof_body: Value = resp
+        .json_value()
+        .map_err(|e| malformed(PLATFORM, format!("auth-proof response is not JSON: {e}")))?;
+    let proof = proof_body
+        .get("authProof")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let expected = sign_hmac_sha256_hex(token.as_bytes(), challenge.as_bytes());
+    if proof.is_empty() || !constant_time_eq(proof, &expected) {
+        return Err(AdapterError::Unavailable(
+            "whatsapp bridge auth-proof mismatch: listener does not hold this \
+             session's bridge token; refusing to send it"
+                .to_owned(),
+        ));
+    }
+    Ok(expected)
 }
 
 fn bridge_url(base_url: &reqwest::Url, path: &str) -> String {
@@ -550,15 +568,6 @@ impl WhatsAppAdapter {
         nonempty(&self.config.bridge_token).unwrap_or_default()
     }
 
-    /// Build an authenticated request pinned to the address that proved
-    /// possession of the bridge token.
-    fn authed(&self, method: &str, path: &str, proven: &ProvenBridge) -> HttpRequest {
-        HttpRequest::new(method, bridge_url(&proven.url, path))
-            .header("Authorization", bearer_header(&self.token()))
-            .header(PROOF_HEADER, &proven.proof)
-            .pinned(vec![proven.addr])
-    }
-
     /// Resolve once per proof cycle outside the async worker thread.
     async fn resolve_bridge_addrs(
         &self,
@@ -671,33 +680,38 @@ impl WhatsAppAdapter {
     }
 
     /// Prove the listener holds this session's bridge token
-    /// (upstream `_authenticated_bridge_health`, proof half):
+    /// (upstream `_authenticated_bridge_health`, proof half) and, on
+    /// the **exact same open TCP/TLS HTTP/1.1 connection**, send the
+    /// authenticated follow-up request:
+    ///
     /// `GET /auth-proof` carries only a fresh CSPRNG
     /// `X-Hermes-Bridge-Challenge` — never an `Authorization` header —
     /// and the reply's `authProof` must equal HMAC-SHA256(token,
     /// challenge) under an exact constant-time byte compare (upstream
-    /// `hmac.compare_digest`; no case folding). Called before every
-    /// authenticated request (`verify_bridge`, `post_bridge`,
-    /// `poll_once`), so a replacement listener that bound the port
-    /// first never receives the token. Upstream polls/sends carry no
-    /// per-message sequence or nonce beyond this challenge, and
-    /// neither does this client.
-    ///
-    /// Resolve the bridge once. Each proof attempt dials a single
-    /// candidate, and the bearer request uses only the address that
-    /// answered with a valid proof. The bridge protocol does not bind
-    /// the proof to the follow-up TCP connection at that address.
-    async fn prove_bridge(&self) -> Result<ProvenBridge, AdapterError> {
+    /// `hmac.compare_digest`; no case folding). Only if verification
+    /// succeeds AND the underlying keep-alive socket remains open is
+    /// the bearer follow-up written onto that same socket (zero
+    /// reconnect). If the peer fails verification or closes the
+    /// connection after `/auth-proof`, this fails closed immediately
+    /// without re-dialing and without sending the bearer token.
+    async fn prove_and_send(
+        &self,
+        method: &'static str,
+        path: &str,
+        json_body: Option<&Value>,
+    ) -> Result<HttpResponse, AdapterError> {
         let url = self
             .config
             .configured_bridge()
             .map_err(AdapterError::Unavailable)?;
         let addrs = self.resolve_bridge_addrs(&url).await?;
         let proof_url = bridge_url(&url, "auth-proof");
+        let followup_url = bridge_url(&url, path);
+        let token = self.token();
         let deadline = tokio::time::Instant::now() + BRIDGE_PROOF_TIMEOUT;
         let timed_out = || AdapterError::Unavailable("whatsapp bridge auth-proof timed out".into());
         let mut addrs = addrs.into_iter();
-        let (addr, challenge, resp) = loop {
+        loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(timed_out());
@@ -705,61 +719,69 @@ impl WhatsAppAdapter {
             // Reserve a share of the remaining time for every address,
             // including when the current listener accepts but never replies.
             let candidates = u32::try_from(addrs.len()).unwrap_or(u32::MAX);
-            let addr = addrs
-                .next()
-                .expect("resolver returned at least one address");
+            let addr = addrs.next().ok_or_else(|| {
+                AdapterError::Unavailable("whatsapp bridge address list exhausted".into())
+            })?;
             let attempt = remaining / candidates;
             let challenge = bridge_challenge()?;
-            let request = HttpRequest::new("GET", &proof_url)
+            let proof_req = HttpRequest::new("GET", &proof_url)
                 .header("X-Hermes-Bridge-Challenge", &challenge)
                 .pinned(vec![addr]);
+
+            let proof_verified = Arc::new(AtomicBool::new(false));
+            let proof_verified_cb = proof_verified.clone();
+            let followup_url_cb = followup_url.clone();
+            let token_cb = token.clone();
+            let body_cb = json_body.cloned();
+            let build_followup: FollowupBuilder = Box::new(move |resp| {
+                let proof = verify_proof_response(resp, &token_cb, &challenge)?;
+                proof_verified_cb.store(true, Ordering::SeqCst);
+                let mut req = HttpRequest::new(method, followup_url_cb)
+                    .header("Authorization", bearer_header(&token_cb))
+                    .header(PROOF_HEADER, &proof)
+                    .pinned(vec![addr]);
+                if let Some(payload) = &body_cb {
+                    req = req.json(payload);
+                }
+                Ok(req)
+            });
+
             let attempt_deadline = deadline - (remaining - attempt);
-            match tokio::time::timeout_at(attempt_deadline, self.transport.request(request)).await {
-                Ok(Ok(resp)) => break (addr, challenge, resp),
-                Ok(Err(TransportError::Network(_))) | Err(_) if addrs.len() > 0 => continue,
-                Ok(Err(err)) => return Err(self.tx_err(&err)),
+            match tokio::time::timeout_at(
+                attempt_deadline,
+                self.transport.send_proved_pair(proof_req, build_followup),
+            )
+            .await
+            {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(PairedRequestError::ProofTransport(TransportError::Network(_))))
+                    if addrs.len() > 0 =>
+                {
+                    continue;
+                }
+                Err(_) if addrs.len() > 0 && !proof_verified.load(Ordering::SeqCst) => {
+                    continue;
+                }
+                Ok(Err(PairedRequestError::ProofTransport(err)))
+                | Ok(Err(PairedRequestError::FollowupTransport(err))) => {
+                    return Err(self.tx_err(&err));
+                }
+                Ok(Err(PairedRequestError::VerifierRejected(err))) => {
+                    return Err(self.scrub_adapter_error(err));
+                }
+                Err(_) if proof_verified.load(Ordering::SeqCst) => {
+                    return Err(self.tx_err(&TransportError::Network("timeout".to_owned())));
+                }
                 Err(_) => return Err(timed_out()),
             }
-        };
-        if resp.status != 200 {
-            return Err(AdapterError::Unavailable(format!(
-                "whatsapp bridge auth-proof refused with HTTP {}; {BRIDGE_PROVISIONING_REFUSAL}",
-                resp.status
-            )));
         }
-        let proof_body: Value = resp
-            .json_value()
-            .map_err(|e| malformed(PLATFORM, format!("auth-proof response is not JSON: {e}")))?;
-        let proof = proof_body
-            .get("authProof")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let expected = sign_hmac_sha256_hex(self.token().as_bytes(), challenge.as_bytes());
-        if proof.is_empty() || !constant_time_eq(proof, &expected) {
-            return Err(AdapterError::Unavailable(
-                "whatsapp bridge auth-proof mismatch: listener does not hold this \
-                 session's bridge token; refusing to send it"
-                    .to_owned(),
-            ));
-        }
-        Ok(ProvenBridge {
-            url,
-            proof: expected,
-            addr,
-        })
     }
 
-    /// Prove the listener first ([`WhatsAppAdapter::prove_bridge`]),
-    /// then fetch `GET /health` with the bearer token. Returns the
-    /// health JSON object on success.
+    /// Prove the listener and fetch `GET /health` with the bearer token
+    /// on the same pinned connection ([`WhatsAppAdapter::prove_and_send`]).
+    /// Returns the health JSON object on success.
     pub async fn verify_bridge(&self) -> Result<Value, AdapterError> {
-        let proven = self.prove_bridge().await?;
-        let health_req = self.authed("GET", "health", &proven);
-        let resp = self
-            .transport
-            .request(health_req)
-            .await
-            .map_err(|e| self.tx_err(&e))?;
+        let resp = self.prove_and_send("GET", "health", None).await?;
         if resp.status != 200 {
             return Err(AdapterError::Unavailable(format!(
                 "whatsapp bridge /health refused with HTTP {}",
@@ -770,14 +792,9 @@ impl WhatsAppAdapter {
     }
 
     async fn post_bridge(&self, path: &str, payload: &Value) -> Result<ReceiptId, AdapterError> {
-        // Prove the listener holds the token before any bearer POST.
-        let proven = self.prove_bridge().await?;
-        let req = self.authed("POST", path, &proven).json(payload);
-        let resp = self
-            .transport
-            .request(req)
-            .await
-            .map_err(|e| self.tx_err(&e))?;
+        // Prove the listener holds the token and send the bearer POST
+        // on the exact same pinned connection.
+        let resp = self.prove_and_send("POST", path, Some(payload)).await?;
         let resp = self.ensure_ok(resp)?;
         let data: Value = resp.json_value().unwrap_or(Value::Null);
         // Every `post_bridge` op (`send`, `send-media`, `send-poll`,
@@ -869,17 +886,12 @@ impl WhatsAppAdapter {
     /// Drain one `GET /messages` batch from the bridge and queue every
     /// dispatchable message. Returns how many were queued. Control
     /// events (`session_health`, `delivery_status`) are counted out,
-    /// never queued as chat text. The listener is proven first
-    /// ([`WhatsAppAdapter::prove_bridge`]); on proof failure nothing
-    /// polls and the token is never sent.
+    /// never queued as chat text. The listener is proven first on the
+    /// same pinned connection ([`WhatsAppAdapter::prove_and_send`]); on
+    /// proof failure or connection close nothing polls and the token is
+    /// never sent.
     pub async fn poll_once(&self) -> Result<usize, AdapterError> {
-        let proven = self.prove_bridge().await?;
-        let req = self.authed("GET", "messages", &proven);
-        let resp = self
-            .transport
-            .request(req)
-            .await
-            .map_err(|e| self.tx_err(&e))?;
+        let resp = self.prove_and_send("GET", "messages", None).await?;
         let resp = self.ensure_ok(resp)?;
         let batch: Value = resp
             .json_value()
@@ -1639,44 +1651,49 @@ mod tests {
                     Err(_) => continue,
                 };
                 tokio::spawn(async move {
-                    let (head, _body) = read_http_request(&mut stream).await;
-                    let path = head
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/")
-                        .split('?')
-                        .next()
-                        .unwrap_or("/")
-                        .to_owned();
-                    let json_body: String = match path.as_str() {
-                        "/auth-proof" => {
-                            let challenge = header_value(&head, "x-hermes-bridge-challenge");
-                            let proof =
-                                sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
-                            format!(r#"{{"authProof":"{proof}"}}"#)
+                    while let Some((head, _body)) = try_read_http_request(&mut stream).await {
+                        let path = head
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/")
+                            .to_owned();
+                        let close = header_value(&head, "connection").eq_ignore_ascii_case("close");
+                        let json_body: String = match path.as_str() {
+                            "/auth-proof" => {
+                                let challenge = header_value(&head, "x-hermes-bridge-challenge");
+                                let proof =
+                                    sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+                                format!(r#"{{"authProof":"{proof}"}}"#)
+                            }
+                            "/health" => {
+                                assert_eq!(header_value(&head, "authorization"), format!("Bearer {TOKEN}"));
+                                r#"{"status":"ok","connected":true}"#.to_owned()
+                            }
+                            "/send" => {
+                                assert_eq!(header_value(&head, "authorization"), format!("Bearer {TOKEN}"));
+                                r#"{"messageId":"BAE5LOOP1"}"#.to_owned()
+                            }
+                            "/messages" => {
+                                r#"[{"chatId":"1555@s.whatsapp.net","body":"loopback hello","messageId":"m9"},{"event":"session_health","state":"ok"}]"#.to_owned()
+                            }
+                            other => {
+                                let _ = other;
+                                r#"{}"#.to_owned()
+                            }
+                        };
+                        let conn_hdr = if close { "close" } else { "keep-alive" };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{}",
+                            json_body.len(),
+                            json_body
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() || close {
+                            break;
                         }
-                        "/health" => {
-                            assert_eq!(header_value(&head, "authorization"), "Bearer bridge-token-test");
-                            r#"{"status":"ok","connected":true}"#.to_owned()
-                        }
-                        "/send" => {
-                            assert_eq!(header_value(&head, "authorization"), "Bearer bridge-token-test");
-                            r#"{"messageId":"BAE5LOOP1"}"#.to_owned()
-                        }
-                        "/messages" => {
-                            r#"[{"chatId":"1555@s.whatsapp.net","body":"loopback hello","messageId":"m9"},{"event":"session_health","state":"ok"}]"#.to_owned()
-                        }
-                        other => {
-                            let _ = other;
-                            r#"{}"#.to_owned()
-                        }
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        json_body.len(),
-                        json_body
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    }
                     let _ = stream.shutdown().await;
                 });
             }
@@ -1722,35 +1739,40 @@ mod tests {
                 };
                 let recorded = recorded.clone();
                 tokio::spawn(async move {
-                    let (head, _body) = read_http_request(&mut stream).await;
-                    let path = head
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/")
-                        .split('?')
-                        .next()
-                        .unwrap_or("/")
-                        .to_owned();
-                    recorded
-                        .lock()
-                        .expect("lock")
-                        .push((path.clone(), header_value(&head, "authorization")));
-                    let json_body: String = match path.as_str() {
-                        "/auth-proof" => {
-                            let challenge = header_value(&head, "x-hermes-bridge-challenge");
-                            let proof =
-                                sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
-                            format!(r#"{{"authProof":"{proof}"}}"#)
+                    while let Some((head, _body)) = try_read_http_request(&mut stream).await {
+                        let path = head
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/")
+                            .to_owned();
+                        let close = header_value(&head, "connection").eq_ignore_ascii_case("close");
+                        recorded
+                            .lock()
+                            .expect("lock")
+                            .push((path.clone(), header_value(&head, "authorization")));
+                        let json_body: String = match path.as_str() {
+                            "/auth-proof" => {
+                                let challenge = header_value(&head, "x-hermes-bridge-challenge");
+                                let proof =
+                                    sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+                                format!(r#"{{"authProof":"{proof}"}}"#)
+                            }
+                            "/send" => r#"{"messageId":"m-pinned"}"#.to_owned(),
+                            _ => "{}".to_owned(),
+                        };
+                        let conn_hdr = if close { "close" } else { "keep-alive" };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{}",
+                            json_body.len(),
+                            json_body
+                        );
+                        if stream.write_all(resp.as_bytes()).await.is_err() || close {
+                            break;
                         }
-                        "/send" => r#"{"messageId":"m-pinned"}"#.to_owned(),
-                        _ => "{}".to_owned(),
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        json_body.len(),
-                        json_body
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
+                    }
                     let _ = stream.shutdown().await;
                 });
             }
@@ -2044,6 +2066,22 @@ mod tests {
                     Ok(HttpResponse::json(200, &json!({"status": "ready"})))
                 }
             }
+
+            async fn send_proved_pair(
+                &self,
+                proof_req: HttpRequest,
+                build_followup: FollowupBuilder,
+            ) -> Result<HttpResponse, PairedRequestError> {
+                let response = self
+                    .request(proof_req)
+                    .await
+                    .map_err(PairedRequestError::ProofTransport)?;
+                let followup =
+                    build_followup(response).map_err(PairedRequestError::VerifierRejected)?;
+                self.request(followup)
+                    .await
+                    .map_err(PairedRequestError::FollowupTransport)
+            }
         }
         let transport = Arc::new(Bridge {
             unavailable,
@@ -2253,5 +2291,264 @@ mod tests {
         assert_eq!(group.route.kind, Kind::Group);
         assert_eq!(group.event_id, "wamid.grp1");
         assert_eq!(group.route.chat, "1203630@g.us");
+    }
+
+    async fn try_read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, Vec<u8>)> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Some((head, buf[header_end..header_end + content_len].to_vec()))
+    }
+
+    #[tokio::test]
+    async fn fail_closed_when_bridge_closes_after_valid_auth_proof_never_redials() {
+        use std::sync::atomic::AtomicUsize;
+
+        for send_connection_close_header in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let port = listener.local_addr().expect("addr").port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let received_auth = Arc::new(AtomicBool::new(false));
+            let accepted_srv = accepted.clone();
+            let received_auth_srv = received_auth.clone();
+
+            let server = tokio::spawn(async move {
+                // Accept conn #1, serve valid HMAC /auth-proof, then close conn #1.
+                let (mut stream1, _) = listener.accept().await.expect("accept conn #1");
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let (head1, _) = read_http_request(&mut stream1).await;
+                if !header_value(&head1, "authorization").is_empty() {
+                    received_auth_srv.store(true, Ordering::SeqCst);
+                }
+                let challenge = header_value(&head1, "x-hermes-bridge-challenge");
+                let proof = sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+                let body = format!(r#"{{"authProof":"{proof}"}}"#);
+                let conn_hdr = if send_connection_close_header {
+                    "Connection: close\r\n"
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{conn_hdr}\r\n{body}",
+                    body.len()
+                );
+                stream1
+                    .write_all(resp.as_bytes())
+                    .await
+                    .expect("write proof response");
+                let _ = stream1.shutdown().await;
+                drop(stream1);
+
+                // Wait briefly for a forbidden conn #2; if one arrives, record it and read auth.
+                if let Ok(Ok((mut stream2, _))) =
+                    tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                        .await
+                {
+                    accepted_srv.fetch_add(1, Ordering::SeqCst);
+                    if let Some((head2, _)) = try_read_http_request(&mut stream2).await
+                        && !header_value(&head2, "authorization").is_empty()
+                    {
+                        received_auth_srv.store(true, Ordering::SeqCst);
+                    }
+                    let _ = stream2
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                        )
+                        .await;
+                    let _ = stream2.shutdown().await;
+                }
+            });
+
+            let transport: Arc<dyn HttpTransport> =
+                Arc::new(ReqwestTransport::new().expect("reqwest transport"));
+            let adapter = WhatsAppAdapter::new(
+                transport,
+                WhatsAppConfig {
+                    bridge_url: Some(format!("http://127.0.0.1:{port}")),
+                    bridge_port: None,
+                    bridge_token: Some(TOKEN.to_owned()),
+                },
+            );
+
+            let err = adapter
+                .poll_once()
+                .await
+                .expect_err("must fail closed when peer closes after /auth-proof");
+            let msg = err.to_string();
+            assert!(!msg.contains(TOKEN), "token leaked in error: {msg}");
+
+            server.await.expect("server task finishes");
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                1,
+                "conn #2 must NEVER be dialed after conn #1 closes (close_hdr={send_connection_close_header})"
+            );
+            assert!(
+                !received_auth.load(Ordering::SeqCst),
+                "bearer token must NEVER be transmitted on a redialed connection (close_hdr={send_connection_close_header})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_and_authenticated_followup_share_single_tcp_connection() {
+        use std::sync::atomic::AtomicUsize;
+
+        for op in ["health", "send", "messages"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let port = listener.local_addr().expect("addr").port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let same_conn_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+            let accepted_srv = accepted.clone();
+            let paths_srv = same_conn_paths.clone();
+            let op_owned = op.to_owned();
+
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept single conn");
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+
+                // Request #1 on this TCP stream: /auth-proof (credential-free, keep-alive).
+                let (head1, _) = try_read_http_request(&mut stream)
+                    .await
+                    .expect("proof request on conn #1");
+                let path1 = head1.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                assert_eq!(path1, "/auth-proof");
+                assert!(
+                    header_value(&head1, "authorization").is_empty(),
+                    "proof must not carry bearer token"
+                );
+                let challenge = header_value(&head1, "x-hermes-bridge-challenge");
+                let proof = sign_hmac_sha256_hex(TOKEN.as_bytes(), challenge.as_bytes());
+                paths_srv.lock().expect("lock").push(path1);
+
+                let proof_body = format!(r#"{{"authProof":"{proof}"}}"#);
+                let proof_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{proof_body}",
+                    proof_body.len()
+                );
+                stream
+                    .write_all(proof_resp.as_bytes())
+                    .await
+                    .expect("write proof response");
+
+                // Request #2 MUST arrive on this exact same TCP stream.
+                let (head2, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    try_read_http_request(&mut stream),
+                )
+                .await
+                .expect("followup arrives promptly on same conn")
+                .expect("followup request arrived on same conn without EOF");
+                let path2 = head2.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                assert_eq!(path2, format!("/{op_owned}"));
+                assert_eq!(
+                    header_value(&head2, "authorization"),
+                    format!("Bearer {TOKEN}")
+                );
+                assert_eq!(header_value(&head2, PROOF_HEADER), proof);
+                paths_srv.lock().expect("lock").push(path2);
+
+                let followup_body = match op_owned.as_str() {
+                    "health" => r#"{"status":"ok","connected":true}"#.to_owned(),
+                    "send" => r#"{"messageId":"BAE5SAMECONN"}"#.to_owned(),
+                    "messages" => {
+                        r#"[{"chatId":"1555@s.whatsapp.net","body":"same-conn msg","messageId":"m-same-1"}]"#
+                            .to_owned()
+                    }
+                    _ => "{}".to_owned(),
+                };
+                let followup_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{followup_body}",
+                    followup_body.len()
+                );
+                stream
+                    .write_all(followup_resp.as_bytes())
+                    .await
+                    .expect("write followup response");
+                let _ = stream.shutdown().await;
+
+                // Confirm zero second accept() occurs.
+                if let Ok(Ok((_extra, _))) =
+                    tokio::time::timeout(std::time::Duration::from_millis(150), listener.accept())
+                        .await
+                {
+                    accepted_srv.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            let transport: Arc<dyn HttpTransport> =
+                Arc::new(ReqwestTransport::new().expect("reqwest transport"));
+            let adapter = WhatsAppAdapter::new(
+                transport,
+                WhatsAppConfig {
+                    bridge_url: Some(format!("http://127.0.0.1:{port}")),
+                    bridge_port: None,
+                    bridge_token: Some(TOKEN.to_owned()),
+                },
+            );
+
+            match op {
+                "health" => {
+                    let health = adapter.verify_bridge().await.expect("verify ok");
+                    assert_eq!(health["connected"], true);
+                }
+                "send" => {
+                    let receipt = adapter
+                        .send(&outbound("1555", "pinned single conn", None))
+                        .await
+                        .expect("send ok");
+                    assert_eq!(receipt, "BAE5SAMECONN");
+                }
+                "messages" => {
+                    assert_eq!(adapter.poll_once().await.expect("poll ok"), 1);
+                    let msg = adapter.next_inbound().await.expect("inbound queued");
+                    assert_eq!(msg.text, "same-conn msg");
+                }
+                _ => unreachable!(),
+            }
+
+            server.await.expect("server task finishes");
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                1,
+                "exactly ONE TCP connection must be accepted for {op}"
+            );
+            assert_eq!(
+                *same_conn_paths.lock().expect("lock"),
+                vec!["/auth-proof".to_owned(), format!("/{op}")],
+                "both requests must arrive sequentially on the single TCP stream for {op}"
+            );
+        }
     }
 }

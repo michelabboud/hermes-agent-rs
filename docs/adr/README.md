@@ -7,5 +7,6 @@
 | [0003](0003-settle-delegations-only-with-proof.md) | Mark a delegated task dead only when its owner is provably gone | Accepted 2026-12-13 |
 | [0004](0004-share-the-session-store-between-processes.md) | Share the session store between processes, one turn at a time per conversation | Accepted 2026-12-13 |
 | [0005](0005-choose-the-model-wire-from-the-endpoint.md) | Choose the model wire format from the endpoint, and convert history when sending | Accepted 2026-12-13 |
+| [0006](0006-bind-bridge-proof-to-the-connection.md) | Bind WhatsApp proof and authentication to one connection | Accepted 2026-12-27 |
 
 Numbered, never edited after acceptance; a later decision supersedes an earlier one.
