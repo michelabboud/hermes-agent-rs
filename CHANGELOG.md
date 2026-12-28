@@ -3,6 +3,12 @@
 Versions are checkpoints: each matches a `checkpoint/<version>` tag. Releases before 0.19.36 are summarised in the
 [README](README.md) wave table and in git history.
 
+## 0.19.512 — 2026-12-28
+
+Record the [Plan 12 handoff](docs/handoffs/2026-12-28-hermes.md), including
+the saved approval work, runtime observation and recovery inventory.
+No application source changes.
+
 ## 0.19.511 — 2026-12-28
 
 Stop agent retries after a provider login refusal.

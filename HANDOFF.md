@@ -1,8 +1,8 @@
 # Current handoff — 2026-12-28
 
-See [Plan 12 progress](docs/handoffs/2026-12-27-plan12.md).
-Plan 12A and 12B-1 through 12B-6 are checkpointed.
-Continue with 12C-1. The older instructions below are historical.
+Read the [full Hermes handoff](docs/handoffs/2026-12-28-hermes.md).
+Resume 12C-1 from saved commit `248ac01`. The prior server was absent at
+15:17 local time. Recheck before any runtime work. Older sections are historical.
 
 ---
 
