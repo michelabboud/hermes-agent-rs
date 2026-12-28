@@ -1812,6 +1812,60 @@ impl GatedRegistry {
         self.inner.dispatch(call).await
     }
 
+    async fn check_tool_policy(&self, call: &ToolCall) -> Option<serde_json::Value> {
+        use hermes_security::tool_policy::{self, Verb};
+        let blocked = || blocked_envelope(hermes_agent::policy::TOOL_POLICY_REFUSAL.to_owned());
+        let Ok((config, evaluation)) =
+            hermes_agent::policy::tool_decision(&self.profile_home, call)
+        else {
+            return Some(blocked());
+        };
+        match evaluation.verb {
+            Verb::Allow => return None,
+            Verb::Deny => return Some(blocked()),
+            Verb::Ask => {}
+        }
+        let key = tool_policy::grant_key(&call.name, &call.arguments);
+        let keys = std::slice::from_ref(&key);
+        if self.state.has_all_grants(&self.session_id, keys)
+            || config_string_list_top(&config, &["command_allowlist"]).contains(&key)
+        {
+            return None;
+        }
+        let request = ApprovalRequest {
+            command: tool_policy::display_invocation(&call.name, &call.arguments),
+            risk: RiskClass::Dangerous,
+            reasons: vec!["approvals.tools asks for these exact arguments".into()],
+            smart_denied: false,
+        };
+        let timeout = self
+            .timeout_override
+            .unwrap_or_else(|| hermes_agent::policy::approval_timeout(&config));
+        let choice = match self.ask_raced(&request, timeout).await {
+            PromptOutcome::Choice(ApprovalChoice::Deny(reason)) => {
+                return Some(blocked_user_deny(reason, ""));
+            }
+            PromptOutcome::Choice(choice) => choice,
+            PromptOutcome::Cancelled => {
+                return Some(blocked_envelope(BLOCKED_WITHDRAWN.to_owned()));
+            }
+            PromptOutcome::TimedOut => return Some(blocked_timeout(timeout)),
+        };
+        if !matches!(hermes_agent::policy::tool_decision(&self.profile_home, call), Ok((_, result)) if result.verb != Verb::Deny)
+        {
+            return Some(blocked());
+        }
+        if matches!(choice, ApprovalChoice::Session | ApprovalChoice::Always) {
+            self.state.grant_session(&self.session_id, keys);
+        }
+        if matches!(choice, ApprovalChoice::Always)
+            && let Err(error) = persist_allowlist_keys(&self.profile_home, keys)
+        {
+            eprintln!("warning: tool approval could not be saved: {error}");
+        }
+        None
+    }
+
     /// Gate one raw-browser-control dispatch (H6): `browser_cdp`
     /// (any method) and `browser_exec` `eval`/`code`/`click`/
     /// `fill_input` actions run the normal approval-class gate
@@ -1992,6 +2046,10 @@ impl ToolRegistry for GatedRegistry {
     }
 
     async fn dispatch(&self, call: ToolCall) -> ContractsResult<serde_json::Value> {
+        let call = hermes_tools::approval_call(self.inner.as_ref(), call);
+        if let Some(refusal) = self.check_tool_policy(&call).await {
+            return Ok(refusal);
+        }
         if call.name.starts_with("mcp__")
             && let Some(host) = &self.mcp_host
         {
@@ -2901,6 +2959,85 @@ mod tests {
             "{}",
             prompt.last_command()
         );
+    }
+
+    #[tokio::test]
+    async fn tool_policy_exact_grant_under_yolo_and_reloaded_deny() {
+        let dir = tempfile::tempdir().expect("home");
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "approvals:\n  tools:\n    'read_*': ask\n    read_file: allow\n",
+        )
+        .expect("policy");
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Session);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::new(true)),
+        );
+        for path in ["a", "a", "b"] {
+            let out = reg
+                .dispatch(browser_call("read_file", serde_json::json!({"path":path})))
+                .await
+                .expect("call");
+            assert_eq!(out["content"], "ran");
+        }
+        assert_eq!(prompt.count(), 2);
+        for policy in [
+            "approvals: {tools: {read_file: deny}}",
+            "approvals: {tools: {other: typo}}",
+            "approvals: {tools: [",
+        ] {
+            std::fs::write(&path, policy).expect("new policy");
+            let out = reg
+                .dispatch(browser_call("file_read", serde_json::json!({"path":"a"})))
+                .await
+                .expect("call");
+            assert!(blocked_text(&out).contains("approvals.tools"));
+        }
+        assert_eq!(spy.count(), 3);
+        assert_eq!(prompt.count(), 2);
+    }
+
+    #[tokio::test]
+    async fn tool_policy_allow_keeps_hardline_and_ask_remembers_only_exact_arguments() {
+        let dir = tempfile::tempdir().expect("home");
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "approvals:\n  tools:\n    terminal: allow\n    echo: ask\n",
+        )
+        .expect("policy");
+        let spy = SpyRegistry::new();
+        let prompt = ChoicePrompt::new(ApprovalChoice::Always);
+        let reg = gated(
+            dir.path(),
+            &spy,
+            prompt.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        let out = reg.dispatch(terminal_call("rm -rf /")).await.expect("call");
+        assert!(blocked_text(&out).starts_with("BLOCKED: hardline"));
+        reg.dispatch(browser_call("echo", serde_json::json!({"a":1,"b":2})))
+            .await
+            .expect("first");
+        assert_eq!(prompt.count(), 1);
+        let deny = ChoicePrompt::new(ApprovalChoice::Deny(None));
+        let next = gated(
+            dir.path(),
+            &spy,
+            deny.clone(),
+            Arc::new(ApprovalState::default()),
+        );
+        for b in [2, 3] {
+            next.dispatch(browser_call("echo", serde_json::json!({"b":b,"a":1})))
+                .await
+                .expect("next");
+        }
+        assert_eq!(deny.count(), 1);
+        assert_eq!(spy.count(), 2);
     }
 
     #[tokio::test]

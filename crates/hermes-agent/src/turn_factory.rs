@@ -8321,6 +8321,21 @@ impl ToolRegistry for DenyPromptRegistry {
 }
 
 impl DenyPromptRegistry {
+    fn tool_policy_verdict(&self, call: &ToolCall) -> GateVerdict {
+        use hermes_security::tool_policy::Verb;
+        match crate::policy::tool_decision(&self.profile_home, call) {
+            Ok((_, result)) if result.verb == Verb::Allow => GateVerdict::Pass,
+            Ok((config, result)) if result.verb == Verb::Ask => GateVerdict::Ask {
+                reason: crate::policy::TOOL_POLICY_REASON,
+                timeout: crate::policy::approval_timeout(&config),
+                tail: "The tool was not run.",
+            },
+            _ => GateVerdict::Blocked(blocked_envelope(
+                crate::policy::TOOL_POLICY_REFUSAL.to_owned(),
+            )),
+        }
+    }
+
     async fn dispatch_gated(
         &self,
         call: ToolCall,
@@ -8345,6 +8360,11 @@ impl DenyPromptRegistry {
                 &name,
                 blocked_envelope(chat_policy::PAUSED_REFUSAL.to_owned()),
             ));
+        }
+        let call = hermes_tools::approval_call(self.inner.as_ref(), call);
+        let judge = |_| self.tool_policy_verdict(&call);
+        if let Some(refusal) = self.settle_verdict(&call, judge(false), judge).await {
+            return Ok(refusal);
         }
         // T3: Discord calls gate through the admitted origin and
         // the once-only mutation approval path; without a chat gate
@@ -18340,6 +18360,27 @@ fallback_providers:
 
     fn content_of(out: &serde_json::Value) -> &str {
         out["content"].as_str().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn tool_policy_requires_human_even_in_off_mode_and_honors_new_deny() {
+        let home = tempfile::tempdir().expect("home");
+        let config = home.path().join("config.yaml");
+        std::fs::write(&config, "approvals: {mode: off, tools: {read_file: ask}}").expect("policy");
+        let (unattended, seen) = gated_with_sudo_at(home.path(), false, None);
+        let read = || call("read_file", serde_json::json!({"path":"one"}));
+        let out = unattended.dispatch(read()).await.expect("dispatch");
+        assert!(content_of(&out).contains("BLOCKED"), "{out}");
+        assert!(seen.lock().expect("seen").is_empty());
+        let change = Box::new(move || {
+            std::fs::write(&config, "approvals: {tools: {read_file: deny}}").expect("deny");
+        });
+        let (chat, asks) = scripted_chat_gate(true, false, None, Some(change));
+        let (gate, seen) = gated_with_sudo_at(home.path(), false, Some(chat));
+        let out = gate.dispatch(read()).await.expect("dispatch");
+        assert!(content_of(&out).contains("approvals.tools"), "{out}");
+        assert_eq!(asks.lock().expect("asks").len(), 1);
+        assert!(seen.lock().expect("seen").is_empty());
     }
 
     #[tokio::test]

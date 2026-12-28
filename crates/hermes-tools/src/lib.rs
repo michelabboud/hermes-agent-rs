@@ -133,8 +133,8 @@ pub use execute_code::{
 };
 pub use executor::{
     DEFAULT_PER_CALL_TIMEOUT, ExecutorOptions, MAX_PARALLEL, NEVER_PARALLEL_TOOLS, Segment,
-    execute_concurrent, execute_concurrent_with_limit, execute_segmented, plan_segments,
-    run_concurrent, run_sequential,
+    approval_call, execute_concurrent, execute_concurrent_with_limit, execute_segmented,
+    plan_segments, run_concurrent, run_sequential,
 };
 pub use file_read::{
     DEFAULT_READ_LIMIT, FILE_READ_ALIAS, MAX_LINE_LENGTH, MAX_READ_CHARS, MAX_READ_LINES,
@@ -161,8 +161,8 @@ pub use process_registry::{
     process_manage_handler, process_manage_payload, process_manage_spec,
 };
 pub use registry::{
-    HandlerFuture, HermesToolRegistry, RegistrationOptions, ToolHandler, execute_sequential,
-    handler_fn, tool_result_is_error,
+    HandlerFuture, HermesToolRegistry, RegistrationOptions, ToolHandler, canonical_name,
+    execute_sequential, handler_fn, tool_result_is_error,
 };
 pub use search::{
     DEFAULT_SEARCH_LIMIT, DEFAULT_SEARCH_OFFSET, MAX_SEARCH_FILE_BYTES, SEARCH_FILES_NAME,

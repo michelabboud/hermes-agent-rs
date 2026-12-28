@@ -158,6 +158,103 @@ pub fn read_profile_config(home: &Path) -> ConfigRead {
     }
 }
 
+/// Check YAML key types before the general JSON adapter can stringify them.
+#[derive(serde::Deserialize)]
+struct ApprovalDocument {
+    approvals: Option<ApprovalSection>,
+}
+
+#[derive(serde::Deserialize)]
+struct ApprovalSection {
+    #[serde(rename = "tools")]
+    _tools: Option<std::collections::BTreeMap<RuleKey, serde::de::IgnoredAny>>,
+}
+
+#[derive(Ord, PartialOrd, Eq, PartialEq)]
+struct RuleKey(String);
+
+impl<'de> serde::Deserialize<'de> for RuleKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::String(key) => Ok(Self(key)),
+            _ => Err(serde::de::Error::custom("expected a string rule")),
+        }
+    }
+}
+
+/// Config failures must not be indistinguishable from an absent policy.
+pub fn read_tool_config(home: &Path) -> Result<serde_json::Value, &'static str> {
+    let directory = std::env::var("HERMES_MANAGED_DIR").ok();
+    let managed = hermes_config::managed_scope::managed_dir(directory.as_deref());
+    tool_config_at(home, &managed)
+}
+
+fn tool_config_at(home: &Path, managed: &Path) -> Result<serde_json::Value, &'static str> {
+    let user = read_tool_layer(home)?;
+    let administrator = read_tool_layer(managed)?;
+    // Only the tool rules are consumed here. Do not open a dotenv file or
+    // change the existing shell classifier's separate settings.
+    let Some(rules) = administrator
+        .pointer("/approvals/tools")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(user);
+    };
+    let expanded = hermes_config::expand_env_refs(rules, &|name| std::env::var(name).ok());
+    let overlay = serde_json::json!({"approvals": {"tools": expanded}});
+    Ok(hermes_config::deep_merge(&user, &overlay))
+}
+
+fn read_tool_layer(home: &Path) -> Result<serde_json::Value, &'static str> {
+    let path = home.join("config.yaml");
+    let source = match std::fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(std::fs::symlink_metadata(&path), Err(err) if err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(serde_json::json!({}));
+        }
+        Err(_) => return Err(TOOL_POLICY_REFUSAL),
+    };
+    let value = hermes_yaml::parse_yaml_to_value(&source).map_err(|_| TOOL_POLICY_REFUSAL)?;
+    if value.is_null() {
+        return Ok(serde_json::json!({}));
+    }
+    if !value.is_object() {
+        return Err(TOOL_POLICY_REFUSAL);
+    }
+    if value
+        .get("approvals")
+        .is_some_and(|v| !v.is_object() && !v.is_null())
+        || value
+            .pointer("/approvals/tools")
+            .is_some_and(|v| !v.is_object() && !v.is_null())
+    {
+        return Err(TOOL_POLICY_REFUSAL);
+    }
+    if value.pointer("/approvals/tools").is_some() {
+        let document = hermes_yaml::parse_typed::<ApprovalDocument>(&source)
+            .map_err(|_| TOOL_POLICY_REFUSAL)?;
+        if document.approvals.is_none() {
+            return Err(TOOL_POLICY_REFUSAL);
+        }
+    }
+    Ok(value)
+}
+
+pub const TOOL_POLICY_REFUSAL: &str = "BLOCKED: approvals.tools denied this invocation or could not be evaluated. Check the profile policy before retrying.";
+pub const TOOL_POLICY_REASON: &str = "approvals.tools requires approval for these exact arguments";
+
+pub fn tool_decision(
+    home: &Path,
+    call: &hermes_contracts::ToolCall,
+) -> Result<(serde_json::Value, hermes_security::tool_policy::Evaluation), &'static str> {
+    let config = read_tool_config(home)?;
+    let evaluation = hermes_security::tool_policy::evaluate(&config, &call.name, &call.arguments)?;
+    Ok((config, evaluation))
+}
+
 /// String list at `value[section][key]` (or a lone string as a
 /// one-element list); non-string entries are dropped.
 pub fn config_string_list(value: &serde_json::Value, section: &str, key: &str) -> Vec<String> {
@@ -244,7 +341,7 @@ pub fn config_breaker_threshold(value: &serde_json::Value) -> i64 {
 /// Configured `approvals.timeout` as a duration. Integer seconds
 /// win; a fractional value in (0, MAX] is honored (tests inject
 /// millisecond waits this way); anything else uses the default.
-fn approval_timeout(value: &serde_json::Value) -> Duration {
+pub fn approval_timeout(value: &serde_json::Value) -> Duration {
     let Some(raw) = value.get("approvals").and_then(|a| a.get("timeout")) else {
         return Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS);
     };
@@ -1706,5 +1803,62 @@ mod tests {
                 .sudo_password_configured,
             sudo_password_configured_in_env()
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_policy_read_tests {
+    use super::*;
+
+    #[test]
+    fn tool_policy_applies_managed_rules_even_without_a_user_file() {
+        let home = tempfile::tempdir().expect("home");
+        let managed = tempfile::tempdir().expect("managed");
+        let config = managed.path().join("config.yaml");
+        std::fs::write(&config, "approvals: {tools: {terminal: deny}}").expect("admin");
+        let read = || tool_config_at(home.path(), managed.path());
+        assert_eq!(
+            read().expect("admin only")["approvals"]["tools"]["terminal"],
+            "deny"
+        );
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "approvals: {tools: {terminal: allow, echo: ask}}",
+        )
+        .expect("user");
+        let combined = read().expect("combined");
+        assert_eq!(
+            combined["approvals"]["tools"],
+            serde_json::json!({"terminal":"deny","echo":"ask"})
+        );
+        std::fs::write(&config, "approvals: {tools: {false: deny}}").expect("bad admin");
+        assert!(read().is_err());
+    }
+
+    #[test]
+    fn tool_policy_rejects_non_string_yaml_rule_keys() {
+        let home = tempfile::tempdir().expect("scratch");
+        for source in [
+            "approvals: {tools: {42: deny}}",
+            "approvals: {tools: {true: ask}}",
+        ] {
+            std::fs::write(home.path().join("config.yaml"), source).expect("policy");
+            assert!(read_tool_config(home.path()).is_err());
+        }
+        std::fs::write(
+            home.path().join("config.yaml"),
+            "approvals: {tools: {'42': deny}}",
+        )
+        .expect("policy");
+        assert!(read_tool_config(home.path()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_policy_refuses_dangling_configuration_links() {
+        let home = tempfile::tempdir().expect("scratch");
+        assert!(read_tool_config(home.path()).is_ok());
+        std::os::unix::fs::symlink("missing", home.path().join("config.yaml")).expect("link");
+        assert!(read_tool_config(home.path()).is_err());
     }
 }

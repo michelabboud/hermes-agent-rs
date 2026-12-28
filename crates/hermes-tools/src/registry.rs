@@ -435,7 +435,7 @@ fn json_kind(value: &Value) -> &'static str {
 /// Only the Wave 1 file tool exists so far; the map grows with Wave 2
 /// tools. Dispatch canonicalizes before schema lookup and execution;
 /// `describe`/`list` stay exact-name, as in Python's registry.
-pub(crate) fn canonical_name(name: &str) -> &str {
+pub fn canonical_name(name: &str) -> &str {
     match name {
         "file_read" => "read_file",
         other => other,

@@ -6,6 +6,7 @@ description = "Secret scanning/redaction, approval risk policy, and audit JSONL 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+sha2 = "=0.11.3"
 regex = "=1.13.2"
 aho-corasick = "=1.1.5"
 fancy-regex = "=0.21.0"

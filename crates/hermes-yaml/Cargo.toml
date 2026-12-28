@@ -6,5 +6,6 @@ description = "Minimal YAML adapter over serde-saphyr for the Hermes Rust port (
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+serde = "=1.0.230"
 serde-saphyr = { version = "3.0.0", features = ["comments"] }
 serde_json = "1.0.157"

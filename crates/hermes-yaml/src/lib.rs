@@ -42,6 +42,12 @@ impl fmt::Display for YamlError {
 
 impl std::error::Error for YamlError {}
 
+/// Parse a typed view when callers need scalar key types before JSON conversion.
+pub fn parse_typed<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, YamlError> {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    serde_saphyr::from_str(stripped).map_err(|e| YamlError::Parse(e.to_string()))
+}
+
 /// Parse YAML text into a JSON [`Value`]. See the crate docs for semantics.
 pub fn parse_yaml_to_value(text: &str) -> Result<Value, YamlError> {
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);

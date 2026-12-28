@@ -169,6 +169,19 @@ where
     segments
 }
 
+/// Use the same alias, object shape and schema as handler dispatch. The
+/// caller retains this owned call across the wait for a human decision.
+pub fn approval_call(registry: &dyn ToolRegistry, mut call: ToolCall) -> ToolCall {
+    call.name = canonical_name(&call.name).to_owned();
+    if !call.arguments.is_object() {
+        call.arguments = serde_json::json!({});
+    }
+    if let Some(spec) = registry.describe(&call.name) {
+        call.arguments = crate::coerce_tool_args(&spec.parameters, call.arguments);
+    }
+    call
+}
+
 /// Dispatch one call under panic containment and an optional per-call
 /// deadline, enveloping every failure mode (Python executor workers
 /// surface handler exceptions as synthesized results, never propagate).

@@ -1152,16 +1152,31 @@ impl PromptGate {
 impl PromptGate {
     async fn ask_inner(&self, call: &ToolCall, reason: &str, once_only: bool) -> bool {
         *self.denial() = Denial::default();
-        if let Some(area) = WriteArea::of(&call.name) {
+        let policy_ask = reason == hermes_agent::policy::TOOL_POLICY_REASON;
+        if !policy_ask && let Some(area) = WriteArea::of(&call.name) {
             return match describe_write(area, &call.arguments, &self.scanner) {
                 Some(review) => self.review(call, review).await,
                 None => self.unshowable(call),
             };
         }
-        let Some(action) = describe(call, &self.scanner) else {
-            return self.unshowable(call);
+        // Keep exact policy grants separate from existing shell and write
+        // approvals even when both gates apply to the same invocation.
+        let (action, fingerprint) = if policy_ask {
+            let invocation =
+                hermes_security::tool_policy::display_invocation(&call.name, &call.arguments);
+            let Some(shown) = showable(&invocation) else {
+                return self.unshowable(call);
+            };
+            (
+                format!("{CODE_FENCE}\n{shown}\n{CODE_FENCE}\n"),
+                format!("tool_policy:{}", fingerprint(call)),
+            )
+        } else {
+            let Some(action) = describe(call, &self.scanner) else {
+                return self.unshowable(call);
+            };
+            (action, fingerprint(call))
         };
-        let fingerprint = fingerprint(call);
         if !once_only && self.already_granted(&fingerprint).await {
             return true;
         }
@@ -2145,6 +2160,43 @@ mod tests {
         sent(&rig, 2).await;
         assert_eq!(rig.requests.reset(&k), 1);
         assert!(!outcome(again).await);
+    }
+
+    #[tokio::test]
+    async fn tool_policy_prompt_grants_are_separate_from_shell_approvals() {
+        let rig = rig();
+        let k = key("7");
+        let sid = rig.mailbox.route(&k, false).expect("route").to_string();
+        let actor = at(&k, &sid, 1, "u1");
+        let prompt = gate(&rig, "7", &actor);
+        let call = terminal("echo hello");
+        let waiting = {
+            let request = call.clone();
+            let gate = prompt.clone();
+            tokio::spawn(async move {
+                gate.ask(
+                    &request,
+                    "approvals.tools requires approval for these exact arguments",
+                )
+                .await
+            })
+        };
+        pending(&rig, 1).await;
+        say(&rig, &actor, "/approve session").await;
+        assert!(outcome(waiting).await);
+        assert!(!granted(&rig, &actor, &call, &sid));
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                prompt.ask(
+                    &call,
+                    "approvals.tools requires approval for these exact arguments"
+                )
+            )
+            .await
+            .expect("saved answer")
+        );
+        assert_eq!(prompts(&rig).len(), 1);
     }
 
     #[tokio::test]

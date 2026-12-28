@@ -54,6 +54,7 @@ use reedline::{DefaultPrompt, Reedline, Signal};
 use tokio::sync::mpsc;
 
 mod approval;
+mod approvals_test;
 mod backup_zip;
 mod cli_tails_a;
 #[allow(dead_code)]
@@ -153,10 +154,12 @@ const SOUL_IDENTITY_CHAR_LIMIT: usize = 4000;
 /// (`agent/legacy_cli.py:36`).
 const REPO_VERSION: &str = include_str!("../../../VERSION");
 
-/// True when any raw argument is `-V` or `--version` (checked before
-/// profile validation, home resolution, and clap parse).
+/// True when an argument before `--` is `-V` or `--version` (checked
+/// before profile validation, home resolution, and clap parse).
 fn wants_version(args: &[String]) -> bool {
-    args.iter().any(|a| a == "-V" || a == "--version")
+    args.iter()
+        .take_while(|argument| argument.as_str() != "--")
+        .any(|argument| argument == "-V" || argument == "--version")
 }
 
 /// Pre-scan raw argv for the profile selection, before clap
@@ -421,7 +424,7 @@ impl RawChatFlags {
         if !cli.skills.is_empty() {
             return Some("--skills");
         }
-        if cli.yolo {
+        if cli.yolo && !matches!(cli.command, Some(Command::Approvals(_))) {
             return Some("--yolo");
         }
         if cli.resume.is_some() {
@@ -2189,6 +2192,8 @@ enum Command {
     Sessions(SessionsArgs),
     /// Provider credentials (`auth list/status/remove/...`)
     Auth(AuthArgs),
+    /// Preview command/tool approvals without executing or changing anything
+    Approvals(approvals_test::ApprovalsArgs),
     /// Skills-tree snapshots (`backup create/list/restore`)
     Backup(BackupArgs),
     /// Installed-skills management (`skills list/search/inspect/...`)
@@ -2288,7 +2293,6 @@ enum Command {
 /// a legacy prompt, so the catch-all refuses it honestly instead
 /// of sending the words to the model as a query.
 const UNIMPLEMENTED_TOP_LEVEL_COMMANDS: &[&str] = &[
-    "approvals",
     "bundles",
     "checkpoints",
     "claw",
@@ -2457,6 +2461,7 @@ const KNOWN_TOP_LEVEL_COMMANDS: &[&str] = &[
     "profile",
     "sessions",
     "auth",
+    "approvals",
     "backup",
     "skills",
     "curator",
@@ -2811,6 +2816,7 @@ fn prescan_unknown_command(raw: &[String]) -> Option<String> {
 /// sub-verbs (`chat`, `model`, …) are absent on purpose: their
 /// following words are prompts or values, not verbs.
 const KNOWN_SUBVERBS: &[(&str, &[&str])] = &[
+    ("approvals", &["test"]),
     (
         "gateway",
         &[
@@ -24265,6 +24271,7 @@ async fn main() -> ExitCode {
                 Some(Command::Profile(_)) => "profile",
                 Some(Command::Sessions(_)) => "sessions",
                 Some(Command::Auth(_)) => "auth",
+                Some(Command::Approvals(_)) => "approvals",
                 Some(Command::Backup(_)) => "backup",
                 Some(Command::Skills(_)) => "skills",
                 Some(Command::Curator(_)) => "curator",
@@ -24817,6 +24824,7 @@ async fn main() -> ExitCode {
         Command::Profile(args) => run_profile(&profile, args),
         Command::Sessions(args) => run_sessions(&profile, args),
         Command::Auth(args) => run_auth(&profile, args),
+        Command::Approvals(args) => approvals_test::run(&profile, args, cli.yolo),
         Command::Backup(args) => run_backup(&profile, args),
         Command::Skills(args) => run_skills(&profile, args),
         Command::Curator(args) => run_curator(&profile, args),
@@ -26674,6 +26682,73 @@ mod tests {
     }
 
     #[test]
+    fn approvals_dry_run_parser_routes_tool_and_command_forms_without_legacy_query_fallback() {
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "-p",
+            "alpha",
+            "approvals",
+            "test",
+            "--json",
+            "--",
+            "echo",
+            "--args",
+            "unchanged",
+        ])
+        .unwrap();
+        let Some(Command::Approvals(approvals_test::ApprovalsArgs {
+            command: Some(approvals_test::ApprovalsCommand::Test(args)),
+        })) = cli.command
+        else {
+            panic!("approvals test routing")
+        };
+        assert!(args.json);
+        assert_eq!(args.env_type, "local");
+        assert_eq!(args.command_words, vec!["echo", "--args", "unchanged"]);
+        let cli = Cli::try_parse_from([
+            "hermes-agent",
+            "--yolo",
+            "approvals",
+            "test",
+            "--tool",
+            "file_read",
+            "--args",
+            "{\"path\":\"x\"}",
+        ])
+        .unwrap();
+        assert_eq!(RawChatFlags::first_top_level_flag(&cli), None);
+        let Some(Command::Approvals(approvals_test::ApprovalsArgs {
+            command: Some(approvals_test::ApprovalsCommand::Test(args)),
+        })) = cli.command
+        else {
+            panic!("tool routing")
+        };
+        assert_eq!(args.tool.as_deref(), Some("file_read"));
+        assert_eq!(args.tool_args.as_deref(), Some("{\"path\":\"x\"}"));
+        let words = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            prescan_unknown_command(&words(&["approvals", "test", "--tool", "read_file"]))
+                .is_none()
+        );
+        assert_eq!(
+            prescan_unknown_subverb(&words(&["approvals", "unsupported"])).as_deref(),
+            Some("approvals unsupported")
+        );
+    }
+
+    #[test]
+    fn approvals_dry_run_separator_protects_command_version_flags() {
+        let words = ["approvals", "test", "--", "echo", "--version"].map(str::to_owned);
+        assert!(!wants_version(&words));
+        assert!(wants_version(&["--version".to_owned()]));
+    }
+
+    #[test]
     fn unknown_command_prescan_classifies_heads() {
         let words = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // Command attempts refuse; legacy prompts and real
@@ -26684,7 +26759,7 @@ mod tests {
         );
         assert_eq!(
             prescan_unknown_command(&words(&["approvals", "list"])).as_deref(),
-            Some("approvals")
+            None
         );
         // Implemented long-tail heads defer to clap now.
         assert_eq!(

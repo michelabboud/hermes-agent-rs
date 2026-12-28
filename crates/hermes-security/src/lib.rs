@@ -25,6 +25,7 @@ pub mod approval;
 pub mod audit;
 pub mod credentials;
 pub mod scan;
+pub mod tool_policy;
 
 pub use approval::{
     ApprovalChoice, ApprovalDecision, ApprovalPolicy, ApprovalPrompt, ApprovalRequest,
